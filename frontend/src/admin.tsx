@@ -202,7 +202,7 @@ const authorizationMessages = {
 };
 const authorizationTestPath = "discord-authorization-test";
 
-function DiscordAuthorizationTest({ csrf }: { csrf: string }) {
+function DiscordAuthorizationTest({ csrf, revision }: { csrf: string; revision: number }) {
   const [test, setTest] = useState<AuthorizationTest>();
   const [launchUrl, setLaunchUrl] = useState<string>();
   const [error, setError] = useState("");
@@ -215,6 +215,7 @@ function DiscordAuthorizationTest({ csrf }: { csrf: string }) {
       try {
         const next = await adminRequest<AuthorizationTest>(authorizationTestPath);
         if (!active) return;
+        setError("");
         setTest(next);
         if (next.status === "PENDING") timer = window.setTimeout(() => void refresh(), 1500);
         else setLaunchUrl(undefined);
@@ -227,7 +228,7 @@ function DiscordAuthorizationTest({ csrf }: { csrf: string }) {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [starting]);
+  }, [starting, revision]);
 
   async function start() {
     setStarting(true);
@@ -273,7 +274,8 @@ function Settings({ configuration, save, csrf }: {
         submit={form => save("configuration/discord", discordUpdate(form))}>
         {errors => <DiscordFields value={configuration.discord} errors={errors} />}
       </SaveForm>
-      {configuration.discord.oauthEnabled && <DiscordAuthorizationTest csrf={csrf} />}
+      {configuration.discord.oauthEnabled &&
+        <DiscordAuthorizationTest csrf={csrf} revision={configuration.discord.oauthRevision} />}
     </Panel>
     <Panel title="Twitch" description={twitchGuide}>
       <SaveForm label="Save Twitch settings" showSaved requireChanges
@@ -350,6 +352,22 @@ function AdminConsole() {
     </main>;
   }
 
+  async function checkSession() {
+    try {
+      const next = await adminRequest<Session>("session");
+      if (!next.authenticated) {
+        setSession(next);
+        setConfiguration(undefined);
+        setActive("installation");
+        return false;
+      }
+      if (next.csrfToken !== session?.csrfToken) setSession(next);
+    } catch {
+      return true;
+    }
+    return true;
+  }
+
   function serialize<T>(task: () => Promise<T>) {
     const next = operations.current.then(task);
     operations.current = next.then(() => undefined, () => undefined);
@@ -393,7 +411,7 @@ function AdminConsole() {
       <button onClick={() => void perform(() => endSession("logout"))} disabled={busy}>Sign out</button></>}>
     <header className="heading"><h1>{title}</h1></header>
     {error && <p role="alert" className="form-error">{error}</p>}
-    {active === "accounts" ? <DashboardAccounts csrf={session.csrfToken} /> : active === "password" ? <Panel title="Local administrator"
+    {active === "accounts" ? <DashboardAccounts csrf={session.csrfToken} checkSession={checkSession} /> : active === "password" ? <Panel title="Local administrator"
       description="Changing your password signs out all local administrator sessions.">
       <SaveForm label="Change password" submit={form => {
         const body = new URLSearchParams();

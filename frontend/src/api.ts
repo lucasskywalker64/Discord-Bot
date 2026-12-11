@@ -22,6 +22,7 @@ export type Configuration = {
     clientId: string | null;
     clientSecretConfigured: boolean;
     callbackUrl: string | null;
+    oauthRevision: number;
     oauthVerifiedAt: string | null;
     status: Status;
   };

@@ -58,10 +58,11 @@ eight password checks within one minute, try again after the window expires.
 
 ### Public Discord dashboard
 
-Serve `/dashboard/` on the public HTTPS origin. Register that origin followed
-by `/dashboard/oauth/discord/callback` as a Discord OAuth redirect and save the
-same full URL in Discord settings. For local testing the callback can use
-loopback HTTP.
+Serve `/dashboard/` on the public HTTPS origin. Save that public base origin
+(for example, `https://bot.example`) in **Server** settings, then register the
+derived `<origin>/dashboard/oauth/discord/callback` URL in the Discord
+Developer Portal under **OAuth2 > Redirects**. For local testing the public
+base URL can use loopback HTTP.
 
 The first Discord sign-in creates a dashboard account. To change its login,
 verify your current login if prompted, authorize the proposed Discord identity

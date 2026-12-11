@@ -12,6 +12,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Predicate;
@@ -20,12 +21,14 @@ import java.util.function.Predicate;
 public class DiscordDashboardOAuth {
     static final String TEST_STATE_PREFIX = "admin.";
     static final Duration ATTEMPT_LIFETIME = Duration.ofMinutes(5);
-    private static final int MAX_ATTEMPTS = 10_000;
+    static final int MAX_ATTEMPTS = 10_000;
+    static final int MAX_ATTEMPTS_PER_BROWSER = 4;
 
     private final InstallationConfigurationService installation;
     private final DiscordOAuthClient discord;
     private final Clock clock;
-    private final Map<String, Attempt> attempts = new HashMap<>();
+    private final Map<String, Attempt> signInAttempts = new LinkedHashMap<>();
+    private final Map<String, Attempt> privilegedAttempts = new LinkedHashMap<>();
     private final Map<String, Proof> proofs = new HashMap<>();
     private final Map<String, AdminTest> launches = new HashMap<>();
 
@@ -49,11 +52,15 @@ public class DiscordDashboardOAuth {
     }
 
     synchronized @Nullable Attempt take(@Nullable String state, @Nullable String browser) {
-        var attempt = attempts.get(state);
+        if (state == null || browser == null) {
+            return null;
+        }
+        var pool = privilegedAttempts.containsKey(state) ? privilegedAttempts : signInAttempts;
+        var attempt = pool.get(state);
         if (attempt == null || !Objects.equals(attempt.browser(), browser)) {
             return null;
         }
-        attempts.remove(state);
+        pool.remove(state);
         return clock.instant().isBefore(attempt.expiresAt()) ? attempt : null;
     }
 
@@ -177,14 +184,34 @@ public class DiscordDashboardOAuth {
     private synchronized URI registerAttempt(DiscordOAuthSettings settings, String browser, Intent intent,
                                              Instant expiresAt) {
         var now = clock.instant();
-        attempts.values().removeIf(attempt -> !now.isBefore(attempt.expiresAt()));
-        if (attempts.size() >= MAX_ATTEMPTS) {
+        var pool = isAnonymousSignIn(intent.purpose()) ? signInAttempts : privilegedAttempts;
+        pool.values().removeIf(attempt -> !now.isBefore(attempt.expiresAt()));
+        evictExcessForBrowser(pool, browser);
+        if (pool.size() >= MAX_ATTEMPTS) {
             throw new AttemptsFull();
         }
         var state = (intent.purpose() == Purpose.ADMIN_TEST ? TEST_STATE_PREFIX : "") + DashboardTokens.create();
         var verifier = DashboardTokens.create();
-        attempts.put(state, new Attempt(browser, settings.revision(), intent, verifier, expiresAt));
+        pool.put(state, new Attempt(browser, settings.revision(), intent, verifier, expiresAt));
         return discord.authorization(settings, state, verifier, intent.purpose() != Purpose.SIGN_IN);
+    }
+
+    private static boolean isAnonymousSignIn(Purpose purpose) {
+        return purpose == Purpose.SIGN_IN || purpose == Purpose.SIGN_IN_WITH_CONSENT;
+    }
+
+    private static void evictExcessForBrowser(Map<String, Attempt> pool, String browser) {
+        long count = pool.values().stream().filter(attempt -> attempt.browser().equals(browser)).count();
+        if (count < MAX_ATTEMPTS_PER_BROWSER) {
+            return;
+        }
+        var entries = pool.entrySet().iterator();
+        while (entries.hasNext() && count >= MAX_ATTEMPTS_PER_BROWSER) {
+            if (entries.next().getValue().browser().equals(browser)) {
+                entries.remove();
+                count--;
+            }
+        }
     }
 
     enum Purpose { SIGN_IN, SIGN_IN_WITH_CONSENT, REAUTHENTICATE, REPLACE, RECOVER, ADMIN_TEST }

@@ -6,14 +6,17 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.SpringApplication;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.sql.DriverManager;
+import java.util.Map;
 
 import com.github.lucasskywalker64.installation.InstallationConfiguration.DiscordUpdate;
+import com.github.lucasskywalker64.installation.InstallationConfiguration.ProviderCheck;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.SecretUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.SetupStep;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.State;
@@ -23,6 +26,7 @@ import com.github.lucasskywalker64.installation.InstallationConfiguration.Twitch
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Testcontainers
@@ -150,6 +154,65 @@ class InstallationConfigurationTest {
             assertEquals(callback, settings.discordOAuthSettings().callbackUrl());
             assertEquals(5, saved.discord().oauthRevision());
             assertEquals("https://registered.example:8443/dashboard/oauth/twitch/callback", saved.twitch().callbackUrl());
+        }
+    }
+
+    @Test
+    void disablesIncompatibleLegacyDiscordCallbackWhenPublicOriginCannotBeDerived() throws Exception {
+        Flyway.configure().dataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())
+                .target("6").load().migrate();
+        try (var connection = DriverManager.getConnection(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+             var update = connection.prepareStatement("""
+                     UPDATE installation_configuration
+                     SET setup_step = 'DEPLOYMENT', public_url = NULL,
+                         discord_oauth_enabled = true, discord_client_id = 'legacy-client',
+                         discord_client_secret = 'legacy-secret',
+                         discord_callback_url = 'https://login.example/discord/callback',
+                         discord_oauth_revision = 5
+                     """)) {
+            assertEquals(1, update.executeUpdate());
+        }
+
+        try (var application = startApplication()) {
+            var settings = application.getBean(InstallationConfigurationService.class);
+            var saved = settings.read();
+            assertEquals(SetupStep.SERVER, saved.setupStep());
+            assertNull(saved.publicUrl());
+            assertFalse(saved.discord().oauthEnabled());
+            assertEquals("legacy-client", saved.discord().clientId());
+            assertTrue(saved.discord().clientSecretConfigured());
+            assertEquals(6, saved.discord().oauthRevision());
+            assertFalse(settings.discordOAuthSettings().enabled());
+        }
+    }
+
+    @Test
+    void rejectsProviderSaveWhenAnotherSaveChangesConfigurationDuringVerification() {
+        try (var application = startApplication()) {
+            var repository = application.getBean(InstallationConfigurationRepository.class);
+            var settings = application.getBean(InstallationConfigurationService.class);
+            var transactions = application.getBean(PlatformTransactionManager.class);
+            var faster = new InstallationSetup(repository, settings, new ProviderConfigurationChecks() {
+                @Override
+                Verification verify(Inputs inputs) {
+                    return new Verification(Map.of("discord.botToken", ProviderCheck.SUCCEEDED), Map.of());
+                }
+            }, transactions);
+            var slower = new InstallationSetup(repository, settings, new ProviderConfigurationChecks() {
+                @Override
+                Verification verify(Inputs inputs) {
+                    faster.saveProviders(
+                            new DiscordUpdate(true, SecretUpdate.replace("faster-token"), false, "", SecretUpdate.keep()),
+                            new TwitchUpdate(false, "", SecretUpdate.keep()));
+                    return new Verification(Map.of("discord.botToken", ProviderCheck.SUCCEEDED), Map.of());
+                }
+            }, transactions);
+
+            assertThrows(InstallationSetup.ChangedDuringVerification.class, () -> slower.saveProviders(
+                    new DiscordUpdate(true, SecretUpdate.replace("slower-token"), false, "", SecretUpdate.keep()),
+                    new TwitchUpdate(false, "", SecretUpdate.keep())));
+            assertEquals("faster-token", settings.discordConnectionSettings().token());
+            assertEquals(SetupStep.STORAGE, settings.read().setupStep());
         }
     }
 

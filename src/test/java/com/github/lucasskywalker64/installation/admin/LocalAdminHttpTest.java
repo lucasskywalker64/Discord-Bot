@@ -139,17 +139,17 @@ class LocalAdminHttpTest {
                     Map.of("password", "incorrect test passphrase", "reason", "Reviewed prior ownership",
                             "loginVersion", version)).statusCode());
 
-            var revoked = admin.recoveryLink(path, version);
+            var revoked = admin.recoveryLink(path, version, owner.port);
             var revokedProof = claimant.proveRecovery(revoked, "303");
             assertEquals(204, admin.post(path + "revoke-recovery-link", Map.of()).statusCode());
             assertEquals(410, claimant.confirmRecovery(revokedProof).statusCode());
             assertEquals("101", owner.dashboardAccount().path("discordId").asString());
 
-            var expired = admin.recoveryLink(path, version);
+            var expired = admin.recoveryLink(path, version, owner.port);
             clock.advance(Duration.ofMinutes(31));
             assertEquals("/dashboard/?oauth=recovery_invalid", location(claimant.recoveryRequest(expired)));
-            var replacedLink = admin.recoveryLink(path, version);
-            var activeLink = admin.recoveryLink(path, version);
+            var replacedLink = admin.recoveryLink(path, version, owner.port);
+            var activeLink = admin.recoveryLink(path, version, owner.port);
             assertEquals("/dashboard/?oauth=recovery_invalid", location(claimant.recoveryRequest(replacedLink)));
             assertEquals(409, claimant.confirmRecovery(claimant.proveRecovery(activeLink, "202")).statusCode());
             assertEquals("101", owner.dashboardAccount().path("discordId").asString());
@@ -173,27 +173,32 @@ class LocalAdminHttpTest {
                      """)) {
             select.setObject(1, accountId);
             try (var events = select.executeQuery()) {
-                assertTrue(events.next());
-                assertEquals("LINK_ISSUED", events.getString("action"));
-                assertEquals("local-admin", events.getString("actor"));
-                assertEquals("Reviewed prior ownership", events.getString("reason"));
-                assertTrue(events.next());
-                assertEquals("LINK_REVOKED", events.getString("action"));
-                int revocations = 1;
+                var actions = new java.util.ArrayList<String>();
                 while (events.next()) {
                     String action = events.getString("action");
-                    if ("LINK_REVOKED".equals(action)) {
-                        revocations++;
-                    }
-                    if ("ISSUED_LINK_USED".equals(action)) {
-                        assertEquals(2, revocations);
-                        assertEquals("101", events.getString("previous_discord_id"));
-                        assertEquals("303", events.getString("new_discord_id"));
-                        assertFalse(events.next());
-                        return;
+                    actions.add(action);
+                    assertEquals("101", events.getString("previous_discord_id"));
+                    switch (action) {
+                        case "LINK_ISSUED" -> {
+                            assertEquals("local-admin", events.getString("actor"));
+                            assertEquals("Reviewed prior ownership", events.getString("reason"));
+                            assertEquals(null, events.getString("new_discord_id"));
+                        }
+                        case "LINK_REVOKED" -> {
+                            assertEquals("local-admin", events.getString("actor"));
+                            assertEquals(null, events.getString("reason"));
+                            assertEquals(null, events.getString("new_discord_id"));
+                        }
+                        case "ISSUED_LINK_USED" -> {
+                            assertEquals(null, events.getString("actor"));
+                            assertEquals(null, events.getString("reason"));
+                            assertEquals("303", events.getString("new_discord_id"));
+                        }
+                        default -> throw new AssertionError("Unexpected audit action: " + action);
                     }
                 }
-                throw new AssertionError("No completed recovery event");
+                assertEquals(List.of("LINK_ISSUED", "LINK_REVOKED", "LINK_ISSUED", "LINK_ISSUED",
+                        "LINK_REVOKED", "LINK_ISSUED", "ISSUED_LINK_USED"), actions);
             }
         }
     }
@@ -208,7 +213,7 @@ class LocalAdminHttpTest {
             assertEquals(404, publicBrowser.getPath("/admin/api/discord-authorization-test").statusCode());
             assertEquals(403, admin.send("discord-authorization-test", Map.of(), null).get().statusCode());
 
-            var launch = admin.beginAuthorizationTest();
+            var launch = admin.beginAuthorizationTest(publicBrowser.port);
             assertEquals("PENDING", admin.authorizationTestStatus());
             assertEquals("IDLE", otherAdmin.authorizationTestStatus());
             assertTrue(discordOAuthVerification(otherAdmin).isNull());
@@ -229,31 +234,31 @@ class LocalAdminHttpTest {
 
             var signIn = publicBrowser.beginDiscord("sign-in");
             providers.expectDiscordChallenge("101", parameter(signIn, "code_challenge"));
-            var rejected = location(publicBrowser.getPath(admin.beginAuthorizationTest()));
+            var rejected = location(publicBrowser.getPath(admin.beginAuthorizationTest(publicBrowser.port)));
             assertEquals(200, publicBrowser.getPath(discordCallback(rejected, "101")).statusCode());
             assertEquals("REJECTED", admin.authorizationTestStatus());
             assertEquals(401, publicBrowser.getPath("/dashboard/api/account").statusCode());
             assertEquals("/dashboard/", location(publicBrowser.getPath(discordCallback(signIn, "101"))));
             var account = publicBrowser.dashboardAccount();
 
-            var providerRejected = location(publicBrowser.getPath(admin.beginAuthorizationTest()));
+            var providerRejected = location(publicBrowser.getPath(admin.beginAuthorizationTest(publicBrowser.port)));
             assertEquals(200, publicBrowser.getPath(discordCallback(providerRejected, "rejected")).statusCode());
             assertEquals("REJECTED", admin.authorizationTestStatus());
             assertEquals(verifiedAt, discordOAuthVerification(otherAdmin));
 
-            var expired = location(publicBrowser.getPath(admin.beginAuthorizationTest()));
+            var expired = location(publicBrowser.getPath(admin.beginAuthorizationTest(publicBrowser.port)));
             clock.advance(Duration.ofMinutes(6));
             assertEquals(410, publicBrowser.getPath(discordCallback(expired, "test-success")).statusCode());
             assertEquals("EXPIRED", admin.authorizationTestStatus());
 
             assertEquals(200, admin.post("setup/storage", storageDisabled()).statusCode());
-            var beforeSettingsChange = location(publicBrowser.getPath(admin.beginAuthorizationTest()));
+            var beforeSettingsChange = location(publicBrowser.getPath(admin.beginAuthorizationTest(publicBrowser.port)));
             assertEquals(200, admin.post("configuration/discord", discordOAuth("replacement-secret")).statusCode());
             assertEquals(410, publicBrowser.getPath(discordCallback(beforeSettingsChange, "test-success")).statusCode());
             assertEquals("EXPIRED", admin.authorizationTestStatus());
             assertTrue(discordOAuthVerification(otherAdmin).isNull());
 
-            var invalidated = location(publicBrowser.getPath(admin.beginAuthorizationTest()));
+            var invalidated = location(publicBrowser.getPath(admin.beginAuthorizationTest(publicBrowser.port)));
             assertEquals(204, admin.send("logout", Map.of(), admin.csrf()).get().statusCode());
             assertEquals(410, publicBrowser.getPath(discordCallback(invalidated, "test-success")).statusCode());
             assertEquals("IDLE", otherAdmin.authorizationTestStatus());
@@ -267,7 +272,7 @@ class LocalAdminHttpTest {
              var publicBrowser = new Browser(webServer(application).getPort())) {
             saveDiscordOAuth(admin, publicBrowser.port);
             assertEquals(200, admin.post("setup/storage", storageDisabled()).statusCode());
-            var authorization = location(publicBrowser.getPath(admin.beginAuthorizationTest()));
+            var authorization = location(publicBrowser.getPath(admin.beginAuthorizationTest(publicBrowser.port)));
             providers.expectDiscordChallenge("test-success", parameter(authorization, "code_challenge"));
             assertEquals(200, publicBrowser.getPath(discordCallback(authorization, "test-success")).statusCode());
         }
@@ -451,11 +456,15 @@ class LocalAdminHttpTest {
             assertTrue(JSON.readTree(missingUrl.body()).path("errors").has("twitch.callbackUrl"));
 
             for (String invalid : List.of("https://bot.example/dashboard/", "https://bot.example?extra=true",
-                    "https://bot.example#fragment", "http://bot.example", "https://user@bot.example")) {
+                    "https://bot.example#fragment", "http://bot.example", "https://user@bot.example",
+                    "https://bot.example:0", "https://bot.example:65536")) {
                 var rejected = admin.post("setup/deployment", Map.of("publicUrl", invalid));
                 assertEquals(400, rejected.statusCode(), rejected::body);
                 assertTrue(JSON.readTree(rejected.body()).path("errors").has("publicUrl"));
             }
+            var ipv6Loopback = admin.post("setup/deployment", Map.of("publicUrl", "http://[0:0:0:0:0:0:0:1]:8080/"));
+            assertEquals(200, ipv6Loopback.statusCode(), ipv6Loopback::body);
+            assertEquals("http://[0:0:0:0:0:0:0:1]:8080", JSON.readTree(ipv6Loopback.body()).path("publicUrl").asString());
             var deployment = admin.post("setup/deployment", Map.of("publicUrl", "https://bot.example:8443/"));
             assertEquals(200, deployment.statusCode(), deployment::body);
             var config = JSON.readTree(deployment.body());
@@ -475,8 +484,8 @@ class LocalAdminHttpTest {
             assertEquals(redirect, persisted.path("discord").path("callbackUrl").asString());
             assertEquals(uri(dashboard.port, "/dashboard/oauth/twitch/callback").toString(),
                     persisted.path("twitch").path("callbackUrl").asString());
-            assertEquals(3, persisted.path("discord").path("oauthRevision").asInt());
-            assertEquals(3, persisted.path("twitch").path("oauthRevision").asInt());
+            assertEquals(4, persisted.path("discord").path("oauthRevision").asInt());
+            assertEquals(4, persisted.path("twitch").path("oauthRevision").asInt());
             assertEquals(redirect, parameter(dashboard.beginDiscord("sign-in"), "redirect_uri"));
         }
     }
@@ -934,11 +943,12 @@ class LocalAdminHttpTest {
             return location(recoveryRequest(credential));
         }
 
-        String recoveryLink(String accountPath, long loginVersion) throws Exception {
+        String recoveryLink(String accountPath, long loginVersion, int publicPort) throws Exception {
             var response = post(accountPath + "recovery-link",
                     Map.of("password", PASSWORD, "reason", "Reviewed prior ownership", "loginVersion", loginVersion));
             assertEquals(200, response.statusCode(), response::body);
             var link = URI.create(JSON.readTree(response.body()).path("url").asString());
+            assertPublicOrigin(link, publicPort);
             assertEquals("/dashboard/", link.getPath());
             assertTrue(link.getFragment().startsWith("recovery="));
             return link.getFragment().substring("recovery=".length());
@@ -1020,11 +1030,18 @@ class LocalAdminHttpTest {
             return send(endpoint, JSON.writeValueAsString(body), "application/json", csrf()).get();
         }
 
-        String beginAuthorizationTest() throws Exception {
+        String beginAuthorizationTest(int publicPort) throws Exception {
             var response = post("discord-authorization-test", Map.of());
             assertEquals(200, response.statusCode(), response::body);
             var url = URI.create(JSON.readTree(response.body()).path("launchUrl").asString());
+            assertPublicOrigin(url, publicPort);
             return url.getRawPath() + "?" + url.getRawQuery();
+        }
+
+        private static void assertPublicOrigin(URI url, int publicPort) {
+            assertEquals("http", url.getScheme());
+            assertEquals("127.0.0.1", url.getHost());
+            assertEquals(publicPort, url.getPort());
         }
 
         String authorizationTestStatus() throws Exception {

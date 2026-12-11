@@ -16,7 +16,7 @@ type DashboardAccount = {
 type AccountPage = { accounts: DashboardAccount[]; hasMore: boolean };
 type RecoveryLink = { url: string; expiresAt: string };
 
-export function DashboardAccounts({ csrf }: { csrf: string }) {
+export function DashboardAccounts({ csrf, checkSession }: { csrf: string; checkSession: () => Promise<boolean> }) {
   const [results, setResults] = useState<AccountPage>();
   const [page, setPage] = useState(0);
   const [query, setQuery] = useState("");
@@ -32,7 +32,9 @@ export function DashboardAccounts({ csrf }: { csrf: string }) {
     const params = new URLSearchParams({ query, page: String(page) });
     adminRequest<AccountPage>(`accounts?${params}`).then(data => {
       if (active) setResults(data);
-    }).catch(() => {
+    }).catch(async failure => {
+      if (!active) return;
+      if (failure instanceof ApiError && failure.status === 401 && !(await checkSession())) return;
       if (active) setError("Dashboard accounts could not be loaded.");
     });
     return () => { active = false; };
@@ -51,7 +53,8 @@ export function DashboardAccounts({ csrf }: { csrf: string }) {
     if (!selected) return;
     const form = event.currentTarget;
     const data = new FormData(form);
-    form.reset();
+    const password = form.elements.namedItem("password");
+    if (password instanceof HTMLInputElement) password.value = "";
     setBusy(true);
     setError("");
     try {
@@ -62,6 +65,7 @@ export function DashboardAccounts({ csrf }: { csrf: string }) {
       setRefresh(current => current + 1);
     } catch (failure) {
       const status = failure instanceof ApiError ? failure.status : 0;
+      if ((status === 401 || status === 403) && !(await checkSession())) return;
       if (status === 412) {
         setSelected(undefined);
         setRefresh(current => current + 1);
@@ -87,7 +91,9 @@ export function DashboardAccounts({ csrf }: { csrf: string }) {
       }
       setNotice("Recovery link revoked.");
       setRefresh(current => current + 1);
-    } catch {
+    } catch (failure) {
+      const status = failure instanceof ApiError ? failure.status : 0;
+      if ((status === 401 || status === 403) && !(await checkSession())) return;
       setError("The recovery link could not be revoked.");
     } finally {
       setBusy(false);
@@ -103,7 +109,7 @@ export function DashboardAccounts({ csrf }: { csrf: string }) {
         <Field name="issued-recovery-link" label="Recovery link" value={link.url} readOnly autoComplete="off" />
         <p className="muted">Share privately with the verified account owner. Expires {new Date(link.expiresAt).toLocaleString()}.</p>
         <button type="button" className="secondary" onClick={() => { setLink(undefined); setSelected(undefined); }}>Done</button>
-      </> : <form onSubmit={issue}>
+      </> : <form key={selected.id} onSubmit={issue}>
         <p className="muted">Whoever receives the link can replace this account's Discord login. Verify ownership before issuing it.</p>
         <Field name="reason" label="How did you verify ownership?" required maxLength={300} />
         <Field name="password" label="Current administrator password" type="password" autoComplete="current-password"

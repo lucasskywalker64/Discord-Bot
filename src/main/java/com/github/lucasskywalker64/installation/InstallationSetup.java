@@ -94,21 +94,39 @@ public class InstallationSetup {
                                   Supplier<Snapshot> save) {
         var current = repository.findById(1).orElseThrow();
         requireStep(current, allowedSteps);
+        var before = ProviderVersion.from(current);
         var inputs = providerInputs(current, discord, twitch, storage);
         var verification = providers.verify(inputs);
         if (!verification.errors().isEmpty()) {
             throw new Rejected(verification.errors(), verification.checks());
         }
 
-        // A concurrent save can change a credential referenced by KEEP while the provider is checking it.
+        // Reject concurrent configuration changes committed while the provider check ran.
         return transactions.execute(_ -> {
             var saved = repository.lock();
             requireStep(saved, allowedSteps);
-            if (!inputs.equals(providerInputs(saved, discord, twitch, storage))) {
+            if (!before.matches(saved, discord != null, twitch != null)
+                    || !inputs.equals(providerInputs(saved, discord, twitch, storage))) {
                 throw new ChangedDuringVerification();
             }
             return save.get().withProviderChecks(verification.checks());
         });
+    }
+
+    private record ProviderVersion(SetupStep setupStep, long discordBotRevision, long discordOauthRevision,
+                                   boolean twitchEnabled, long twitchOauthRevision) {
+        private static ProviderVersion from(InstallationConfigurationEntity entity) {
+            return new ProviderVersion(entity.setupStep, entity.discordBotRevision, entity.discordOauthRevision,
+                    entity.twitchEnabled, entity.twitchOauthRevision);
+        }
+
+        private boolean matches(InstallationConfigurationEntity saved, boolean checkDiscord, boolean checkTwitch) {
+            return setupStep == saved.setupStep
+                    && (!checkDiscord || (discordBotRevision == saved.discordBotRevision
+                            && discordOauthRevision == saved.discordOauthRevision))
+                    && (!checkTwitch || (twitchEnabled == saved.twitchEnabled
+                            && twitchOauthRevision == saved.twitchOauthRevision));
+        }
     }
 
     private static ProviderConfigurationChecks.Inputs providerInputs(InstallationConfigurationEntity saved,

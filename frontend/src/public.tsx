@@ -125,7 +125,9 @@ function PublicDashboard() {
     {session ? replacement ? <Panel title={isRecovery ? "Recover Discord login" : "Replace Discord login"}>
         <p>Current login <strong>{replacement.current.username}</strong> ({replacement.current.id})</p>
         <p>Proposed login <strong>{replacement.proposed.username}</strong> ({replacement.proposed.id})</p>
-        <p className="muted">Confirming signs out your old dashboard sessions.</p>
+        <p className="muted">{!isRecovery && replacement.current.id === replacement.proposed.id
+          ? "This is already your current Discord login. Confirming keeps your existing dashboard sessions signed in."
+          : "Confirming signs out your old dashboard sessions."}</p>
         <div className="form-actions">
           <button className="primary" disabled={saving} onClick={() => void confirm()}>Confirm Discord login</button>
           <form method="post" action={isRecovery ? "/dashboard/api/discard-recovery" : "/dashboard/api/discard-replacement"}>
