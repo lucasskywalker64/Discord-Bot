@@ -47,9 +47,11 @@ Repository label mapping for triage roles. See `docs/agents/triage-labels.md`.
 
 Single-context layout (`GLOSSARY.md`, `docs/adr/`, and `#36`). See `docs/agents/domain.md`.
 
-### Verification
+### Build and test entrypoints
 
-Build, Testcontainers, and frontend verification commands. See `docs/agents/verification.md`.
+Run full verification through the Maven Wrapper (`./mvnw -B -ntp verify` on Unix
+or `.\mvnw.cmd -B -ntp verify` on Windows), which builds both React dashboards
+and runs the JUnit + Testcontainers PostgreSQL suite.
 
 ### Git worktrees
 
