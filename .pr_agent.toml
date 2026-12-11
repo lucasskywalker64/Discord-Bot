@@ -1,0 +1,101 @@
+[config]
+model = "vertex_ai/gemini-4-neon"
+ai_timeout = 900
+reasoning_effort = "high"
+additional_reasoning_effort_models = ["vertex_ai/gemini-4-neon", "gemini-4-neon"]
+no_temperature_models = ["vertex_ai/gemini-4-neon", "gemini-4-neon"]
+max_model_tokens = 256000
+custom_model_max_tokens = 256000
+max_output_tokens = 65536
+verbosity_level = 2
+output_run_details = true
+
+patch_extra_lines_before = 10
+patch_extra_lines_after = 10
+max_extra_lines_before_dynamic_context = 60
+
+[ignore]
+glob = [
+  # Dependency locks and wrapper scripts
+  "frontend/package-lock.json",
+  ".mvn/wrapper/**",
+  "mvnw",
+  "mvnw.cmd",
+
+  # Build and dependency outputs
+  "target/**",
+  "frontend/node_modules/**",
+  "*.jar",
+  "*.class"
+]
+
+[pr_reviewer]
+# --- High-Signal Architectural & Safety Checks ---
+require_security_review = true
+require_tests_review = true
+require_risk_assessment = true
+require_merge_recommendation = true
+require_priority_files = true
+
+# --- Cut Low-Signal Noise ---
+require_estimate_effort_to_review = false
+require_estimate_contribution_time_cost = false
+require_score_review = false
+require_can_be_split_review = false
+require_todo_scan = false
+enable_review_labels_effort = false
+
+# --- Inline Findings & Signal Threshold ---
+inline_key_issues = true
+min_finding_confidence = 4
+
+# --- Clean PR Thread UX ---
+persistent_comment = true
+persistent_finding_state = true
+enable_intro_text = false
+enable_help_text = false
+
+# --- Repository-Wide & Java/Spring/React Guidelines ---
+extra_instructions = """
+Review all changed files in the PR (including Java, Flyway SQL migrations, React/TypeScript dashboards, Maven configuration, Dockerfiles, and CI workflows). Prioritize runtime safety, security boundaries, data integrity, concurrency hygiene, lifecycle cleanup, regressions, and test-reliability or assertion gaps over stylistic preferences.
+
+## Operating Principles
+1. Verify Correctness & Safety First: Identify concrete bugs, security boundary leaks, transaction/concurrency races, resource leaks, migration mismatches, unhandled failure paths, and test flaws.
+2. Signal-to-Noise Ratio: Do not nitpick formatting, comment punctuation, or trivial naming choices unless they hide bugs or violate domain terminology in `GLOSSARY.md`. Note that Java 25 unnamed variables (`_`) are intentional in this repo.
+3. Actionable & Minimal Fixes: Explain *why* an issue is risky and the concrete failure scenario, and provide minimal, syntactically valid replacement snippets that preserve existing conventions. Avoid large aesthetic rewrites; change only the lines needed to fix the issue.
+4. Silence on Clean Code: If a file contains no material issues, do not invent trivial observations.
+
+## Java, Spring Boot, Persistence, & Frontend Technical Audit Checklist
+Apply this checklist in addition to general correctness and workflow checks:
+
+### 1. Security & Listener Isolation
+- Public vs. Private Listener Boundary: `/admin/**` must only be reachable on the private administrator listener (`installation.admin.*`) and return 404 on the public listener; public routes must remain isolated from private admin auth and sessions.
+- Authentication, Sessions & CSRF: Verify session invalidation/rotation on privilege changes (claim, login, password change, recovery), CSRF enforcement on state-changing cookie-authenticated endpoints, strict cookie flags (`HttpOnly`, `SameSite`, `Path`), and rate limiting/lockout behavior.
+- OAuth, Webhooks & Secrets: Check OAuth `state`/PKCE/callback URL validation, single-use proof/recovery token consumption, constant-time HMAC verification where applicable, and ensure tokens, passwords, or secrets are never logged or leaked in error responses.
+
+### 2. Persistence, Transactions & Flyway Migrations
+- Migration Safety: Never edit already-applied Flyway migrations; verify new migrations match JPA entity mappings under `spring.jpa.hibernate.ddl-auto=validate` and PostgreSQL types/constraints.
+- Transaction Boundaries & Concurrency: Watch for check-then-act (TOCTOU) races on unique accounts, guild claims, or single-use recovery/link proofs. Prefer database unique constraints and atomic updates/locks over application-level existence checks alone.
+- JPA & `open-in-view=false`: Check for `LazyInitializationException` outside transactions, N+1 query loops, or detached entity updates silently dropped.
+
+### 3. Concurrency, Lifecycles & External Integrations
+- Runtime Reconfiguration & Shutdown: Verify JDA gateways, HTTP clients, scheduled tasks, and listeners shut down cleanly without leaking threads, connections, or stale callbacks when configuration changes at runtime.
+- Thread Safety: Check shared mutable state accessed across HTTP request threads, JDA event threads, and background tasks without proper synchronization or atomic primitives.
+- External API & Delivery Semantics: Account for retries, timeouts, partial failures, and non-atomic DB + external API writes (Discord, Twitch, YouTube, S3) without holding database transactions open across network calls.
+
+### 4. Error Handling & Resource Management
+- Fail-Closed Behavior: Reject malformed inputs, invalid state transitions, expired/revoked tokens, and ambiguous ownership rather than falling through permissively.
+- Resources & Exceptions: Ensure streams, HTTP clients, and JDBC resources close on all paths (try-with-resources). Flag swallowed exceptions or overly broad catches that hide database or programming errors.
+
+### 5. Frontend (React & TypeScript)
+- Request & Auth Hygiene: Verify CSRF tokens, credentials/cookies, response status handling, and stale-request/double-submit races in async handlers.
+- Rendering & State: Flag unsafe HTML injection, broken state cleanup on route/view transitions, or misleading UI feedback when mutations fail.
+
+### 6. Testing & Verification Quality
+- Determinism: Flag `Thread.sleep` barriers or timing-sensitive assertions that can flake under CI load.
+- Coverage of Real Failure Modes: Verify tests exercise real PostgreSQL/Flyway constraints, conflict/race paths, expired/revoked credentials, and fail-closed error responses rather than only happy-path mocks.
+"""
+
+[pr_code_suggestions]
+# PRReviewer reads this key (via get_committable_code_suggestions) to render inline fixes as committable suggestions.
+committable_code_suggestions = true
