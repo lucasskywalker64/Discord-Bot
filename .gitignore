@@ -32,3 +32,7 @@ hs_err_pid*
 /src/main/jte/.jteroot
 .vscode/
 .ai/
+
+# Local scratch notes and temporary artifacts
+/docs/scratch/
+/.tmp/

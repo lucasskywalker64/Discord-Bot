@@ -2,7 +2,7 @@ name: Verify
 
 on:
   push:
-    branches: [develop]
+    branches: [develop, main]
   pull_request:
     branches: [develop, main]
 
@@ -10,7 +10,75 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      verify: ${{ steps.filter.outputs.verify }}
+    steps:
+      - name: List changed pull request files
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[] | .filename, (.previous_filename // empty)' > changed-files.txt
+
+      - name: Classify changed paths
+        id: filter
+        shell: python
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files || 0 }}
+        run: |
+          import os
+          from pathlib import Path
+
+          event = os.environ.get('EVENT_NAME', '')
+          changed_count = int(os.environ.get('PR_CHANGED_FILES', '0') or '0')
+          files_path = Path('changed-files.txt')
+          files = (
+              [line.strip() for line in files_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+              if event == 'pull_request' and files_path.is_file()
+              else []
+          )
+
+          ignored_root_files = {
+              '.pr_agent.toml',
+              '.pre-commit-config.yaml',
+              '.gitignore',
+              '.gitattributes',
+          }
+
+          if event != 'pull_request' or changed_count > 3000 or not files:
+              verify = True
+          else:
+              verify = False
+              for path in files:
+                  if path == '.github/workflows/verify.yml':
+                      verify = True
+                      break
+                  matched_ignored = (
+                      path.startswith(('docs/', '.github/'))
+                      or ('/' not in path and path.endswith('.md'))
+                      or path in ignored_root_files
+                  )
+                  if not matched_ignored:
+                      verify = True
+                      break
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f"verify={'true' if verify else 'false'}\n")
+
   verify:
+    name: Verify
+    needs: changes
+    if: needs.changes.outputs.verify == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -22,3 +90,25 @@ jobs:
           java-version: '25.0.5+8'
           cache: maven
       - run: ./mvnw -B -ntp verify
+
+  ci-passed:
+    name: ci-passed
+    needs: [changes, verify]
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      CHANGES_RESULT: ${{ needs.changes.result }}
+      VERIFY_RESULT: ${{ needs.verify.result }}
+    steps:
+      - name: Verify required CI jobs succeeded or were legitimately skipped
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes job did not succeed: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+          if [ "$VERIFY_RESULT" != "success" ] && [ "$VERIFY_RESULT" != "skipped" ]; then
+            echo "verify job did not pass: $VERIFY_RESULT" >&2
+            exit 1
+          fi
