@@ -59,12 +59,17 @@ public class GeneralMemberCountAdd implements SubcommandModule {
         }
         String selectedChannelId = channelId;
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture
-                .supplyAsync(() -> transactions.execute(status -> readOrSet(context.guildId(), selectedChannelId)), executor)
+                .supplyAsync(() -> transactions.execute(_ -> readOrSet(context, selectedChannelId)), executor)
                 .thenCompose(message -> hook.editOriginal(message).submit()));
     }
 
-    private String readOrSet(String guildId, String channelId) {
-        var configuration = configurations.findById(guildId).orElseThrow();
+    private String readOrSet(CommandContext context, String channelId) {
+        var guildId = context.guildId();
+        var found = configurations.owned(guildId, context.actorId());
+        if (found.isEmpty()) {
+            return "Only the current guild owner can read or change this setting.";
+        }
+        var configuration = found.orElseThrow();
         if (channelId != null) {
             configurations.saveAndFlush(new GuildConfiguration(guildId, channelId));
             return "Member-count voice channel set to <#%s>.".formatted(channelId);

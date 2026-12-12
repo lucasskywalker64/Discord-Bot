@@ -59,6 +59,227 @@ class LocalAdminHttpTest {
     private final TestClock clock = new TestClock();
 
     @Test
+    void enrollmentRequiresLiveProofAndOneAccountOwnsTheGuild() throws Exception {
+        try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort()); var other = new Browser(owner.port)) {
+            saveDiscordOAuth(admin, owner.port);
+            owner.signInAs("101");
+            other.signInAs("202");
+            assertEquals(403, owner.guild("prepare?id=222"));
+            assertEquals(204, owner.guild("prepare?id=111"));
+            var preparation = owner.guilds().path("preparation");
+            assertTrue(preparation.path("invite").asString().contains("guild_id=111"));
+            String confirm = "confirm?attempt=" + preparation.path("attempt").asString();
+            assertEquals(409, other.guild(confirm));
+            assertEquals(409, owner.guild(confirm));
+            providers.guildOwners.put("111", "202");
+            assertEquals(403, owner.guild(confirm));
+            providers.guildOwners.put("111", "101");
+            assertEquals(204, owner.guild(confirm));
+            assertEquals(204, owner.guild(confirm));
+            assertEquals("111", owner.guilds().path("current").path("id").asString());
+            assertEquals(409, other.guild("prepare?id=111"));
+            assertEquals(403, other.guild("detach?id=111&enrollment=" + preparation.path("attempt").asString()));
+        }
+    }
+
+    @Test
+    void switchSurvivesLostLeaveResponseAndRestart() throws Exception {
+        providers.discovery = providers.discovery.replace("false", "true");
+        providers.guildOwners.put("111", "101");
+        providers.guildOwners.put("222", "101");
+        providers.failLeave = true;
+        try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort())) {
+            saveDiscordOAuth(admin, owner.port);
+            owner.signInAs("101");
+            assertEquals(204, owner.guild("prepare?id=111"));
+            assertEquals(409, owner.guild("prepare?id=222"));
+            assertEquals(204, owner.confirmGuild());
+            assertEquals(204, owner.guild("prepare?id=222"));
+            clock.advance(Duration.ofDays(3));
+            assertEquals(401, owner.guild("confirm?attempt=" + UUID.randomUUID()));
+            owner.signInAs("101");
+            assertEquals(204, owner.confirmGuild());
+            owner.awaitGuild("LEAVING", "111");
+            assertEquals("222", owner.guilds().path("destination").path("id").asString());
+            for (int i = 0; i < 50 && providers.guildOwners.containsKey("111"); i++) Thread.sleep(100);
+            assertFalse(providers.guildOwners.containsKey("111"));
+        }
+        clock.advance(Duration.ofMinutes(5));
+        try (var application = startApplication(); var owner = new Browser(webServer(application).getPort())) {
+            owner.signInAs("101");
+            owner.awaitGuild("ACTIVE", "222");
+            assertTrue(owner.guilds().path("destination").isNull());
+        }
+    }
+
+    @Test
+    void absentBotReleaseNeedsApprovalAndFreshProofFromTheSameOwner() throws Exception {
+        try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort()); var bob = new Browser(owner.port)) {
+            saveDiscordOAuth(admin, owner.port);
+            providers.guildOwners.put("111", "101");
+            owner.signInAs("101");
+            assertEquals(204, owner.guild("prepare?id=111"));
+            assertEquals(204, owner.confirmGuild());
+            providers.guildOwners.clear();
+            bob.signInAs("202");
+            var request = bob.beginDiscord("guilds/request-release?id=111");
+            assertEquals("/dashboard/", location(bob.getPath(discordCallback(request, "202"))));
+            var review = JSON.readTree(admin.get("accounts/releases").body()).get(0);
+            String path = "accounts/releases/" + review.path("id").asString();
+            assertEquals(404, bob.getPath("/admin/api/" + path).statusCode());
+            assertEquals(401, admin.post(path, Map.of("password", "bad", "reason", "checked", "approve", true)).statusCode());
+            assertEquals(204, admin.post(path, Map.of("password", PASSWORD, "reason", "internal evidence",
+                    "approve", true)).statusCode());
+            assertFalse(bob.guilds().toString().contains("internal evidence"));
+            assertEquals("APPROVED", bob.guilds().path("requests").get(0).path("status").asString());
+            String prove = "guilds/prove-release?id=" + review.path("id").asString();
+            var wrongUser = bob.beginDiscord(prove);
+            assertEquals("/dashboard/?oauth=rejected", location(bob.getPath(discordCallback(wrongUser, "303"))));
+            var proof = bob.beginDiscord(prove);
+            assertEquals("/dashboard/", location(bob.getPath(discordCallback(proof, "202"))));
+            for (int i = 0; i < 50 && !owner.guilds().path("current").isNull(); i++) Thread.sleep(100);
+            assertTrue(owner.guilds().path("current").isNull());
+            assertTrue(bob.guilds().path("current").isNull());
+            assertEquals("RESOLVED", bob.guilds().path("requests").get(0).path("status").asString());
+        }
+    }
+
+    @Test
+    void racingSelectionsAndCompetingClaimsCannotOverwriteAnEnrollment() throws Exception {
+        providers.discovery = providers.discovery.replace("false", "true");
+        try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort()); var other = new Browser(owner.port)) {
+            saveDiscordOAuth(admin, owner.port);
+            owner.signInAs("101");
+            other.signInAs("202");
+            String csrf = owner.dashboardCsrf();
+            assertEquals(403, owner.dashboardPost("guilds/prepare?id=111", null).statusCode());
+            var first = owner.sendDashboard("guilds/prepare?id=111", null, csrf);
+            var second = owner.sendDashboard("guilds/prepare?id=222", null, csrf);
+            assertEquals(List.of(204, 409), java.util.stream.Stream.of(first.get(), second.get())
+                    .map(HttpResponse::statusCode).sorted().toList());
+            String selected = owner.guilds().path("preparation").path("id").asString();
+            assertEquals(204, other.guild("prepare?id=" + selected));
+            providers.guildOwners.put(selected, "101");
+            clock.advance(Duration.ofMinutes(11));
+            assertEquals(428, owner.confirmGuild());
+            owner.getPath(discordCallback(owner.beginDiscord("reauthenticate"), "101"));
+            assertEquals(204, owner.confirmGuild());
+            providers.guildOwners.put(selected, "202");
+            other.getPath(discordCallback(other.beginDiscord("reauthenticate"), "202"));
+            assertEquals(409, other.confirmGuild());
+            assertEquals(selected, owner.guilds().path("current").path("id").asString());
+            assertTrue(other.guilds().path("current").isNull());
+        }
+    }
+
+    @Test
+    void stalledReservationExpiresWithoutRestoringTheOldGuild() throws Exception {
+        providers.discovery = providers.discovery.replace("false", "true");
+        providers.guildOwners.put("111", "101");
+        providers.guildOwners.put("222", "101");
+        try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort())) {
+            saveDiscordOAuth(admin, owner.port);
+            owner.signInAs("101");
+            assertEquals(204, owner.guild("prepare?id=111"));
+            assertEquals(204, owner.confirmGuild());
+            providers.status("/discord/guilds/111", 503);
+            assertEquals(204, owner.guild("prepare?id=222"));
+            assertEquals(204, owner.confirmGuild());
+            clock.advance(Duration.ofHours(25));
+            owner.signInAs("101");
+            for (int i = 0; i < 50 && !owner.guilds().path("destination").isNull(); i++) Thread.sleep(100);
+            assertTrue(owner.guilds().path("destination").isNull());
+            assertEquals("EXPIRED", owner.guilds().path("notice").asString());
+            owner.awaitGuild("LEAVING", "111");
+            assertEquals(204, owner.guild("prepare?id=222"));
+            assertEquals(409, owner.confirmGuild());
+        }
+    }
+
+    @Test
+    void replacementOfLoginRequiresReconfirmationAndSupportsAbandonment() throws Exception {
+        providers.discovery = providers.discovery.replace("false", "true");
+        providers.guildOwners.put("111", "101");
+        providers.guildOwners.put("222", "101");
+        try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort())) {
+            saveDiscordOAuth(admin, owner.port);
+            owner.signInAs("101");
+            assertEquals(204, owner.guild("prepare?id=111"));
+            assertEquals(204, owner.confirmGuild());
+            providers.status("/discord/guilds/111", 503);
+            assertEquals(204, owner.guild("prepare?id=222"));
+            assertEquals(204, owner.confirmGuild());
+            var target = owner.guilds().path("destination").path("enrollment").asString();
+            assertEquals(204, owner.confirmReplacement(owner.proveReplacement("202")).statusCode());
+            assertTrue(owner.guilds().path("destination").path("needsProof").asBoolean());
+            assertEquals(403, owner.guild("reconfirm?enrollment=" + target));
+            providers.guildOwners.put("222", "202");
+            assertEquals(204, owner.guild("reconfirm?enrollment=" + target));
+            assertFalse(owner.guilds().path("destination").path("needsProof").asBoolean());
+            assertEquals(204, owner.guild("abandon?enrollment=" + target));
+            assertTrue(owner.guilds().path("destination").isNull());
+            owner.awaitGuild("LEAVING", "111");
+        }
+    }
+
+    @Test
+    void reviewedReleaseRejectsStaleOwnershipAndVoluntaryDepartureResolvesResubmission() throws Exception {
+        providers.guildOwners.put("111", "101");
+        try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort()); var bob = new Browser(owner.port)) {
+            saveDiscordOAuth(admin, owner.port);
+            owner.signInAs("101");
+            assertEquals(204, owner.guild("prepare?id=111"));
+            assertEquals(204, owner.confirmGuild());
+            providers.guildOwners.put("111", "202");
+            bob.signInAs("202");
+            String request = "guilds/request-release?id=111";
+            bob.getPath(discordCallback(bob.beginDiscord(request), "202"));
+            var id = bob.guilds().path("requests").get(0).path("id").asString();
+            String review = "accounts/releases/" + id;
+            providers.guildOwners.put("111", "303");
+            assertEquals(409, admin.post(review,
+                    Map.of("password", PASSWORD, "reason", "Reviewed", "approve", true)).statusCode());
+            assertEquals(204, admin.post(review,
+                    Map.of("password", PASSWORD, "reason", "Ownership changed", "approve", false)).statusCode());
+            assertEquals("Ownership changed", bob.guilds().path("requests").get(0).path("reason").asString());
+            providers.guildOwners.put("111", "202");
+            clock.advance(Duration.ofSeconds(1));
+            bob.getPath(discordCallback(bob.beginDiscord(request), "202"));
+            var pending = bob.guilds().path("requests").get(0);
+            assertEquals("PENDING", pending.path("status").asString());
+            String enrollment = owner.guilds().path("current").path("enrollment").asString();
+            assertEquals(204, owner.guild("detach?id=111&enrollment=" + enrollment));
+            for (int i = 0; i < 50 && !owner.guilds().path("current").isNull(); i++) Thread.sleep(100);
+            assertEquals("RESOLVED", bob.guilds().path("requests").get(0).path("status").asString());
+        }
+    }
+
+    @Test
+    void discoversOnlyOwnedGuildsAndRefreshesInTheSameSession() throws Exception {
+        try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort())) {
+            saveDiscordOAuth(admin, owner.port);
+            owner.signInAs("101");
+            var owned = owner.guilds().path("owned");
+            assertEquals(1, owned.size());
+            assertEquals("111", owned.get(0).path("id").asString());
+            var refresh = owner.beginDiscord("guilds/refresh");
+            assertEquals("/dashboard/?oauth=rejected", location(owner.getPath(discordCallback(refresh, "202"))));
+            assertEquals(owned, owner.guilds().path("owned"));
+            refresh = owner.beginDiscord("guilds/refresh");
+            assertEquals("/dashboard/", location(owner.getPath(discordCallback(refresh, "101"))));
+            assertEquals("101", owner.dashboardAccount().path("discordId").asString());
+        }
+    }
+
+    @Test
     void savedRecoveryCodeChangesTheSameAccountWithoutAnAdministrator() throws Exception {
         try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
              var owner = new Browser(webServer(application).getPort()); var claimant = new Browser(owner.port);
@@ -388,7 +609,7 @@ class LocalAdminHttpTest {
 
             var authorization = first.beginDiscord("sign-in");
             assertEquals("none", parameter(authorization, "prompt"));
-            assertEquals("identify", parameter(authorization, "scope"));
+            assertEquals("identify guilds", parameter(authorization, "scope"));
             assertEquals("S256", parameter(authorization, "code_challenge_method"));
             providers.expectDiscordChallenge("101", parameter(authorization, "code_challenge"));
             assertEquals(uri(first.port, "/dashboard/oauth/discord/callback").toString(),
@@ -532,7 +753,8 @@ class LocalAdminHttpTest {
         try (var connection = DriverManager.getConnection(
                 postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
              var update = connection.prepareStatement("""
-                     UPDATE dashboard_account SET primary_twitch_id = '720', managed_guild_id = '820' WHERE id = ?
+                     WITH owner AS (UPDATE dashboard_account SET primary_twitch_id = '720' WHERE id = ? RETURNING id)
+                     INSERT INTO guild_claim (guild_id, account_id, state) SELECT '820', id, 'ACTIVE' FROM owner
                      """)) {
             update.setObject(1, accountId);
             assertEquals(1, update.executeUpdate());
@@ -543,7 +765,8 @@ class LocalAdminHttpTest {
         try (var connection = DriverManager.getConnection(
                 postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
              var select = connection.prepareStatement("""
-                     SELECT primary_twitch_id, managed_guild_id FROM dashboard_account WHERE id = ?
+                     SELECT primary_twitch_id, guild_id AS managed_guild_id FROM dashboard_account
+                     JOIN guild_claim ON account_id = id WHERE id = ?
                      """)) {
             select.setObject(1, accountId);
             try (var links = select.executeQuery()) {
@@ -989,6 +1212,31 @@ class LocalAdminHttpTest {
                     .header("Content-Type", "application/x-www-form-urlencoded").timeout(Duration.ofSeconds(8))
                     .POST(HttpRequest.BodyPublishers.ofString(body));
             return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+        }
+
+        int confirmGuild() throws Exception {
+            return guild("confirm?attempt=" + guilds().path("preparation").path("attempt").asString());
+        }
+
+        void awaitGuild(String state, String guildId) throws Exception {
+            for (int i = 0; i < 75; i++) {
+                var current = guilds().path("current");
+                if (state.equals(current.path("state").asString("")) && guildId.equals(current.path("id").asString(""))) {
+                    return;
+                }
+                Thread.sleep(100);
+            }
+            throw new AssertionError(guilds().toString());
+        }
+
+        int guild(String action) throws Exception {
+            return dashboardPost("guilds/" + action, dashboardCsrf()).statusCode();
+        }
+
+        JsonNode guilds() throws Exception {
+            var response = getPath("/dashboard/api/guilds");
+            assertEquals(200, response.statusCode(), response::body);
+            return JSON.readTree(response.body());
         }
 
         JsonNode dashboardAccount() throws Exception {

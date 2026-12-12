@@ -1,5 +1,6 @@
 package com.github.lucasskywalker64.installation.admin;
 
+import com.github.lucasskywalker64.dashboard.GuildReleases;
 import com.github.lucasskywalker64.dashboard.DashboardRecovery;
 import com.github.lucasskywalker64.dashboard.DiscordDashboardOAuth;
 import org.jspecify.annotations.Nullable;
@@ -17,6 +18,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.List;
 import java.util.UUID;
 
 @RestController
@@ -28,9 +30,41 @@ class DashboardAccountsAdminController {
     private final DashboardRecovery recovery;
     private final LocalAdministrator administrator;
 
-    DashboardAccountsAdminController(DashboardRecovery recovery, LocalAdministrator administrator) {
+    private final GuildReleases releases;
+
+    DashboardAccountsAdminController(DashboardRecovery recovery, LocalAdministrator administrator,
+                                     GuildReleases releases) {
+        this.releases = releases;
         this.recovery = recovery;
         this.administrator = administrator;
+    }
+
+    @GetMapping("/releases")
+    List<GuildReleases.Review> pending() {
+        return releases.pending();
+    }
+
+    @PostMapping("/releases/{id}")
+    ResponseEntity<Void> review(@PathVariable UUID id, @RequestBody Decision request,
+                              @AuthenticationPrincipal LocalAdministrator.AdminPrincipal principal) {
+        String reason = request.reason() == null ? "" : request.reason().strip();
+        if (reason.isEmpty() || reason.length() > MAX_REASON_LENGTH || request.approve() == null) {
+            return ResponseEntity.badRequest().build();
+        }
+        administrator.verifyCurrentPassword(principal, request.password());
+        try {
+            releases.review(id, request.approve(), reason, principal.username());
+            return ResponseEntity.noContent().build();
+        } catch (org.springframework.web.client.RestClientException _) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
+        }
+    }
+
+    record Decision(@Nullable Boolean approve, @Nullable String password, @Nullable String reason) {
+        @Override
+        public String toString() {
+            return "Decision[redacted]";
+        }
     }
 
     @GetMapping

@@ -11,6 +11,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -25,6 +26,7 @@ public class GuildCommandRegistration {
     private final CommandRegistry commands;
     private final ScheduledExecutorService scheduler;
     private final Map<String, Registration> pending = new HashMap<>();
+    private final Map<String, UUID> registered = new HashMap<>();
     private boolean running;
     private long generation;
 
@@ -49,6 +51,21 @@ public class GuildCommandRegistration {
             }
         });
         pending.clear();
+        registered.clear();
+    }
+
+    public synchronized boolean ready(String id) {
+        return configuredGuilds.contains(id) && configuredGuilds.snapshot().get(id) != null
+                && configuredGuilds.snapshot().get(id).equals(registered.get(id));
+    }
+
+    synchronized void refresh(Guild guild) {
+        register(guild, generation);
+    }
+
+    synchronized void discardStale() {
+        registered.entrySet().removeIf(e -> !e.getValue().equals(configuredGuilds.snapshot().get(e.getKey())));
+        pending.values().removeIf(registration -> !registration.current());
     }
 
     synchronized void register(Guild guild, long session) {
@@ -56,7 +73,10 @@ public class GuildCommandRegistration {
                 || pending.containsKey(guild.getId())) {
             return;
         }
-        var registration = new Registration(guild);
+        var enrollment = configuredGuilds.snapshot().get(guild.getId());
+        if (enrollment == null) return;
+        registered.remove(guild.getId());
+        var registration = new Registration(guild, enrollment);
         pending.put(guild.getId(), registration);
         attempt(registration);
     }
@@ -65,7 +85,7 @@ public class GuildCommandRegistration {
         if (!running || pending.get(registration.guild.getId()) != registration) {
             return;
         }
-        if (!configuredGuilds.contains(registration.guild.getId())) {
+        if (!registration.current()) {
             pending.remove(registration.guild.getId());
             return;
         }
@@ -80,7 +100,9 @@ public class GuildCommandRegistration {
     }
 
     private synchronized void complete(Registration registration) {
-        pending.remove(registration.guild.getId(), registration);
+        if (pending.remove(registration.guild.getId(), registration) && registration.current()) {
+            registered.put(registration.guild.getId(), registration.enrollment);
+        }
     }
 
     private synchronized void failed(Registration registration, Throwable failure) {
@@ -117,13 +139,20 @@ public class GuildCommandRegistration {
         return false;
     }
 
-    private static class Registration {
+    private class Registration {
+        private final UUID enrollment;
         private final Guild guild;
         private int attempt;
         private ScheduledFuture<?> retry;
 
-        private Registration(Guild guild) {
+        private Registration(Guild guild, UUID enrollment) {
+            this.enrollment = enrollment;
             this.guild = guild;
+        }
+
+        private boolean current() {
+            return configuredGuilds.contains(guild.getId())
+                    && enrollment.equals(configuredGuilds.snapshot().get(guild.getId()));
         }
     }
 }

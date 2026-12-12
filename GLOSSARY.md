@@ -22,6 +22,30 @@ A persistent account with one current Discord identity, at most one connected st
 A Discord server served by the bot.
 _Avoid_: Server, when it could mean the machine hosting the bot.
 
+**Guild enrollment**:
+The association between a **Dashboard account** and its managed **Guild**. Transferring ownership on Discord leaves this association in place.
+
+**Suspended enrollment**:
+A **Guild enrollment** that retains its settings but pauses service after the bot is removed. Reinviting the bot alone does not resume service.
+
+**Guild detachment**:
+The **Dashboard user**'s decision to end their account's **Guild enrollment** and clear its operational settings.
+
+**Guild release request**:
+A current Discord owner's request for an **Administrator** to end a **Guild enrollment** held by another **Dashboard account**.
+
+**Conditional release approval**:
+An **Administrator**'s approval of a **Guild release request** that still requires the requester to prove current ownership. The **Guild enrollment** remains in place until that proof succeeds.
+
+**Guild release**:
+The end of a **Guild enrollment** and removal of its operational settings following an **Administrator**'s review and verification of current ownership. The owner can then enroll the **Guild** independently.
+
+**Guild replacement**:
+A switch from one managed **Guild** to another on the same **Dashboard account**. Confirming the switch commits the account to leaving the old guild even if enrollment of the new guild fails.
+
+**Destination reservation**:
+An exclusive claim on a **Guild** for a confirmed **Guild replacement**. It holds the guild for the **Dashboard account** until activation, abandonment, loss of ownership or expiry.
+
 **Transcript reader**:
 A person authorized to view a retained ticket transcript, independently of having a dashboard account.
 
