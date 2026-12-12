@@ -19,6 +19,7 @@ import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 import net.dv8tion.jda.api.requests.ErrorResponse;
 import net.dv8tion.jda.api.requests.Response;
 import net.dv8tion.jda.api.events.guild.GuildAvailableEvent;
+import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
 import net.dv8tion.jda.api.events.guild.GuildJoinEvent;
 import net.dv8tion.jda.api.events.guild.GuildReadyEvent;
 import net.dv8tion.jda.api.events.guild.UnavailableGuildJoinedEvent;
@@ -117,6 +118,34 @@ class DiscordAdapterTest {
     void configureConnection() throws InterruptedException {
         when(builder.build()).thenReturn(discord);
         when(discord.awaitShutdown(Duration.ofSeconds(10))).thenReturn(true);
+    }
+
+    @Test
+    void reinvitationDoesNotResumeARemovedGuild() throws Exception {
+        String guildId = "100000000000000070";
+        try (var application = startApplication()) {
+            application.getBean(GuildConfigurationRepository.class).saveAndFlush(new GuildConfiguration(guildId, null));
+            var listener = listener();
+            var guild = guild(guildId);
+            var jdbc = application.getBean(JdbcTemplate.class);
+            var snapshot = application.getBean(ConfiguredGuilds.class);
+            jdbc.execute("ALTER TABLE guild_configuration RENAME TO unavailable_for_removal");
+            try {
+                assertThrows(DataAccessException.class, snapshot::refresh);
+                listener.onEvent(new GuildLeaveEvent(discord, 1, guild));
+            } finally {
+                jdbc.execute("ALTER TABLE unavailable_for_removal RENAME TO guild_configuration");
+            }
+            snapshot.refresh();
+            listener.onEvent(new GuildJoinEvent(discord, 2, guild));
+            verify(guild, never()).updateCommands();
+            Thread.sleep(1500);
+        }
+        try (var _ = startApplication()) {
+            var guild = guild(guildId);
+            listener().onEvent(new GuildReadyEvent(discord, 3, guild));
+            verify(guild, never()).updateCommands();
+        }
     }
 
     @Test
@@ -795,7 +824,16 @@ class DiscordAdapterTest {
     }
 
     private EventListener listener() {
-        // Fixtures provision guilds after startup; reload before delivering gateway events.
+        // These routing fixtures enroll every configured guild before delivering gateway events.
+        activeApplication.getBean(JdbcTemplate.class).execute("""
+                WITH accounts AS (
+                    INSERT INTO dashboard_account(id,discord_id,discord_username)
+                    SELECT gen_random_uuid(),guild_id,'owner' FROM guild_configuration
+                    ON CONFLICT(discord_id) DO UPDATE SET discord_username='owner' RETURNING *
+                )
+                INSERT INTO guild_claim(guild_id,account_id,state)
+                SELECT discord_id,id,'ACTIVE' FROM accounts ON CONFLICT DO NOTHING
+                """);
         activeApplication.getBean(ConfiguredGuilds.class).refresh();
         var listener = ArgumentCaptor.forClass(Object.class);
         verify(builder, atLeastOnce()).addEventListeners(listener.capture());

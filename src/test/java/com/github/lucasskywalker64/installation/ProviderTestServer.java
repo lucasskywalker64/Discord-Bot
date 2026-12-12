@@ -21,6 +21,11 @@ public final class ProviderTestServer implements AutoCloseable {
     private final HttpServer server;
     private final Map<String, Integer> statuses = new ConcurrentHashMap<>();
     private final Map<String, Received> requests = new ConcurrentHashMap<>();
+    public volatile String discovery = """
+            [{"id":"111","name":"First","owner":true},{"id":"222","name":"Other","owner":false}]
+            """;
+    public volatile boolean failLeave;
+    public final Map<String, String> guildOwners = new ConcurrentHashMap<>();
     private final Map<String, String> discordChallenges = new ConcurrentHashMap<>();
     private final List<Received> storageRequests = new CopyOnWriteArrayList<>();
     private final Map<String, String> storageObjects = new ConcurrentHashMap<>();
@@ -31,7 +36,31 @@ public final class ProviderTestServer implements AutoCloseable {
 
     public ProviderTestServer() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/discord/guilds/", request -> {
+            String id = request.getRequestURI().getPath().substring("/discord/guilds/".length());
+            String owner = guildOwners.get(id);
+            if (owner == null) {
+                try (request) {
+                    request.getResponseHeaders().set("Content-Type", "application/json");
+                    if (id.equals("111")) send(request, "{\"code\":50001}", 403);
+                    else send(request, "{\"code\":10004}", 404);
+                }
+            } else {
+                respond(request, "{\"id\":\"" + id + "\",\"owner_id\":\"" + owner + "\"}");
+            }
+        });
         server.createContext("/discord/users/@me", this::discordUser);
+        server.createContext("/discord/users/@me/guilds", request -> {
+            if (request.getRequestMethod().equals("DELETE")) {
+                var path = request.getRequestURI().getPath();
+                guildOwners.remove(path.substring(path.lastIndexOf('/') + 1));
+                try (request) {
+                    send(request, "{}", failLeave ? 503 : 200);
+                }
+            } else {
+                respond(request, discovery);
+            }
+        });
         server.createContext("/discord/oauth2/token", this::discordToken);
         server.createContext("/twitch/oauth2/token", request -> respond(request, "{\"access_token\":\"twitch-test\"}"));
         registerStorageBucket("attachments");

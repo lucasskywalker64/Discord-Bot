@@ -22,6 +22,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.net.URI;
 import java.time.Duration;
@@ -38,10 +39,12 @@ class DashboardController {
     private final DiscordOAuthClient discord;
     private final DashboardAccounts accounts;
     private final DashboardRecovery recovery;
+    private final GuildReleases releases;
     private final CookieCsrfTokenRepository csrfTokens;
 
     DashboardController(DiscordDashboardOAuth oauth, DiscordOAuthClient discord, DashboardAccounts accounts,
-                        DashboardRecovery recovery, CookieCsrfTokenRepository csrfTokens) {
+                        DashboardRecovery recovery, CookieCsrfTokenRepository csrfTokens, GuildReleases releases) {
+        this.releases = releases;
         this.oauth = oauth;
         this.discord = discord;
         this.accounts = accounts;
@@ -70,6 +73,32 @@ class DashboardController {
     ResponseEntity<Void> signIn(@AuthenticationPrincipal @Nullable Principal principal,
                                 HttpServletRequest request, HttpServletResponse response) {
         return principal == null ? begin(Purpose.SIGN_IN, null, request, response) : dashboard();
+    }
+
+    @PostMapping("/dashboard/api/guilds/request-release")
+    ResponseEntity<Void> requestRelease(@AuthenticationPrincipal Principal user, @RequestParam String id,
+                                        HttpServletRequest request, HttpServletResponse response) {
+        return release(user, releases.request(user, id), request, response);
+    }
+
+    @PostMapping("/dashboard/api/guilds/prove-release")
+    ResponseEntity<Void> proveRelease(@AuthenticationPrincipal Principal user, @RequestParam UUID id,
+                                      HttpServletRequest request, HttpServletResponse response) {
+        return release(user, releases.approved(user, id), request, response);
+    }
+
+    private ResponseEntity<Void> release(Principal user, GuildReleases.ProofTarget target,
+                                          HttpServletRequest request, HttpServletResponse response) {
+        var settings = oauth.settings();
+        if (settings == null) return dashboard(Outcome.UNAVAILABLE);
+        var browser = DashboardWeb.oauthBrowser(request, response, settings.callbackUrl());
+        return redirect(oauth.beginRelease(settings, browser, user.sessionId(), target));
+    }
+
+    @PostMapping("/dashboard/api/guilds/refresh")
+    ResponseEntity<Void> refresh(@AuthenticationPrincipal Principal principal,
+                                 HttpServletRequest request, HttpServletResponse response) {
+        return begin(Purpose.REFRESH, principal, request, response);
     }
 
     @PostMapping("/dashboard/api/reauthenticate")
@@ -161,6 +190,11 @@ class DashboardController {
         return dashboard();
     }
 
+    @ExceptionHandler(ResponseStatusException.class)
+    ResponseEntity<Void> staleRelease() {
+        return dashboard(Outcome.EXPIRED);
+    }
+
     @ExceptionHandler(DashboardAccounts.StaleSession.class)
     ResponseEntity<Void> staleSession() {
         return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
@@ -194,21 +228,25 @@ class DashboardController {
             return dashboard(Outcome.EXPIRED);
         }
         if (code == null) {
+            if (attempt.intent().purpose() == Purpose.REFRESH && requiresInteraction(error)) {
+                return begin(Purpose.REFRESH_WITH_CONSENT, principal, request, response);
+            }
             if (attempt.intent().purpose() == Purpose.SIGN_IN && requiresInteraction(error)) {
                 var browser = DashboardWeb.oauthBrowser(request, response, settings.callbackUrl());
                 return redirect(oauth.begin(settings, browser, Purpose.SIGN_IN_WITH_CONSENT, null));
             }
             return dashboard(Outcome.REJECTED);
         }
-        DiscordOAuthClient.Identity identity;
+        DiscordOAuthClient.Profile profile;
         try {
-            identity = discord.identify(settings, code, attempt.verifier());
+            profile = discord.identify(settings, code, attempt.verifier(), attempt.intent().purpose().discover());
         } catch (RestClientException _) {
             return dashboard(Outcome.REJECTED);
         }
         if (oauth.settings(attempt) == null) {
             return dashboard(Outcome.EXPIRED);
         }
+        var identity = profile.identity();
         var claim = attempt.intent().recovery();
         if (claim != null) {
             if (!recovery.current(claim)) {
@@ -219,21 +257,32 @@ class DashboardController {
             return dashboard(Outcome.RECOVERY_CONFIRM);
         }
         if (attempt.intent().purpose() == Purpose.SIGN_IN || attempt.intent().purpose() == Purpose.SIGN_IN_WITH_CONSENT) {
-            setSessionCookie(request, response, accounts.signIn(identity), settings.callbackUrl());
+            setSessionCookie(request, response, accounts.signIn(profile), settings.callbackUrl());
             return dashboard();
         }
         if (principal == null) {
             return dashboard(Outcome.EXPIRED);
         }
-        return completeManagementAuthorization(attempt, principal, identity, settings.callbackUrl(), request, response);
+        return completeManagementAuthorization(attempt, principal, profile, settings.callbackUrl(), request, response);
     }
 
     private ResponseEntity<Void> completeManagementAuthorization(Attempt attempt, Principal principal,
-                                                                 DiscordOAuthClient.Identity identity, String callback,
+                                                                 DiscordOAuthClient.Profile profile, String callback,
                                                                  HttpServletRequest request, HttpServletResponse response) {
         return switch (attempt.intent().purpose()) {
+            case RELEASE -> {
+                var target = Objects.requireNonNull(attempt.intent().release());
+                if (!principal.discord().id().equals(profile.identity().id())
+                        || profile.owned().stream().noneMatch(g -> g.id().equals(target.guild()))) {
+                    yield dashboard(Outcome.REJECTED);
+                }
+                releases.prove(principal, target);
+                yield dashboard();
+            }
+            case REFRESH, REFRESH_WITH_CONSENT ->
+                    accounts.refresh(principal, profile) ? dashboard() : dashboard(Outcome.REJECTED);
             case REAUTHENTICATE -> {
-                var token = accounts.reauthenticate(principal, identity);
+                var token = accounts.reauthenticate(principal, profile);
                 if (token.isEmpty()) {
                     yield dashboard(Outcome.REJECTED);
                 }
@@ -244,7 +293,7 @@ class DashboardController {
                 if (!accounts.recent(principal)) {
                     yield dashboard(Outcome.REAUTHENTICATE);
                 }
-                oauth.stage(attempt, principal.discord(), identity);
+                oauth.stage(attempt, principal.discord(), profile.identity());
                 yield dashboard(Outcome.CONFIRM);
             }
             default -> throw new IllegalStateException("Unexpected Discord management authorization");

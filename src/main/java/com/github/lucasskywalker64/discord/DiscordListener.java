@@ -3,10 +3,12 @@ package com.github.lucasskywalker64.discord;
 import com.github.lucasskywalker64.commands.CommandRegistry;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import net.dv8tion.jda.api.events.guild.GuildAvailableEvent;
+import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
 import net.dv8tion.jda.api.events.guild.GuildJoinEvent;
 import net.dv8tion.jda.api.events.guild.GuildReadyEvent;
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.events.session.ReadyEvent;
 import net.dv8tion.jda.api.events.session.GenericSessionEvent;
 import net.dv8tion.jda.api.hooks.EventListener;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
@@ -40,6 +42,15 @@ public class DiscordListener extends ListenerAdapter {
                 }
             }
             switch (event) {
+                case GuildLeaveEvent left -> configuredGuilds.removed(left.getGuild().getId());
+                case ReadyEvent ready -> {
+                    var jda = ready.getJDA();
+                    for (String id : configuredGuilds.snapshot().keySet()) {
+                        if (jda.getGuildById(id) == null && !jda.getUnavailableGuilds().contains(id)) {
+                            configuredGuilds.removed(id);
+                        }
+                    }
+                }
                 case GuildReadyEvent ready -> registrations.register(ready.getGuild(), registrationSession);
                 case GuildJoinEvent joined -> registrations.register(joined.getGuild(), registrationSession);
                 case GuildAvailableEvent available -> registrations.register(available.getGuild(), registrationSession);
@@ -51,21 +62,23 @@ public class DiscordListener extends ListenerAdapter {
     @Override
     public void onSlashCommandInteraction(SlashCommandInteractionEvent event) {
         var guild = event.getGuild();
-        if (guild == null || !configuredGuilds.contains(guild.getId())) {
+        var enrollment = guild == null ? null : configuredGuilds.enrollment(guild.getId());
+        if (enrollment == null) {
             event.reply("Use this command in a configured guild.").setEphemeral(true).queue();
             return;
         }
-        commands.dispatch(event);
+        commands.dispatch(event, enrollment);
     }
 
     @Override
     public void onCommandAutoCompleteInteraction(CommandAutoCompleteInteractionEvent event) {
         var guild = event.getGuild();
-        if (guild == null || !configuredGuilds.contains(guild.getId())) {
+        var enrollment = guild == null ? null : configuredGuilds.enrollment(guild.getId());
+        if (enrollment == null) {
             event.replyChoices(List.of()).queue();
             return;
         }
-        commands.dispatchAutoComplete(event);
+        commands.dispatchAutoComplete(event, enrollment);
     }
 
 }

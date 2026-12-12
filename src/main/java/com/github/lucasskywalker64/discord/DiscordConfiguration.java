@@ -12,6 +12,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.task.SimpleAsyncTaskExecutor;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.transaction.PlatformTransactionManager;
 
 import java.util.List;
@@ -56,6 +57,14 @@ public class DiscordConfiguration {
     @Bean
     ConfiguredGuilds configuredGuilds(GuildConfigurationRepository configurations) {
         return new ConfiguredGuilds(configurations);
+    }
+
+    // Blocking Discord and storage calls must never delay the command registration timers.
+    @Bean
+    ThreadPoolTaskScheduler taskScheduler() {
+        var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("guild-progress-");
+        return scheduler;
     }
 
     @Bean(destroyMethod = "shutdownNow")

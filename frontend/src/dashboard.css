@@ -213,3 +213,14 @@ fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
 @media (max-width: 32rem) {
   .field-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+
+.guild-row, .guild-block {
+  border-top: 1px solid var(--line);
+  padding-block: 0.9rem;
+  overflow-wrap: anywhere;
+}
+.guild-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.guild-row small { display: block; color: var(--muted); margin-top: 0.25rem; }
+.guild-block > p { margin-block: 0.45rem; }
+.guild-block > button { margin: 0.35rem 0.5rem 0 0; }

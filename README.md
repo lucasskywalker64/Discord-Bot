@@ -161,7 +161,7 @@ and its objects when that feature is enabled. The future Compose packaging owns
 database-secret bootstrap; provider configuration cannot supply the database
 credentials needed to read itself.
 
-A configured guild has a row in `guild_configuration`. When Discord reports
+A guild needs an active enrollment and a settings row. When Discord reports
 that a guild is ready, joined, or newly available, the adapter registers the
 guild commands `/general ping` and `/general addmembercount`. Registration replaces
 the guild's command set. Ping replies ephemerally with REST and gateway latency
@@ -172,7 +172,7 @@ can grant command access through Discord's integration settings.
 
 Configured guild IDs load from PostgreSQL before JDA starts. Gateway callbacks
 use an immutable in-memory snapshot instead of querying the database. A failed
-initial load prevents startup. Administrator provisioning still requires a restart.
+initial load prevents startup. Enrollment takes effect without a restart.
 Code that changes guild membership must call `ConfiguredGuilds.refresh()` after
 the database transaction commits, outside gateway callbacks. A failed refresh
 clears the snapshot, rejecting guild access until a refresh succeeds. This
@@ -180,17 +180,29 @@ snapshot covers provisioning only; feature authorization remains separate.
 
 ### Guild settings
 
-On a clean installation, start the app once to apply Flyway migrations, then
-provision each intended guild through your database client:
+Enable the bot and Discord OAuth for the same Discord application. Sign in at
+`/dashboard/` and choose a guild you own. Sign-in requests `identify guilds`.
+Refresh the list after creating a guild. Invite the bot, return to the dashboard
+and confirm enrollment. You may need to verify your login again after ten minutes.
+Existing imported settings survive enrollment. New guilds start without a
+member-count channel.
 
-```sql
-INSERT INTO guild_configuration (guild_id) VALUES ('YOUR_GUILD_ID');
-```
+Removing the bot suspends service. Reinvite and reconnect it to keep settings.
+Detaching or confirming a replacement permanently clears the old settings.
+You can cancel a saved selection before confirmation. After confirmation,
+abandoning the destination leaves cleanup running. The destination reservation
+expires after 24 hours without progress. The bot must leave before the next
+guild can activate.
 
-Start or restart the app after provisioning. Commands are registered only for
-provisioned guilds. The member-count channel starts unset.
+Ownership changes leave integrations running. The account holder can detach
+even after losing ownership. A new owner can request release in the dashboard.
+The administrator reviews requests under Accounts in the private console.
+If the bot is absent, the requester must verify ownership again after approval.
+Release clears settings and requires separate enrollment. Historical ticket
+access and personal authorizations stay with their original identities.
 
-Only the current guild owner can read or change this setting, including when
+Only the current guild owner linked to the enrolled account can read or change
+the member-count channel, including when
 Discord grants another administrator access to the command. Use
 `/general addmembercount` to read it, or
 `/general addmembercount channel:<voice channel>` to set or replace it. The channel
@@ -243,15 +255,9 @@ the database variables above. Do not use production credentials or data.
    `java -jar target/DiscordBot-6.0.0-SNAPSHOT.jar`. Flyway creates the schema.
    Open the [private console](#private-administrator-console), create and sign in
    to the local administrator account, then enable the Discord bot and enter its
-   test token in the setup wizard. Save the provider settings and finish setup.
-2. Add the two test guild IDs through your database client, then restart:
-
-   ```sql
-   INSERT INTO guild_configuration (guild_id)
-   VALUES ('YOUR_FIRST_TEST_GUILD_ID'), ('YOUR_SECOND_TEST_GUILD_ID');
-   ```
-
-   Wait for JDA to report a connected gateway.
+   test token and Discord OAuth settings in the wizard. Finish setup.
+2. Sign in at `/dashboard/` separately as each guild's owner. Enroll one test
+   guild per account. Wait for the dashboard to report that commands are ready.
 3. As an administrator in each guild, invoke `/general ping` and check the ephemeral reply contains
    both measured latencies. Repeat to check subsequent interactions. If Discord
    offers the command in a DM, verify it rejects the request.

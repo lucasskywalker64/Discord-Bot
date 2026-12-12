@@ -47,6 +47,11 @@ public class DiscordDashboardOAuth {
         return registerAttempt(settings, browser, new Intent(purpose, sessionId), clock.instant().plus(ATTEMPT_LIFETIME));
     }
 
+    URI beginRelease(DiscordOAuthSettings settings, String browser, String sessionId, GuildReleases.ProofTarget target) {
+        return registerAttempt(settings, browser, new Intent(Purpose.RELEASE, sessionId, null, null, target),
+                clock.instant().plus(ATTEMPT_LIFETIME));
+    }
+
     URI beginRecovery(DiscordOAuthSettings settings, String browser, Claim claim) {
         return registerAttempt(settings, browser, new Intent(claim), clock.instant().plus(ATTEMPT_LIFETIME));
     }
@@ -193,7 +198,8 @@ public class DiscordDashboardOAuth {
         var state = (intent.purpose() == Purpose.ADMIN_TEST ? TEST_STATE_PREFIX : "") + DashboardTokens.create();
         var verifier = DashboardTokens.create();
         pool.put(state, new Attempt(browser, settings.revision(), intent, verifier, expiresAt));
-        return discord.authorization(settings, state, verifier, intent.purpose() != Purpose.SIGN_IN);
+        return discord.authorization(settings, state, verifier,
+                intent.purpose() != Purpose.SIGN_IN && intent.purpose() != Purpose.REFRESH, intent.purpose().discover());
     }
 
     private static boolean isAnonymousSignIn(Purpose purpose) {
@@ -214,19 +220,28 @@ public class DiscordDashboardOAuth {
         }
     }
 
-    enum Purpose { SIGN_IN, SIGN_IN_WITH_CONSENT, REAUTHENTICATE, REPLACE, RECOVER, ADMIN_TEST }
+    enum Purpose {
+        SIGN_IN, SIGN_IN_WITH_CONSENT, REAUTHENTICATE, REPLACE, RECOVER, ADMIN_TEST,
+        REFRESH, REFRESH_WITH_CONSENT, RELEASE;
 
-    record Intent(Purpose purpose, @Nullable String sessionId, @Nullable AdminTest test, @Nullable Claim recovery) {
+        boolean discover() {
+            return isAnonymousSignIn(this) || this == REAUTHENTICATE || this == REFRESH
+                    || this == REFRESH_WITH_CONSENT || this == RELEASE;
+        }
+    }
+
+    record Intent(Purpose purpose, @Nullable String sessionId, @Nullable AdminTest test, @Nullable Claim recovery,
+                  GuildReleases.@Nullable ProofTarget release) {
         private Intent(Purpose purpose, @Nullable String sessionId) {
-            this(purpose, sessionId, null, null);
+            this(purpose, sessionId, null, null, null);
         }
 
         private Intent(AdminTest test) {
-            this(Purpose.ADMIN_TEST, null, test, null);
+            this(Purpose.ADMIN_TEST, null, test, null, null);
         }
 
         private Intent(Claim recovery) {
-            this(Purpose.RECOVER, null, null, recovery);
+            this(Purpose.RECOVER, null, null, recovery, null);
         }
     }
 

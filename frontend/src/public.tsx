@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { DashboardShell, Field, Panel } from "./dashboard";
+import { GuildPanel } from "./guilds";
 import "./dashboard.css";
 
 type Session = { authenticated: boolean; discordAvailable: boolean; recent: boolean; csrfToken: string };
@@ -137,6 +138,7 @@ function PublicDashboard() {
           </form>
         </div>
     </Panel> : account ? <>
+      <GuildPanel csrf={session.csrfToken} recent={session.recent} />
       <Panel title="Discord login">
         <p className="muted">{account.discordUsername} ({account.discordId})</p>
         {session.discordAvailable && (session.recent

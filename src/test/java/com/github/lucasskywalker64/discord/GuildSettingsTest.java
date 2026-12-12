@@ -1,5 +1,6 @@
 package com.github.lucasskywalker64.discord;
 
+import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.DiscordBotApplication;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.DiscordUpdate;
@@ -128,8 +129,8 @@ class GuildSettingsTest {
             assertEquals(denial, invoke(application, guildA, OWNER_B, channel(guildA, "200000000000000003")));
             when(guildA.getOwnerIdLong()).thenReturn(Long.parseUnsignedLong(OWNER_B));
             assertEquals(denial, invoke(application, guildA, OWNER_A, null));
-            assertEquals("Member-count voice channel: <#200000000000000001>.",
-                    invoke(application, guildA, OWNER_B, null));
+            assertEquals(denial, invoke(application, guildA, OWNER_B, null));
+            assertEquals(denial, invoke(application, guildA, OWNER_B, channel(guildA, CHANNEL_A)));
             assertEquals("Member-count voice channel: <#200000000000000002>.",
                     invoke(application, guildB, OWNER_B, null));
         }
@@ -200,6 +201,23 @@ class GuildSettingsTest {
             } finally {
                 jdbc.execute("ALTER TABLE unavailable_configuration RENAME TO guild_configuration");
             }
+            assertEquals("Member-count voice channel is not set.", invoke(application, guild, OWNER_A, null));
+        }
+    }
+
+    @Test
+    void delayedSettingWriteCannotTargetANewEnrollmentOfTheSameGuild() throws Exception {
+        provisionGuilds();
+        try (var application = startApplication()) {
+            var guild = guild(GUILD_A, OWNER_A);
+            var pending = request(guild, OWNER_A, channel(guild, CHANNEL_A));
+            dispatch(application, pending);
+            application.getBean(JdbcTemplate.class).update(
+                    "UPDATE guild_claim SET enrollment=gen_random_uuid() WHERE guild_id=?", GUILD_A);
+            application.getBean(ConfiguredGuilds.class).refresh();
+            pending.acknowledged().complete(pending.hook());
+            assertEquals("Only the current guild owner can read or change this setting.",
+                    pending.result().get(5, TimeUnit.SECONDS));
             assertEquals("Member-count voice channel is not set.", invoke(application, guild, OWNER_A, null));
         }
     }
@@ -287,6 +305,14 @@ class GuildSettingsTest {
         try (var application = startApplication()) {
             application.getBean(JdbcTemplate.class).update(
                     "INSERT INTO guild_configuration (guild_id) VALUES (?), (?)", GUILD_A, GUILD_B);
+            application.getBean(JdbcTemplate.class).update("""
+                    WITH owners AS (
+                        INSERT INTO dashboard_account(id, discord_id, discord_username)
+                        VALUES (gen_random_uuid(), ?, 'Alice'), (gen_random_uuid(), ?, 'Bob') RETURNING *
+                    )
+                    INSERT INTO guild_claim(guild_id, account_id, state)
+                    SELECT CASE WHEN discord_id=? THEN ? ELSE ? END, id, 'ACTIVE' FROM owners
+                    """, OWNER_A, OWNER_B, OWNER_A, GUILD_A, GUILD_B);
         }
     }
 

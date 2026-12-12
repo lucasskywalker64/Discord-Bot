@@ -14,6 +14,8 @@ import org.springframework.web.util.UriComponentsBuilder;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
 import java.util.regex.Pattern;
 
 @Component
@@ -29,10 +31,11 @@ class DiscordOAuthClient {
         api = RestClient.builder().baseUrl(apiBase).requestFactory(transport).build();
     }
 
-    URI authorization(DiscordOAuthSettings settings, String state, String verifier, boolean promptForConsent) {
+    URI authorization(DiscordOAuthSettings settings, String state, String verifier, boolean promptForConsent,
+                      boolean discoverGuilds) {
         return UriComponentsBuilder.fromUriString("https://discord.com/oauth2/authorize")
                 .queryParam("response_type", "code")
-                .queryParam("scope", "identify")
+                .queryParam("scope", discoverGuilds ? "identify guilds" : "identify")
                 .queryParam("prompt", promptForConsent ? "consent" : "none")
                 .queryParam("client_id", "{client}")
                 .queryParam("redirect_uri", "{callback}")
@@ -59,7 +62,7 @@ class DiscordOAuthClient {
         return token.accessToken();
     }
 
-    Identity identify(DiscordOAuthSettings settings, String code, String verifier) {
+    Profile identify(DiscordOAuthSettings settings, String code, String verifier, boolean discoverGuilds) {
         String token = exchange(settings, code, verifier);
         var identity = api.get().uri("/users/@me").headers(headers -> headers.setBearerAuth(token))
                 .retrieve().body(Identity.class);
@@ -67,8 +70,20 @@ class DiscordOAuthClient {
                 || identity.username().isBlank() || identity.username().length() > MAX_USERNAME_LENGTH) {
             throw new RestClientException("Discord did not return a valid identity");
         }
-        return identity;
+        if (!discoverGuilds) {
+            return new Profile(identity, List.of());
+        }
+        var guilds = api.get().uri("/users/@me/guilds?limit=200").headers(headers -> headers.setBearerAuth(token))
+                .retrieve().body(Guild[].class);
+        if (guilds == null) {
+            throw new RestClientException("Discord did not return guilds");
+        }
+        return new Profile(identity, Arrays.stream(guilds).filter(g -> g.owner() && validId(g.id())).toList());
     }
+
+    record Guild(String id, String name, boolean owner) {}
+
+    record Profile(Identity identity, List<Guild> owned) {}
 
     private static boolean validId(String id) {
         if (id == null || !SNOWFLAKE.matcher(id).matches()) {
