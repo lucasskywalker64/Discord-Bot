@@ -121,6 +121,7 @@ export function DashboardAccounts({ csrf, checkSession }: { csrf: string; checkS
         </div>
       </form>}
     </Panel>}
+    <ReleaseReview csrf={csrf} checkSession={checkSession} />
     <Panel title="Registered accounts">
       <form onSubmit={search}>
         <Field name="query" label="Discord username or ID" type="search" maxLength={64} />
@@ -154,5 +155,70 @@ export function DashboardAccounts({ csrf, checkSession }: { csrf: string; checkS
           onClick={() => setPage(current => current + 1)}>Next page</button>
       </div>}
     </Panel>
+  </>;
+}
+
+
+type Release = { id: string; guild: string; requesterDiscord: string; enrolledDiscord: string };
+
+function ReleaseReview({ csrf, checkSession }: { csrf: string; checkSession: () => Promise<boolean> }) {
+  const [requests, setRequests] = useState<Release[]>([]);
+  const [reject, setReject] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    adminRequest<Release[]>("accounts/releases").then(setRequests)
+      .catch(() => setError("Guild release requests could not be loaded."));
+  }, []);
+
+  async function review(event: FormEvent<HTMLFormElement>, id: string, approve: boolean) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    const password = form.elements.namedItem("password-" + id);
+    if (password instanceof HTMLInputElement) password.value = "";
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await adminRequest("accounts/releases/" + id, JSON.stringify({
+        approve, password: values.get("password-" + id), reason: values.get("reason-" + id),
+      }), csrf);
+      setRequests(items => items.filter(item => item.id !== id));
+      setNotice(approve ? "Review saved. If the bot is absent, the requester must verify ownership again."
+        : "Review saved. The requester can see the rejection reason.");
+    } catch (failure) {
+      const status = failure instanceof ApiError ? failure.status : 0;
+      if ((status === 401 || status === 403) && !(await checkSession())) return;
+      setError(status === 401 ? "Check your administrator password."
+        : status === 409 ? "This request or its ownership changed. Reload the page."
+        : "The review could not be saved. Check Discord availability and try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <>
+    {error && <p className="form-error" role="alert">{error}</p>}
+    {notice && <p className="muted" role="status">{notice}</p>}
+    {requests.map(r => {
+      const decline = reject === r.id;
+      return <Panel key={r.id} title="Review guild release" description={`Guild ${r.guild} · Enrolled Discord ID ${r.enrolledDiscord} · Requester ${r.requesterDiscord}`}>
+        <p>Release removes the bot and clears guild settings permanently. The requester must enroll separately.</p>
+        <form key={String(decline)} onSubmit={event => void review(event, r.id, !decline)}>
+          <Field label={decline ? "Rejection reason visible to requester" : "Private review notes"}
+            name={"reason-" + r.id} required maxLength={300} />
+          <Field label="Administrator password" name={"password-" + r.id} required type="password" autoComplete="current-password" />
+          <div className="form-actions">
+            <button type="submit" className="primary" disabled={busy}>{decline ? "Confirm rejection" : "Approve release"}</button>
+            <button type="button" className="secondary" disabled={busy} onClick={() => setReject(decline ? "" : r.id)}>
+              {decline ? "Cancel" : "Reject request"}
+            </button>
+          </div>
+        </form>
+      </Panel>;
+    })}
   </>;
 }

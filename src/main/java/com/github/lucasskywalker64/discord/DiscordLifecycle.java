@@ -44,6 +44,18 @@ public class DiscordLifecycle implements SmartLifecycle {
         this.executor = executor;
     }
 
+    public void discardStaleCommands() {
+        registrations.discardStale();
+    }
+
+    public synchronized boolean refreshCommands(String guildId) {
+        if (discord != null) {
+            var guild = discord.getGuildById(guildId);
+            if (guild != null) return registrations.refresh(guild);
+        }
+        return registrations.pending(guildId);
+    }
+
     @Override
     public synchronized void start() {
         if (!running) {

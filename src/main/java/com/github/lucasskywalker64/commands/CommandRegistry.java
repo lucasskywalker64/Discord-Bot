@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
@@ -73,13 +74,14 @@ public class CommandRegistry {
         return definitions.stream().map(definition -> CommandData.fromData(definition.toData())).toList();
     }
 
-    public void dispatch(SlashCommandInteractionEvent event) {
+    public void dispatch(SlashCommandInteractionEvent event, UUID enrollment) {
         var module = find(event.getName(), event.getSubcommandGroup(), event.getSubcommandName());
         if (module == null) {
             event.reply("Unknown command.").setEphemeral(true).queue();
             return;
         }
-        execute(() -> module.handle(new CommandContext(event.getGuild().getId(), event.getUser().getId()), event), failure -> {
+        var context = new CommandContext(event.getGuild().getId(), event.getUser().getId(), enrollment);
+        execute(() -> module.handle(context, event), failure -> {
             log.warn("Failed to handle command {}", event.getFullCommandName(), failure);
             if (event.isAcknowledged()) {
                 return event.getHook().editOriginal("Command failed. Please try again.").submit();
@@ -88,14 +90,14 @@ public class CommandRegistry {
         });
     }
 
-    public void dispatchAutoComplete(CommandAutoCompleteInteractionEvent event) {
+    public void dispatchAutoComplete(CommandAutoCompleteInteractionEvent event, UUID enrollment) {
         var module = find(event.getName(), event.getSubcommandGroup(), event.getSubcommandName());
         if (module == null) {
             event.replyChoices(List.of()).queue();
             return;
         }
-        execute(() -> module.handleAutoComplete(
-                new CommandContext(event.getGuild().getId(), event.getUser().getId()), event), failure -> {
+        var context = new CommandContext(event.getGuild().getId(), event.getUser().getId(), enrollment);
+        execute(() -> module.handleAutoComplete(context, event), failure -> {
             log.warn("Failed to autocomplete command {}", event.getFullCommandName(), failure);
             if (!event.isAcknowledged()) {
                 return event.replyChoices(List.of()).submit();

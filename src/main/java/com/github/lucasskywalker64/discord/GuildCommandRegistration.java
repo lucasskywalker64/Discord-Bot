@@ -11,6 +11,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -25,6 +26,7 @@ public class GuildCommandRegistration {
     private final CommandRegistry commands;
     private final ScheduledExecutorService scheduler;
     private final Map<String, Registration> pending = new HashMap<>();
+    private final Map<String, UUID> registered = new HashMap<>();
     private boolean running;
     private long generation;
 
@@ -49,23 +51,50 @@ public class GuildCommandRegistration {
             }
         });
         pending.clear();
+        registered.clear();
+        configuredGuilds.resetMembership();
     }
 
-    synchronized void register(Guild guild, long session) {
-        if (!running || session != generation || !configuredGuilds.contains(guild.getId())
-                || pending.containsKey(guild.getId())) {
-            return;
-        }
-        var registration = new Registration(guild);
+    public synchronized boolean ready(String id) {
+        var active = configuredGuilds.enrollment(id);
+        return active != null && active.equals(registered.get(id));
+    }
+
+    synchronized boolean refresh(Guild guild) {
+        return register(guild, generation);
+    }
+
+    synchronized boolean pending(String id) {
+        var registration = pending.get(id);
+        return registration != null && registration.current();
+    }
+
+    synchronized void discardStale() {
+        registered.entrySet().removeIf(e -> !e.getValue().equals(configuredGuilds.enrollment(e.getKey())));
+        pending.values().removeIf(registration -> {
+            if (registration.current()) return false;
+            if (registration.retry != null) registration.retry.cancel(false);
+            return true;
+        });
+    }
+
+    synchronized boolean register(Guild guild, long session) {
+        if (!running || session != generation) return false;
+        if (pending.containsKey(guild.getId())) return pending(guild.getId());
+        var enrollment = configuredGuilds.enrollment(guild.getId());
+        if (enrollment == null) return false;
+        registered.remove(guild.getId());
+        var registration = new Registration(guild, enrollment);
         pending.put(guild.getId(), registration);
         attempt(registration);
+        return pending(guild.getId()) || ready(guild.getId());
     }
 
     private synchronized void attempt(Registration registration) {
         if (!running || pending.get(registration.guild.getId()) != registration) {
             return;
         }
-        if (!configuredGuilds.contains(registration.guild.getId())) {
+        if (!registration.current()) {
             pending.remove(registration.guild.getId());
             return;
         }
@@ -80,7 +109,9 @@ public class GuildCommandRegistration {
     }
 
     private synchronized void complete(Registration registration) {
-        pending.remove(registration.guild.getId(), registration);
+        if (pending.remove(registration.guild.getId(), registration) && registration.current()) {
+            registered.put(registration.guild.getId(), registration.enrollment);
+        }
     }
 
     private synchronized void failed(Registration registration, Throwable failure) {
@@ -117,13 +148,19 @@ public class GuildCommandRegistration {
         return false;
     }
 
-    private static class Registration {
+    private class Registration {
+        private final UUID enrollment;
         private final Guild guild;
         private int attempt;
         private ScheduledFuture<?> retry;
 
-        private Registration(Guild guild) {
+        private Registration(Guild guild, UUID enrollment) {
+            this.enrollment = enrollment;
             this.guild = guild;
+        }
+
+        private boolean current() {
+            return enrollment.equals(configuredGuilds.enrollment(guild.getId()));
         }
     }
 }

@@ -9,9 +9,11 @@ import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import net.dv8tion.jda.api.JDABuilder;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.task.SimpleAsyncTaskExecutor;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.transaction.PlatformTransactionManager;
 
 import java.util.List;
@@ -43,9 +45,10 @@ public class DiscordConfiguration {
 
     @Bean
     GeneralMemberCountAdd generalMemberCountAdd(GuildConfigurationRepository configurations,
+                                               ConfiguredGuilds guilds,
                                                SimpleAsyncTaskExecutor guildSettingsExecutor,
                                                PlatformTransactionManager transactionManager) {
-        return new GeneralMemberCountAdd(configurations, guildSettingsExecutor, transactionManager);
+        return new GeneralMemberCountAdd(configurations, guilds, guildSettingsExecutor, transactionManager);
     }
 
     @Bean
@@ -56,6 +59,14 @@ public class DiscordConfiguration {
     @Bean
     ConfiguredGuilds configuredGuilds(GuildConfigurationRepository configurations) {
         return new ConfiguredGuilds(configurations);
+    }
+
+    // Blocking Discord and storage calls must never delay the command registration timers.
+    @Bean
+    ThreadPoolTaskScheduler taskScheduler() {
+        var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("guild-progress-");
+        return scheduler;
     }
 
     @Bean(destroyMethod = "shutdownNow")
@@ -72,8 +83,8 @@ public class DiscordConfiguration {
 
     @Bean
     DiscordListener discordListener(ConfiguredGuilds configuredGuilds, CommandRegistry commands,
-                                     GuildCommandRegistration registrations) {
-        return new DiscordListener(configuredGuilds, commands, registrations);
+                                     GuildCommandRegistration registrations, ApplicationEventPublisher events) {
+        return new DiscordListener(configuredGuilds, commands, registrations, events);
     }
 
     @Bean

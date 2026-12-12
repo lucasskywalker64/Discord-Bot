@@ -19,11 +19,14 @@ import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 import net.dv8tion.jda.api.requests.ErrorResponse;
 import net.dv8tion.jda.api.requests.Response;
 import net.dv8tion.jda.api.events.guild.GuildAvailableEvent;
+import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
 import net.dv8tion.jda.api.events.guild.GuildJoinEvent;
 import net.dv8tion.jda.api.events.guild.GuildReadyEvent;
 import net.dv8tion.jda.api.events.guild.UnavailableGuildJoinedEvent;
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.events.session.ReadyEvent;
+import net.dv8tion.jda.api.events.session.SessionState;
 import net.dv8tion.jda.api.hooks.EventListener;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.Interaction;
@@ -55,6 +58,7 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.dao.DataAccessException;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -74,6 +78,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_SELF;
@@ -117,6 +122,128 @@ class DiscordAdapterTest {
     void configureConnection() throws InterruptedException {
         when(builder.build()).thenReturn(discord);
         when(discord.awaitShutdown(Duration.ofSeconds(10))).thenReturn(true);
+    }
+
+    @Test
+    void retriesAFailedRemovalAuditBeforeRecordingResumption() throws InterruptedException {
+        String id = "100000000000000073";
+        try (var application = startApplication()) {
+            application.getBean(GuildConfigurationRepository.class).saveAndFlush(new GuildConfiguration(id, null));
+            var listener = listener();
+            var guild = guild(id);
+            when(guild.updateCommands()).thenReturn(mock(CommandListUpdateAction.class, RETURNS_SELF));
+            var jdbc = application.getBean(JdbcTemplate.class);
+            // Sequence increments survive rollback, so exactly the first insert fails.
+            jdbc.execute("CREATE SEQUENCE audit_attempt");
+            try {
+                jdbc.execute("""
+                        ALTER TABLE guild_audit ADD CONSTRAINT fail_once
+                        CHECK (nextval('audit_attempt') > 1) NOT VALID
+                        """);
+                listener.onEvent(new GuildLeaveEvent(discord, 1, guild));
+                listener.onEvent(new GuildJoinEvent(discord, 2, guild));
+                assertMembershipHistory(jdbc, id, List.of("SUSPEND", "RESUME"));
+            } finally {
+                jdbc.execute("ALTER TABLE guild_audit DROP CONSTRAINT IF EXISTS fail_once");
+                jdbc.execute("DROP SEQUENCE audit_attempt");
+            }
+        }
+    }
+
+    @Test
+    void queuedMembershipHistoryKeepsTheObservedIdentityAfterDeparture() throws InterruptedException {
+        String id = "100000000000000072";
+        try (var application = startApplication()) {
+            application.getBean(GuildConfigurationRepository.class).saveAndFlush(new GuildConfiguration(id, null));
+            var listener = listener();
+            var guild = guild(id);
+            when(guild.updateCommands()).thenReturn(mock(CommandListUpdateAction.class, RETURNS_SELF));
+            var jdbc = application.getBean(JdbcTemplate.class);
+            application.getBean(TransactionTemplate.class).executeWithoutResult(_ -> {
+                // Hold the first write so the second event cannot reach storage until after departure.
+                jdbc.execute("LOCK TABLE guild_audit IN ACCESS EXCLUSIVE MODE");
+                listener.onEvent(new GuildLeaveEvent(discord, 1, guild));
+                listener.onEvent(new GuildJoinEvent(discord, 2, guild));
+                jdbc.update("DELETE FROM guild_claim WHERE guild_id=?", id);
+                jdbc.update("UPDATE dashboard_account SET discord_id='90072' WHERE discord_id=?", id);
+            });
+            assertMembershipHistory(jdbc, id, List.of("SUSPEND", "RESUME"));
+        }
+    }
+
+    private static void assertMembershipHistory(JdbcTemplate jdbc, String id, List<String> expected)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        List<String> actions;
+        do {
+            actions = jdbc.queryForList("""
+                    SELECT action FROM guild_audit WHERE guild_id=? AND discord_id=? ORDER BY id
+                    """, String.class, id, id);
+            if (actions.size() >= expected.size()) break;
+            Thread.sleep(25);
+        } while (System.nanoTime() < deadline);
+        assertEquals(expected, actions);
+    }
+
+    @Test
+    void reinvitationResumesAfterAStorageOutageAndAfterRestart() {
+        String guildId = "100000000000000070";
+        try (var application = startApplication()) {
+            application.getBean(GuildConfigurationRepository.class).saveAndFlush(new GuildConfiguration(guildId, null));
+            var listener = listener();
+            var guild = guild(guildId);
+            var jdbc = application.getBean(JdbcTemplate.class);
+            var snapshot = application.getBean(ConfiguredGuilds.class);
+            jdbc.execute("ALTER TABLE guild_configuration RENAME TO unavailable_for_removal");
+            try {
+                assertThrows(DataAccessException.class, snapshot::refresh);
+                listener.onEvent(new GuildLeaveEvent(discord, 1, guild));
+            } finally {
+                jdbc.execute("ALTER TABLE unavailable_for_removal RENAME TO guild_configuration");
+            }
+            snapshot.refresh();
+            assertFalse(snapshot.contains(guildId));
+            var action = mock(CommandListUpdateAction.class, RETURNS_SELF);
+            when(guild.updateCommands()).thenReturn(action);
+            listener.onEvent(new GuildJoinEvent(discord, 2, guild));
+            verify(action).queue(any(), any());
+            assertTrue(snapshot.contains(guildId));
+        }
+        try (var _ = startApplication()) {
+            var guild = guild(guildId);
+            var action = mock(CommandListUpdateAction.class, RETURNS_SELF);
+            when(guild.updateCommands()).thenReturn(action);
+            listener().onEvent(new GuildReadyEvent(discord, 3, guild));
+            verify(action).queue(any(), any());
+        }
+    }
+
+    @Test
+    void removalCancelsPendingRetriesAndOfflineReinvitationResumesOnReady() {
+        String id = "100000000000000071";
+        try (var application = startApplication()) {
+            application.getBean(GuildConfigurationRepository.class).saveAndFlush(new GuildConfiguration(id, null));
+            var guild = guild(id);
+            var action = mock(CommandListUpdateAction.class, RETURNS_SELF);
+            when(guild.updateCommands()).thenReturn(action);
+            ScheduledFuture<?> retry = mock();
+            doReturn(retry).when(registrationScheduler).schedule(any(Runnable.class), eq(1L), eq(TimeUnit.SECONDS));
+            doAnswer(call -> {
+                call.<Consumer<Throwable>>getArgument(1).accept(new IOException("disconnected"));
+                return null;
+            }).when(action).queue(any(), any());
+            var listener = listener();
+            listener.onEvent(new GuildReadyEvent(discord, 1, guild));
+            listener.onEvent(new GuildLeaveEvent(discord, 2, guild));
+            verify(retry).cancel(false);
+        }
+        try (var _ = startApplication()) {
+            var guild = guild(id);
+            var action = mock(CommandListUpdateAction.class, RETURNS_SELF);
+            when(guild.updateCommands()).thenReturn(action);
+            listener().onEvent(new GuildReadyEvent(discord, 3, guild));
+            verify(action).queue(any(), any());
+        }
     }
 
     @Test
@@ -795,11 +922,28 @@ class DiscordAdapterTest {
     }
 
     private EventListener listener() {
-        // Fixtures provision guilds after startup; reload before delivering gateway events.
+        // These routing fixtures enroll every configured guild before delivering gateway events.
+        activeApplication.getBean(JdbcTemplate.class).execute("""
+                WITH accounts AS (
+                    INSERT INTO dashboard_account(id,discord_id,discord_username)
+                    SELECT gen_random_uuid(),guild_id,'owner' FROM guild_configuration
+                    ON CONFLICT(discord_id) DO UPDATE SET discord_username='owner' RETURNING *
+                )
+                INSERT INTO guild_claim(guild_id,account_id,state)
+                SELECT discord_id,id,'ACTIVE' FROM accounts ON CONFLICT DO NOTHING
+                """);
         activeApplication.getBean(ConfiguredGuilds.class).refresh();
         var listener = ArgumentCaptor.forClass(Object.class);
         verify(builder, atLeastOnce()).addEventListeners(listener.capture());
-        return (EventListener) listener.getValue();
+        var session = (EventListener) listener.getValue();
+        var ready = mock(ReadyEvent.class);
+        when(ready.getState()).thenReturn(SessionState.READY);
+        when(ready.getJDA()).thenReturn(discord);
+        if (!activeApplication.getBean(ConfiguredGuilds.class).snapshot().isEmpty()) {
+            doReturn(mock(Guild.class)).when(discord).getGuildById(anyString());
+        }
+        session.onEvent(ready);
+        return session;
     }
 
     private static Guild guild(String id) {

@@ -1,9 +1,12 @@
 package com.github.lucasskywalker64.discord;
 
+import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.DiscordBotApplication;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.DiscordUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.SecretUpdate;
+import net.dv8tion.jda.api.events.session.ReadyEvent;
+import net.dv8tion.jda.api.events.session.SessionState;
 import net.dv8tion.jda.api.hooks.EventListener;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
@@ -16,6 +19,8 @@ import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
 import net.dv8tion.jda.api.entities.channel.unions.GuildChannelUnion;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.events.guild.GuildJoinEvent;
+import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
 import net.dv8tion.jda.api.events.guild.GuildReadyEvent;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
@@ -128,8 +133,8 @@ class GuildSettingsTest {
             assertEquals(denial, invoke(application, guildA, OWNER_B, channel(guildA, "200000000000000003")));
             when(guildA.getOwnerIdLong()).thenReturn(Long.parseUnsignedLong(OWNER_B));
             assertEquals(denial, invoke(application, guildA, OWNER_A, null));
-            assertEquals("Member-count voice channel: <#200000000000000001>.",
-                    invoke(application, guildA, OWNER_B, null));
+            assertEquals(denial, invoke(application, guildA, OWNER_B, null));
+            assertEquals(denial, invoke(application, guildA, OWNER_B, channel(guildA, CHANNEL_A)));
             assertEquals("Member-count voice channel: <#200000000000000002>.",
                     invoke(application, guildB, OWNER_B, null));
         }
@@ -200,6 +205,43 @@ class GuildSettingsTest {
             } finally {
                 jdbc.execute("ALTER TABLE unavailable_configuration RENAME TO guild_configuration");
             }
+            assertEquals("Member-count voice channel is not set.", invoke(application, guild, OWNER_A, null));
+        }
+    }
+
+    @Test
+    void removalPausesSettingsWorkAndReinvitationKeepsThePreviousChannel() throws Exception {
+        provisionGuilds();
+        try (var application = startApplication()) {
+            var guild = guild(GUILD_A, OWNER_A);
+            assertEquals("Member-count voice channel set to <#200000000000000001>.",
+                    invoke(application, guild, OWNER_A, channel(guild, CHANNEL_A)));
+            var pending = request(guild, OWNER_A, channel(guild, "200000000000000003"));
+            dispatch(application, pending);
+            activeListener.onEvent(new GuildLeaveEvent(discord, 1, guild));
+            pending.acknowledged().complete(pending.hook());
+            assertEquals("Use this command in a configured guild.", pending.result().get(5, TimeUnit.SECONDS));
+            assertEquals("Use this command in a configured guild.", invoke(application, guild, OWNER_A, null));
+            var registration = mock(CommandListUpdateAction.class, RETURNS_SELF);
+            when(guild.updateCommands()).thenReturn(registration);
+            activeListener.onEvent(new GuildJoinEvent(discord, 2, guild));
+            assertEquals("Member-count voice channel: <#200000000000000001>.", invoke(application, guild, OWNER_A, null));
+        }
+    }
+
+    @Test
+    void delayedSettingWriteCannotTargetANewEnrollmentOfTheSameGuild() throws Exception {
+        provisionGuilds();
+        try (var application = startApplication()) {
+            var guild = guild(GUILD_A, OWNER_A);
+            var pending = request(guild, OWNER_A, channel(guild, CHANNEL_A));
+            dispatch(application, pending);
+            application.getBean(JdbcTemplate.class).update(
+                    "UPDATE guild_claim SET enrollment=gen_random_uuid() WHERE guild_id=?", GUILD_A);
+            application.getBean(ConfiguredGuilds.class).refresh();
+            pending.acknowledged().complete(pending.hook());
+            assertEquals("Only the current guild owner can read or change this setting.",
+                    pending.result().get(5, TimeUnit.SECONDS));
             assertEquals("Member-count voice channel is not set.", invoke(application, guild, OWNER_A, null));
         }
     }
@@ -287,6 +329,14 @@ class GuildSettingsTest {
         try (var application = startApplication()) {
             application.getBean(JdbcTemplate.class).update(
                     "INSERT INTO guild_configuration (guild_id) VALUES (?), (?)", GUILD_A, GUILD_B);
+            application.getBean(JdbcTemplate.class).update("""
+                    WITH owners AS (
+                        INSERT INTO dashboard_account(id, discord_id, discord_username)
+                        VALUES (gen_random_uuid(), ?, 'Alice'), (gen_random_uuid(), ?, 'Bob') RETURNING *
+                    )
+                    INSERT INTO guild_claim(guild_id, account_id, state)
+                    SELECT CASE WHEN discord_id=? THEN ? ELSE ? END, id, 'ACTIVE' FROM owners
+                    """, OWNER_A, OWNER_B, OWNER_A, GUILD_A, GUILD_B);
         }
     }
 
@@ -313,6 +363,12 @@ class GuildSettingsTest {
         var listener = ArgumentCaptor.forClass(Object.class);
         verify(builder).addEventListeners(listener.capture());
         activeListener = (EventListener) listener.getValue();
+        var ready = mock(ReadyEvent.class);
+        when(ready.getState()).thenReturn(SessionState.READY);
+        when(ready.getJDA()).thenReturn(discord);
+        var installed = mock(Guild.class);
+        when(discord.getGuildById(anyString())).thenReturn(installed);
+        activeListener.onEvent(ready);
         return context;
     }
 

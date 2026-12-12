@@ -14,6 +14,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.HashMap;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -40,8 +41,14 @@ public class DashboardRecovery {
         var rows = accounts.findByDiscordUsernameContainingIgnoreCaseOrDiscordIdContaining(query, query,
                 PageRequest.of(page, ACCOUNTS_PER_PAGE, Sort.by("discordId")));
         var now = clock.instant();
+        var guilds = new HashMap<UUID, String>();
+        if (rows.hasContent()) {
+            jdbc.sql("SELECT account_id, guild_id FROM guild_claim WHERE state <> 'RESERVED' AND account_id IN (:ids)")
+                    .param("ids", rows.map(account -> account.id).getContent())
+                    .query(rs -> { guilds.put(rs.getObject(1, UUID.class), rs.getString(2)); });
+        }
         return new AccountPage(rows.map(account -> new AccountSummary(account.id, account.discordId,
-                account.discordUsername, account.loginVersion, account.primaryTwitchId, account.managedGuildId,
+                account.discordUsername, account.loginVersion, account.primaryTwitchId, guilds.get(account.id),
                 account.recoveryLinkExpiresAt != null && now.isBefore(account.recoveryLinkExpiresAt)
                         ? account.recoveryLinkExpiresAt : null)).getContent(), rows.hasNext());
     }
