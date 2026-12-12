@@ -65,7 +65,7 @@ public class GeneralMemberCountAdd implements SubcommandModule {
 
     private String readOrSet(CommandContext context, String channelId) {
         var guildId = context.guildId();
-        var found = configurations.owned(guildId, context.actorId());
+        var found = configurations.owned(guildId, context.actorId(), context.enrollment());
         if (found.isEmpty()) {
             return "Only the current guild owner can read or change this setting.";
         }

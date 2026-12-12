@@ -132,7 +132,7 @@ export function GuildPanel({ csrf, recent }: { csrf: string; recent: boolean }) 
         : leaving ? "Waiting for departure before switching." : "Verifying ownership and bot membership."}</p>
       <p className="muted">The reservation expires after 24 hours without progress. Abandoning it cannot restore your previous guild.</p>
       <div className="form-actions">
-        {data.invite && destination.problem === "INVITE_REQUIRED" &&
+        {data.invite && (destination.needsProof || destination.problem === "INVITE_REQUIRED") &&
           <a href={data.invite} target="_blank" rel="noreferrer">Invite bot again</a>}
         {(destination.needsProof || destination.problem === "INVITE_REQUIRED") &&
           (checkLogin || button("reconfirm?enrollment=" + destination.enrollment, "Confirm ownership", true))}
@@ -160,8 +160,8 @@ export function GuildPanel({ csrf, recent }: { csrf: string; recent: boolean }) 
               ? "Under review" : authorize("guilds/request-release?id=" + g.id, "Request release")
             : button("prepare?id=" + g.id, (changing ? "Replace with " : "Choose ") + g.name)}
         </div>)}
-      <div className="form-actions">{authorize("guilds/refresh", "Refresh guilds")}</div>
     </>}
+    <div className="form-actions">{authorize("guilds/refresh", "Refresh guilds")}</div>
     {requests.map(r => <div key={r.id} className="guild-block">
       <strong>{title(r.guild)}</strong>
       <p>{statuses[r.status]}</p>

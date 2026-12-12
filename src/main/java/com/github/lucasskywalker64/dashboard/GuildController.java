@@ -1,7 +1,7 @@
 package com.github.lucasskywalker64.dashboard;
 
-import com.github.lucasskywalker64.discord.GuildCommandRegistration;
 import com.github.lucasskywalker64.dashboard.DashboardAccounts.Principal;
+import com.github.lucasskywalker64.discord.GuildCommandRegistration;
 import org.jspecify.annotations.Nullable;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
@@ -24,9 +24,7 @@ import java.util.UUID;
 class GuildController {
     private final JdbcTemplate db;
     private final GuildEnrollments guilds;
-
     private final GuildReleases releases;
-
     private final GuildCommandRegistration commands;
     private final DiscordGuilds discord;
 
@@ -50,7 +48,9 @@ class GuildController {
         var destination = guilds.claim(principal.accountId(), true);
         var invite = destination != null ? discord.invite(destination.id())
                 : current != null && current.state().equals("SUSPENDED") ? discord.invite(current.id()) : null;
-        var notice = db.query("SELECT outcome FROM guild_audit WHERE account_id=? ORDER BY id DESC LIMIT 1",
+        var notice = db.query("""
+                SELECT outcome FROM guild_audit WHERE account_id=? AND action<>'LEAVE' ORDER BY id DESC LIMIT 1
+                """,
                 (rs, _) -> rs.getString(1), principal.accountId()).stream().findFirst().orElse(null);
         return new View(owned, current, guilds.preparation(principal), destination, releases.requests(principal),
                 current != null && commands.ready(current.id()), invite, notice);

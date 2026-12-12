@@ -99,6 +99,8 @@ class GuildEnrollments {
         if (selected == null || !selected.attempt().equals(attempt)) {
             var current = claim(user.accountId(), false);
             if (current != null && current.enrollment().equals(attempt) && current.state().equals("ACTIVE")) return;
+            var destination = claim(user.accountId(), true);
+            if (destination != null && destination.enrollment().equals(attempt)) return;
             throw conflict();
         }
         verifyOwner(user, selected.id());
@@ -183,6 +185,7 @@ class GuildEnrollments {
 
     synchronized void refresh() {
         var previous = routing.snapshot();
+        boolean recovering = routing.reloadRequired();
         try {
             routing.refresh();
         } catch (RuntimeException _) {
@@ -190,7 +193,7 @@ class GuildEnrollments {
             return;
         }
         routing.snapshot().forEach((id, enrollment) -> {
-            if (!enrollment.equals(previous.get(id))) gateway.refreshCommands(id);
+            if (recovering || !enrollment.equals(previous.get(id))) gateway.refreshCommands(id);
         });
     }
 

@@ -43,8 +43,7 @@ class GuildProgress {
                 SELECT account_id, guild_id, enrollment, state='LEAVING', deadline<=?, login_version, failures
                 FROM guild_claim c JOIN dashboard_account a ON a.id=c.account_id
                 WHERE deadline<=? OR ((retry_at IS NULL OR retry_at<=?) AND
-                    (state='LEAVING' OR (state='RESERVED' AND login_version=a.discord_login_version
-                    AND NOT EXISTS (SELECT FROM guild_claim old WHERE old.account_id=c.account_id AND old.state='LEAVING'))))
+                    (state='LEAVING' OR (state='RESERVED' AND login_version=a.discord_login_version)))
                 ORDER BY deadline NULLS LAST
                 """, (rs, _) -> new Work(rs.getObject(1, UUID.class), rs.getString(2), rs.getObject(3, UUID.class),
                 rs.getBoolean(4), rs.getBoolean(5), rs.getLong(6), rs.getInt(7)), now, now, now);
@@ -56,7 +55,7 @@ class GuildProgress {
                 } else if (item.leaving()) {
                     depart(item);
                 } else {
-                    activate(item);
+                    checkDestination(item);
                 }
             } catch (RestClientException _) {
                 retry(item, "DISCORD_UNAVAILABLE");
@@ -75,7 +74,7 @@ class GuildProgress {
                         """, item.enrollment());
                 guilds.audit(item.account(), item.guild(), null, "LEAVE", "COMPLETE");
                 db.update("""
-                        UPDATE guild_claim SET deadline=? WHERE account_id=? AND state='RESERVED'
+                        UPDATE guild_claim SET deadline=?,retry_at=NULL WHERE account_id=? AND state='RESERVED'
                         AND login_version=(SELECT discord_login_version FROM dashboard_account WHERE id=?)
                         AND deadline>?
                         """, guilds.deadline(), item.account(), item.account(), Timestamp.from(clock.instant()));
@@ -83,27 +82,36 @@ class GuildProgress {
         });
     }
 
-    private void activate(Work item) {
+    private void checkDestination(Work item) {
         String owner = discord.owner(item.guild());
         if (owner == null) {
             retry(item, "INVITE_REQUIRED");
             return;
         }
-        tx.executeWithoutResult(_ -> {
+        boolean activated = Boolean.TRUE.equals(tx.execute(_ -> {
             var account = accounts.lock(item.account()).orElseThrow();
-            if (account.loginVersion != item.version()) return;
+            if (account.loginVersion != item.version()) return false;
             if (!owner.equals(account.discordId)) {
                 guilds.releaseReservation(item.account(), item.guild(), item.enrollment(), "OWNERSHIP_LOST");
-                return;
+                return false;
+            }
+            // A stalled departure must not hold a reservation after an ownership transfer.
+            if (guilds.claim(item.account(), false) != null) {
+                db.update("""
+                        UPDATE guild_claim SET retry_at=?, problem=NULL WHERE enrollment=? AND state='RESERVED'
+                        """, Timestamp.from(clock.instant().plusSeconds(30)), item.enrollment());
+                return false;
             }
             if (db.update("""
                     UPDATE guild_claim SET state='ACTIVE',deadline=NULL,retry_at=NULL,problem=NULL,failures=0
                     WHERE enrollment=? AND state='RESERVED' AND deadline>? AND login_version=?
                     """, item.enrollment(), Timestamp.from(clock.instant()), item.version()) == 1) {
                 guilds.activate(item.account(), item.guild());
+                return true;
             }
-        });
-        guilds.refresh();
+            return false;
+        }));
+        if (activated) guilds.refresh();
     }
 
     private void retry(Work item, String reason) {

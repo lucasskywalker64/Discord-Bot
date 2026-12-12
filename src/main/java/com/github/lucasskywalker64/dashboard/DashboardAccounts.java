@@ -22,7 +22,6 @@ class DashboardAccounts {
     private final DashboardAccountRepository accounts;
     private final DashboardSessionRepository sessions;
     private final Clock clock;
-
     private final JdbcTemplate db;
 
     DashboardAccounts(DashboardAccountRepository accounts, DashboardSessionRepository sessions, Clock clock, JdbcTemplate db) {

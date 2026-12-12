@@ -1,5 +1,6 @@
 package com.github.lucasskywalker64.discord;
 
+import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.DiscordBotApplication;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.DiscordUpdate;
@@ -200,6 +201,23 @@ class GuildSettingsTest {
             } finally {
                 jdbc.execute("ALTER TABLE unavailable_configuration RENAME TO guild_configuration");
             }
+            assertEquals("Member-count voice channel is not set.", invoke(application, guild, OWNER_A, null));
+        }
+    }
+
+    @Test
+    void delayedSettingWriteCannotTargetANewEnrollmentOfTheSameGuild() throws Exception {
+        provisionGuilds();
+        try (var application = startApplication()) {
+            var guild = guild(GUILD_A, OWNER_A);
+            var pending = request(guild, OWNER_A, channel(guild, CHANNEL_A));
+            dispatch(application, pending);
+            application.getBean(JdbcTemplate.class).update(
+                    "UPDATE guild_claim SET enrollment=gen_random_uuid() WHERE guild_id=?", GUILD_A);
+            application.getBean(ConfiguredGuilds.class).refresh();
+            pending.acknowledged().complete(pending.hook());
+            assertEquals("Only the current guild owner can read or change this setting.",
+                    pending.result().get(5, TimeUnit.SECONDS));
             assertEquals("Member-count voice channel is not set.", invoke(application, guild, OWNER_A, null));
         }
     }

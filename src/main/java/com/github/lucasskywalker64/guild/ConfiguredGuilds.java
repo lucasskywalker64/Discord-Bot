@@ -1,6 +1,7 @@
 package com.github.lucasskywalker64.guild;
 
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository.Membership;
+import org.jspecify.annotations.Nullable;
 
 import java.util.Map;
 import java.util.UUID;
@@ -20,8 +21,12 @@ public class ConfiguredGuilds {
     }
 
     public boolean contains(String guildId) {
+        return enrollment(guildId) != null;
+    }
+
+    public @Nullable UUID enrollment(String guildId) {
         var id = guildIds.get(guildId);
-        return id != null && !id.equals(removals.get(guildId));
+        return !reloadRequired && id != null && !id.equals(removals.get(guildId)) ? id : null;
     }
 
     public void removed(String guildId) {
@@ -49,7 +54,7 @@ public class ConfiguredGuilds {
             removals.entrySet().removeIf(entry -> !entry.getValue().equals(guildIds.get(entry.getKey())));
             reloadRequired = false;
         } catch (RuntimeException failure) {
-            guildIds = Map.of();
+            // Remember enrollment IDs for leave events while disabling all dispatch.
             reloadRequired = true;
             throw failure;
         }

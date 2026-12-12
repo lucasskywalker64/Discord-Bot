@@ -55,8 +55,8 @@ public class GuildCommandRegistration {
     }
 
     public synchronized boolean ready(String id) {
-        return configuredGuilds.contains(id) && configuredGuilds.snapshot().get(id) != null
-                && configuredGuilds.snapshot().get(id).equals(registered.get(id));
+        var active = configuredGuilds.enrollment(id);
+        return active != null && active.equals(registered.get(id));
     }
 
     synchronized void refresh(Guild guild) {
@@ -69,11 +69,10 @@ public class GuildCommandRegistration {
     }
 
     synchronized void register(Guild guild, long session) {
-        if (!running || session != generation || !configuredGuilds.contains(guild.getId())
-                || pending.containsKey(guild.getId())) {
+        if (!running || session != generation || pending.containsKey(guild.getId())) {
             return;
         }
-        var enrollment = configuredGuilds.snapshot().get(guild.getId());
+        var enrollment = configuredGuilds.enrollment(guild.getId());
         if (enrollment == null) return;
         registered.remove(guild.getId());
         var registration = new Registration(guild, enrollment);
@@ -151,8 +150,7 @@ public class GuildCommandRegistration {
         }
 
         private boolean current() {
-            return configuredGuilds.contains(guild.getId())
-                    && enrollment.equals(configuredGuilds.snapshot().get(guild.getId()));
+            return enrollment.equals(configuredGuilds.enrollment(guild.getId()));
         }
     }
 }

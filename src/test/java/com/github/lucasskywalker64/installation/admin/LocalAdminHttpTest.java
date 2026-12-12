@@ -262,6 +262,31 @@ class LocalAdminHttpTest {
     }
 
     @Test
+    void releasesDestinationOnOwnershipLossEvenWhileDepartureIsStalled() throws Exception {
+        providers.discovery = providers.discovery.replace("false", "true");
+        providers.guildOwners.put("111", "101");
+        providers.guildOwners.put("222", "101");
+        try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort())) {
+            saveDiscordOAuth(admin, owner.port);
+            owner.signInAs("101");
+            assertEquals(204, owner.guild("prepare?id=111"));
+            assertEquals(204, owner.confirmGuild());
+            providers.status("/discord/guilds/111", 503);
+            assertEquals(204, owner.guild("prepare?id=222"));
+            assertEquals(204, owner.confirmGuild());
+            providers.guildOwners.put("222", "303");
+            for (int i = 0; i < 50 && !owner.guilds().path("destination").isNull(); i++) {
+                clock.advance(Duration.ofSeconds(30));
+                Thread.sleep(100);
+            }
+            assertTrue(owner.guilds().path("destination").isNull());
+            assertEquals("OWNERSHIP_LOST", owner.guilds().path("notice").asString());
+            owner.awaitGuild("LEAVING", "111");
+        }
+    }
+
+    @Test
     void discoversOnlyOwnedGuildsAndRefreshesInTheSameSession() throws Exception {
         try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
              var owner = new Browser(webServer(application).getPort())) {
@@ -274,6 +299,8 @@ class LocalAdminHttpTest {
             assertEquals("/dashboard/?oauth=rejected", location(owner.getPath(discordCallback(refresh, "202"))));
             assertEquals(owned, owner.guilds().path("owned"));
             refresh = owner.beginDiscord("guilds/refresh");
+            refresh = location(owner.getPath(discordError(refresh, "consent_required")));
+            assertEquals("consent", parameter(refresh, "prompt"));
             assertEquals("/dashboard/", location(owner.getPath(discordCallback(refresh, "101"))));
             assertEquals("101", owner.dashboardAccount().path("discordId").asString());
         }

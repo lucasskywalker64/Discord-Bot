@@ -62,21 +62,23 @@ public class DiscordListener extends ListenerAdapter {
     @Override
     public void onSlashCommandInteraction(SlashCommandInteractionEvent event) {
         var guild = event.getGuild();
-        if (guild == null || !configuredGuilds.contains(guild.getId())) {
+        var enrollment = guild == null ? null : configuredGuilds.enrollment(guild.getId());
+        if (enrollment == null) {
             event.reply("Use this command in a configured guild.").setEphemeral(true).queue();
             return;
         }
-        commands.dispatch(event);
+        commands.dispatch(event, enrollment);
     }
 
     @Override
     public void onCommandAutoCompleteInteraction(CommandAutoCompleteInteractionEvent event) {
         var guild = event.getGuild();
-        if (guild == null || !configuredGuilds.contains(guild.getId())) {
+        var enrollment = guild == null ? null : configuredGuilds.enrollment(guild.getId());
+        if (enrollment == null) {
             event.replyChoices(List.of()).queue();
             return;
         }
-        commands.dispatchAutoComplete(event);
+        commands.dispatchAutoComplete(event, enrollment);
     }
 
 }

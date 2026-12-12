@@ -127,7 +127,16 @@ class DiscordAdapterTest {
             application.getBean(GuildConfigurationRepository.class).saveAndFlush(new GuildConfiguration(guildId, null));
             var listener = listener();
             var guild = guild(guildId);
-            listener.onEvent(new GuildLeaveEvent(discord, 1, guild));
+            var jdbc = application.getBean(JdbcTemplate.class);
+            var snapshot = application.getBean(ConfiguredGuilds.class);
+            jdbc.execute("ALTER TABLE guild_configuration RENAME TO unavailable_for_removal");
+            try {
+                assertThrows(DataAccessException.class, snapshot::refresh);
+                listener.onEvent(new GuildLeaveEvent(discord, 1, guild));
+            } finally {
+                jdbc.execute("ALTER TABLE unavailable_for_removal RENAME TO guild_configuration");
+            }
+            snapshot.refresh();
             listener.onEvent(new GuildJoinEvent(discord, 2, guild));
             verify(guild, never()).updateCommands();
             Thread.sleep(1500);

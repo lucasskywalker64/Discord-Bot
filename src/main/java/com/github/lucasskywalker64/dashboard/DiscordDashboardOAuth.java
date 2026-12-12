@@ -221,10 +221,12 @@ public class DiscordDashboardOAuth {
     }
 
     enum Purpose {
-        SIGN_IN, SIGN_IN_WITH_CONSENT, REAUTHENTICATE, REPLACE, RECOVER, ADMIN_TEST, REFRESH, RELEASE;
+        SIGN_IN, SIGN_IN_WITH_CONSENT, REAUTHENTICATE, REPLACE, RECOVER, ADMIN_TEST,
+        REFRESH, REFRESH_WITH_CONSENT, RELEASE;
 
         boolean discover() {
-            return isAnonymousSignIn(this) || this == REAUTHENTICATE || this == REFRESH || this == RELEASE;
+            return isAnonymousSignIn(this) || this == REAUTHENTICATE || this == REFRESH
+                    || this == REFRESH_WITH_CONSENT || this == RELEASE;
         }
     }
 

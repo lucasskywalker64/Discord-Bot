@@ -41,7 +41,9 @@ public final class ProviderTestServer implements AutoCloseable {
             String owner = guildOwners.get(id);
             if (owner == null) {
                 try (request) {
-                    send(request, "{\"code\":10004}", 404);
+                    request.getResponseHeaders().set("Content-Type", "application/json");
+                    if (id.equals("111")) send(request, "{\"code\":50001}", 403);
+                    else send(request, "{\"code\":10004}", 404);
                 }
             } else {
                 respond(request, "{\"id\":\"" + id + "\",\"owner_id\":\"" + owner + "\"}");

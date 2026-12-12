@@ -22,8 +22,8 @@ public interface GuildConfigurationRepository extends JpaRepository<GuildConfigu
     @NativeQuery("""
             SELECT g.* FROM guild_configuration g JOIN guild_claim c USING (guild_id)
             JOIN dashboard_account a ON a.id=c.account_id
-            WHERE g.guild_id=:guildId AND c.state='ACTIVE' AND a.discord_id=:actor
+            WHERE g.guild_id=:guildId AND c.state='ACTIVE' AND a.discord_id=:actor AND c.enrollment=:enrollment
             FOR UPDATE OF g, c, a
             """)
-    Optional<GuildConfiguration> owned(String guildId, String actor);
+    Optional<GuildConfiguration> owned(String guildId, String actor, UUID enrollment);
 }

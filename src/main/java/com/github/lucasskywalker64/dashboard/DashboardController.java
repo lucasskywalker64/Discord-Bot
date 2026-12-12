@@ -22,6 +22,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.net.URI;
 import java.time.Duration;
@@ -189,7 +190,7 @@ class DashboardController {
         return dashboard();
     }
 
-    @ExceptionHandler(org.springframework.web.server.ResponseStatusException.class)
+    @ExceptionHandler(ResponseStatusException.class)
     ResponseEntity<Void> staleRelease() {
         return dashboard(Outcome.EXPIRED);
     }
@@ -227,6 +228,9 @@ class DashboardController {
             return dashboard(Outcome.EXPIRED);
         }
         if (code == null) {
+            if (attempt.intent().purpose() == Purpose.REFRESH && requiresInteraction(error)) {
+                return begin(Purpose.REFRESH_WITH_CONSENT, principal, request, response);
+            }
             if (attempt.intent().purpose() == Purpose.SIGN_IN && requiresInteraction(error)) {
                 var browser = DashboardWeb.oauthBrowser(request, response, settings.callbackUrl());
                 return redirect(oauth.begin(settings, browser, Purpose.SIGN_IN_WITH_CONSENT, null));
@@ -272,14 +276,11 @@ class DashboardController {
                         || profile.owned().stream().noneMatch(g -> g.id().equals(target.guild()))) {
                     yield dashboard(Outcome.REJECTED);
                 }
-                try {
-                    releases.prove(principal, target);
-                    yield dashboard();
-                } catch (org.springframework.web.server.ResponseStatusException _) {
-                    yield dashboard(Outcome.EXPIRED);
-                }
+                releases.prove(principal, target);
+                yield dashboard();
             }
-            case REFRESH -> accounts.refresh(principal, profile) ? dashboard() : dashboard(Outcome.REJECTED);
+            case REFRESH, REFRESH_WITH_CONSENT ->
+                    accounts.refresh(principal, profile) ? dashboard() : dashboard(Outcome.REJECTED);
             case REAUTHENTICATE -> {
                 var token = accounts.reauthenticate(principal, profile);
                 if (token.isEmpty()) {
