@@ -44,8 +44,9 @@ class GuildController {
                 FROM session_guild s LEFT JOIN guild_claim c USING(guild_id) WHERE session_id=? ORDER BY name
                 """, (rs, _) -> new Owned(rs.getString(1), rs.getString(2), rs.getBoolean(3), rs.getBoolean(4)),
                 principal.accountId(), principal.sessionId());
-        var current = guilds.claim(principal.accountId(), false);
-        var destination = guilds.claim(principal.accountId(), true);
+        var claims = guilds.claims(principal.accountId());
+        var current = claims.current();
+        var destination = claims.destination();
         var invite = destination != null ? discord.invite(destination.id())
                 : current != null && current.state().equals("SUSPENDED") ? discord.invite(current.id()) : null;
         var notice = db.query("""

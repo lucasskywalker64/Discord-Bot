@@ -32,7 +32,7 @@ class GuildProgress {
     }
 
     private record Work(UUID account, String guild, UUID enrollment, boolean leaving, boolean expired,
-                        long version, int failures) {}
+                        long version, int failures, long verification, String verifiedOwner, String application) {}
 
     // One worker owns outbound departures. Never hold a database lock during a Discord call.
     @Scheduled(fixedDelay = 1000)
@@ -40,13 +40,16 @@ class GuildProgress {
         guilds.reconcileRemovals();
         var now = Timestamp.from(clock.instant());
         var work = db.query("""
-                SELECT account_id, guild_id, enrollment, state='LEAVING', deadline<=?, login_version, failures
-                FROM guild_claim c JOIN dashboard_account a ON a.id=c.account_id
+                SELECT account_id, guild_id, enrollment, state='LEAVING', deadline<=?, login_version, failures,
+                       verification, verified_owner, application_id
+                FROM guild_claim
                 WHERE deadline<=? OR ((retry_at IS NULL OR retry_at<=?) AND
-                    (state='LEAVING' OR (state='RESERVED' AND login_version=a.discord_login_version)))
+                    state IN ('LEAVING','RESERVED'))
                 ORDER BY deadline NULLS LAST
                 """, (rs, _) -> new Work(rs.getObject(1, UUID.class), rs.getString(2), rs.getObject(3, UUID.class),
-                rs.getBoolean(4), rs.getBoolean(5), rs.getLong(6), rs.getInt(7)), now, now, now);
+                rs.getBoolean(4), rs.getBoolean(5), rs.getLong(6), rs.getInt(7), rs.getLong(8), rs.getString(9),
+                rs.getString(10)),
+                now, now, now);
         for (var item : work) {
             try {
                 if (item.expired()) {
@@ -64,7 +67,7 @@ class GuildProgress {
     }
 
     private void depart(Work item) {
-        discord.leave(item.guild());
+        discord.leave(item.guild(), item.application());
         tx.executeWithoutResult(_ -> {
             accounts.lock(item.account()).orElseThrow();
             if (db.update("DELETE FROM guild_claim WHERE enrollment=? AND state='LEAVING'", item.enrollment()) == 1) {
@@ -83,20 +86,35 @@ class GuildProgress {
     }
 
     private void checkDestination(Work item) {
-        String owner = discord.owner(item.guild());
-        if (owner == null) {
-            retry(item, "INVITE_REQUIRED");
-            return;
+        try (var activation = guilds.watch(item.guild(), item.enrollment())) {
+            String owner = discord.checkedOwner(item.guild(), item.application());
+            if (owner == null) {
+                retry(item, "INVITE_REQUIRED");
+            } else if (activate(item, owner)) {
+                guilds.publish(activation);
+            }
         }
-        boolean activated = Boolean.TRUE.equals(tx.execute(_ -> {
+    }
+
+    private boolean activate(Work item, String owner) {
+        return Boolean.TRUE.equals(tx.execute(_ -> {
             var account = accounts.lock(item.account()).orElseThrow();
-            if (account.loginVersion != item.version()) return false;
-            if (!owner.equals(account.discordId)) {
+            var deadline = db.query("""
+                    SELECT deadline FROM guild_claim WHERE enrollment=? AND state='RESERVED' AND verification=?
+                    FOR UPDATE
+                    """, (rs, _) -> rs.getTimestamp(1), item.enrollment(), item.verification()).stream().findFirst();
+            if (deadline.isEmpty()) return false;
+            if (!deadline.get().toInstant().isAfter(clock.instant())) {
+                guilds.releaseReservation(item.account(), item.guild(), item.enrollment(), "EXPIRED");
+                return false;
+            }
+            boolean needsProof = account.loginVersion != item.version();
+            if (!owner.equals(account.discordId) && !(needsProof && owner.equals(item.verifiedOwner()))) {
                 guilds.releaseReservation(item.account(), item.guild(), item.enrollment(), "OWNERSHIP_LOST");
                 return false;
             }
             // A stalled departure must not hold a reservation after an ownership transfer.
-            if (guilds.claim(item.account(), false) != null) {
+            if (needsProof || guilds.claims(item.account()).current() != null) {
                 db.update("""
                         UPDATE guild_claim SET retry_at=?, problem=NULL WHERE enrollment=? AND state='RESERVED'
                         """, Timestamp.from(clock.instant().plusSeconds(30)), item.enrollment());
@@ -111,14 +129,13 @@ class GuildProgress {
             }
             return false;
         }));
-        if (activated) guilds.refresh();
     }
 
     private void retry(Work item, String reason) {
         long seconds = Math.min(300, 2L << Math.min(item.failures(), 8));
         db.update("""
                 UPDATE guild_claim SET problem=?,retry_at=?,failures=failures+1
-                WHERE enrollment=? AND state IN ('LEAVING','RESERVED') AND login_version=?
-                """, reason, Timestamp.from(clock.instant().plusSeconds(seconds)), item.enrollment(), item.version());
+                WHERE enrollment=? AND state IN ('LEAVING','RESERVED') AND verification=?
+                """, reason, Timestamp.from(clock.instant().plusSeconds(seconds)), item.enrollment(), item.verification());
     }
 }

@@ -13,6 +13,7 @@ import net.dv8tion.jda.api.events.session.GenericSessionEvent;
 import net.dv8tion.jda.api.hooks.EventListener;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.State;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.util.List;
 import java.util.function.BooleanSupplier;
@@ -23,8 +24,11 @@ public class DiscordListener extends ListenerAdapter {
     private final ConfiguredGuilds configuredGuilds;
     private final CommandRegistry commands;
     private final GuildCommandRegistration registrations;
+    private final ApplicationEventPublisher events;
 
-    public DiscordListener(ConfiguredGuilds configuredGuilds, CommandRegistry commands, GuildCommandRegistration registrations) {
+    public DiscordListener(ConfiguredGuilds configuredGuilds, CommandRegistry commands,
+                           GuildCommandRegistration registrations, ApplicationEventPublisher events) {
+        this.events = events;
         this.configuredGuilds = configuredGuilds;
         this.commands = commands;
         this.registrations = registrations;
@@ -42,12 +46,12 @@ public class DiscordListener extends ListenerAdapter {
                 }
             }
             switch (event) {
-                case GuildLeaveEvent left -> configuredGuilds.removed(left.getGuild().getId());
+                case GuildLeaveEvent left -> removed(left.getGuild().getId());
                 case ReadyEvent ready -> {
                     var jda = ready.getJDA();
                     for (String id : configuredGuilds.snapshot().keySet()) {
                         if (jda.getGuildById(id) == null && !jda.getUnavailableGuilds().contains(id)) {
-                            configuredGuilds.removed(id);
+                            removed(id);
                         }
                     }
                 }
@@ -57,6 +61,15 @@ public class DiscordListener extends ListenerAdapter {
                 default -> onEvent(event);
             }
         };
+    }
+
+    public record RemovalObserved() {}
+
+    private void removed(String id) {
+        if (configuredGuilds.removed(id)) {
+            registrations.discardStale();
+            events.publishEvent(new RemovalObserved());
+        }
     }
 
     @Override

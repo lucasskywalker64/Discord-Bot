@@ -42,8 +42,26 @@ class DiscordGuilds {
         return "Bot " + bot.token();
     }
 
-    @Nullable String owner(String guild) {
-        return owner(guild, authorization());
+    record Access(String application, @Nullable String owner) {}
+
+    private String application(String token) {
+        var application = api.get().uri("/oauth2/applications/@me").header("Authorization", token)
+                .retrieve().body(Application.class);
+        if (application == null || application.id() == null || application.id().isBlank()) {
+            throw new RestClientException("Invalid Discord application");
+        }
+        return application.id();
+    }
+
+    Access lookup(String guild) {
+        var token = authorization();
+        return new Access(application(token), owner(guild, token));
+    }
+
+    @Nullable String checkedOwner(String guild, String expected) {
+        var access = lookup(guild);
+        if (!access.application().equals(expected)) throw new RestClientException("Discord application changed");
+        return access.owner();
     }
 
     private @Nullable String owner(String guild, String authorization) {
@@ -64,14 +82,16 @@ class DiscordGuilds {
         }
     }
 
-    void leave(String guild) {
+    void leave(String guild, String expected) {
         var token = authorization();
+        if (!application(token).equals(expected)) throw new RestClientException("Discord application changed");
         if (owner(guild, token) != null) {
             api.delete().uri("/users/@me/guilds/{id}", guild).header("Authorization", token)
                     .retrieve().toBodilessEntity();
         }
     }
 
+    private record Application(String id) {}
     private record DiscordError(int code) {}
     private record Membership(String id, @JsonProperty("owner_id") String owner) {}
 }

@@ -1,9 +1,13 @@
 package com.github.lucasskywalker64.dashboard;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.github.lucasskywalker64.dashboard.DashboardAccounts.Principal;
 import com.github.lucasskywalker64.discord.DiscordLifecycle;
+import com.github.lucasskywalker64.discord.DiscordListener;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
+import jakarta.annotation.PreDestroy;
 import org.jspecify.annotations.Nullable;
+import org.springframework.context.event.EventListener;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -15,6 +19,8 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 @Service
 class GuildEnrollments {
@@ -25,6 +31,8 @@ class GuildEnrollments {
     private final DiscordLifecycle gateway;
     private final ConfiguredGuilds routing;
     private final Clock clock;
+    private final ExecutorService suspensions = Executors.newSingleThreadExecutor(
+            Thread.ofVirtual().name("guild-suspension").factory());
 
     GuildEnrollments(DashboardAccounts accounts, JdbcTemplate db, TransactionTemplate tx,
                      DiscordGuilds discord, ConfiguredGuilds routing, DiscordLifecycle gateway, Clock clock) {
@@ -37,17 +45,25 @@ class GuildEnrollments {
         this.clock = clock;
     }
 
-    record Claim(String id, UUID enrollment, String state, boolean needsProof, @Nullable String problem) {}
+    record Claim(String id, UUID enrollment, String state, boolean needsProof, @Nullable String problem,
+                 @JsonIgnore String application) {}
     record Preparation(String id, UUID attempt, String invite, @Nullable UUID source) {}
 
-    @Nullable Claim claim(UUID account, boolean destination) {
-        return db.query("""
-                SELECT guild_id, enrollment, state, login_version <> discord_login_version, problem
-                FROM guild_claim JOIN dashboard_account ON id=account_id
-                WHERE account_id=? AND (state='RESERVED')=?
+    record Claims(@Nullable Claim current, @Nullable Claim destination) {}
+
+    Claims claims(UUID account) {
+        var claims = db.query("""
+                SELECT guild_id, enrollment, state, login_version <> discord_login_version, problem, application_id
+                FROM guild_claim JOIN dashboard_account ON id=account_id WHERE account_id=?
                 """, (rs, _) -> new Claim(rs.getString(1), rs.getObject(2, UUID.class), rs.getString(3),
-                destination && rs.getBoolean(4), rs.getString(5)), account, destination)
-                .stream().findFirst().orElse(null);
+                "RESERVED".equals(rs.getString(3)) && rs.getBoolean(4), rs.getString(5), rs.getString(6)), account);
+        Claim current = null;
+        Claim destination = null;
+        for (var claim : claims) {
+            if (claim.state().equals("RESERVED")) destination = claim;
+            else current = claim;
+        }
+        return new Claims(current, destination);
     }
 
     @Nullable Preparation preparation(Principal user) {
@@ -65,11 +81,12 @@ class GuildEnrollments {
                     Boolean.class, user.sessionId(), guild))) {
                 throw forbidden();
             }
-            var current = claim(user.accountId(), false);
+            var claims = claims(user.accountId());
+            var current = claims.current();
             if (current != null && current.id().equals(guild) && current.state().equals("ACTIVE")) return;
             var pending = preparation(user);
             if (pending != null && pending.id().equals(guild)) return;
-            if (pending != null || claim(user.accountId(), true) != null || Boolean.TRUE.equals(db.queryForObject(
+            if (pending != null || claims.destination() != null || Boolean.TRUE.equals(db.queryForObject(
                     "SELECT EXISTS(SELECT FROM guild_claim WHERE guild_id=?)", Boolean.class, guild))) {
                 throw conflict();
             }
@@ -97,36 +114,48 @@ class GuildEnrollments {
         recent(user);
         var selected = preparation(user);
         if (selected == null || !selected.attempt().equals(attempt)) {
-            var current = claim(user.accountId(), false);
+            var claims = claims(user.accountId());
+            var current = claims.current();
             if (current != null && current.enrollment().equals(attempt) && current.state().equals("ACTIVE")) return;
-            var destination = claim(user.accountId(), true);
+            var destination = claims.destination();
             if (destination != null && destination.enrollment().equals(attempt)) return;
             throw conflict();
         }
-        verifyOwner(user, selected.id());
+        try (var activation = watch(selected.id(), attempt)) {
+            var access = discord.lookup(selected.id());
+            verifyOwner(user, access.owner());
+            confirm(user, selected, access.application());
+            if (selected.source() == null) publish(activation);
+            else refresh();
+        }
+    }
+
+    private void confirm(Principal user, Preparation selected, String application) {
+        var attempt = selected.attempt();
         tx.executeWithoutResult(_ -> {
             lock(user);
             recent(user);
-            var current = claim(user.accountId(), false);
+            var current = claims(user.accountId()).current();
             if (!selected.equals(preparation(user))
                     || !Objects.equals(selected.source(), activeSource(current))
                     || current != null && current.state().equals("LEAVING")) throw conflict();
             db.update("DELETE FROM guild_preparation WHERE account_id=?", user.accountId());
             if (current != null) {
                 db.update("""
-                        INSERT INTO guild_claim(guild_id, account_id, enrollment, state, login_version, deadline)
-                        VALUES (?,?,?,'RESERVED',?,?)
-                        """, selected.id(), user.accountId(), attempt, user.loginVersion(), deadline());
+                        INSERT INTO guild_claim(guild_id, account_id, enrollment, state, login_version, deadline,
+                                                verified_owner, application_id)
+                        VALUES (?,?,?,'RESERVED',?,?,?,?)
+                        """, selected.id(), user.accountId(), attempt, user.loginVersion(), deadline(),
+                        user.discord().id(), application);
                 leave(user.accountId(), current, selected.id(), "REPLACE");
                 return;
             }
             db.update("""
-                    INSERT INTO guild_claim(guild_id, account_id, enrollment, state, login_version)
-                    VALUES (?,?,?,'ACTIVE',?)
-                    """, selected.id(), user.accountId(), attempt, user.loginVersion());
+                    INSERT INTO guild_claim(guild_id, account_id, enrollment, state, login_version, application_id)
+                    VALUES (?,?,?,'ACTIVE',?,?)
+                    """, selected.id(), user.accountId(), attempt, user.loginVersion(), application);
             activate(user.accountId(), selected.id());
         });
-        refresh();
     }
 
     Timestamp deadline() {
@@ -136,7 +165,7 @@ class GuildEnrollments {
     void abandon(Principal user, UUID enrollment) {
         tx.executeWithoutResult(_ -> {
             lock(user);
-            var destination = claim(user.accountId(), true);
+            var destination = claims(user.accountId()).destination();
             if (destination == null || !destination.enrollment().equals(enrollment)) throw conflict();
             releaseReservation(user.accountId(), destination.id(), enrollment, "ABANDONED");
         });
@@ -149,17 +178,20 @@ class GuildEnrollments {
     }
 
     void reconfirm(Principal user, UUID enrollment) {
-        var destination = claim(user.accountId(), true);
+        var destination = claims(user.accountId()).destination();
         if (destination == null || !destination.enrollment().equals(enrollment)) throw conflict();
         recent(user);
-        verifyOwner(user, destination.id());
+        verifyOwner(user, destination);
         tx.executeWithoutResult(_ -> {
             lock(user);
             recent(user);
             if (db.update("""
-                    UPDATE guild_claim SET login_version=?, retry_at=NULL, failures=0, problem=NULL
+                    UPDATE guild_claim SET login_version=?, verified_owner=?, verification=verification+1,
+                        retry_at=NULL, failures=0, problem=NULL
                     WHERE enrollment=? AND state='RESERVED' AND deadline>?
-                    """, user.loginVersion(), enrollment, Timestamp.from(clock.instant())) != 1) throw conflict();
+                    """, user.loginVersion(), user.discord().id(), enrollment, Timestamp.from(clock.instant())) != 1) {
+                throw conflict();
+            }
         });
     }
 
@@ -167,7 +199,7 @@ class GuildEnrollments {
         tx.executeWithoutResult(_ -> {
             lock(user);
             recent(user);
-            var current = claim(user.accountId(), false);
+            var current = claims(user.accountId()).current();
             if (current == null || !current.id().equals(guild) || !enrollment.equals(activeSource(current))) {
                 throw forbidden();
             }
@@ -183,6 +215,16 @@ class GuildEnrollments {
         audit(account, current.id(), destination, action, "LEAVING");
     }
 
+    ConfiguredGuilds.Activation watch(String guild, UUID enrollment) {
+        return routing.watch(guild, enrollment);
+    }
+
+    synchronized void publish(ConfiguredGuilds.Activation activation) {
+        activation.committed();
+        refresh();
+        if (!routing.removals().isEmpty()) reconcileRemovals();
+    }
+
     synchronized void refresh() {
         var previous = routing.snapshot();
         boolean recovering = routing.reloadRequired();
@@ -192,12 +234,24 @@ class GuildEnrollments {
             // Routing fails closed. The progress worker retries without repeating enrollment.
             return;
         }
+        gateway.discardStaleCommands();
         routing.snapshot().forEach((id, enrollment) -> {
             if (recovering || !enrollment.equals(previous.get(id))) gateway.refreshCommands(id);
         });
     }
 
-    void reconcileRemovals() {
+    @EventListener(DiscordListener.RemovalObserved.class)
+    void removalObserved() {
+        suspensions.execute(this::reconcileRemovals);
+    }
+
+    @PreDestroy
+    void flushRemovals() {
+        suspensions.close();
+        if (!routing.removals().isEmpty()) reconcileRemovals();
+    }
+
+    synchronized void reconcileRemovals() {
         var removed = routing.removals();
         if (!removed.isEmpty()) {
             tx.executeWithoutResult(_ -> removed.forEach((guild, enrollment) -> {
@@ -212,21 +266,30 @@ class GuildEnrollments {
     }
 
     void retry(Principal user, UUID enrollment, boolean reconnect) {
-        var current = claim(user.accountId(), false);
+        var current = claims(user.accountId()).current();
         if (current == null || !current.enrollment().equals(enrollment)) throw forbidden();
         if (reconnect) {
             recent(user);
-            verifyOwner(user, current.id());
-            tx.executeWithoutResult(_ -> {
-                lock(user);
-                if (db.update("UPDATE guild_claim SET state='ACTIVE' WHERE enrollment=? AND state='SUSPENDED'",
-                        enrollment) != 1) throw conflict();
-                audit(user.accountId(), current.id(), null, "RECONNECT", "ACTIVE");
-            });
-            refresh();
+            if (!current.state().equals("SUSPENDED")) throw conflict();
+            // Finish publishing the suspension before reusing its enrollment ID.
+            reconcileRemovals();
+            if (routing.reloadRequired()) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+            try (var activation = watch(current.id(), enrollment)) {
+                verifyOwner(user, current);
+                tx.executeWithoutResult(_ -> {
+                    lock(user);
+                    recent(user);
+                    if (db.update("UPDATE guild_claim SET state='ACTIVE' WHERE enrollment=? AND state='SUSPENDED'",
+                            enrollment) != 1) throw conflict();
+                    audit(user.accountId(), current.id(), null, "RECONNECT", "ACTIVE");
+                });
+                publish(activation);
+            }
         } else if (current.state().equals("ACTIVE")) {
-            verifyOwner(user, current.id());
-            gateway.refreshCommands(current.id());
+            verifyOwner(user, current);
+            if (!gateway.refreshCommands(current.id())) {
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+            }
         } else {
             throw conflict();
         }
@@ -252,8 +315,11 @@ class GuildEnrollments {
         if (!accounts.recent(user)) throw new ResponseStatusException(HttpStatus.PRECONDITION_REQUIRED);
     }
 
-    void verifyOwner(Principal user, String guild) {
-        var owner = discord.owner(guild);
+    private void verifyOwner(Principal user, Claim claim) {
+        verifyOwner(user, discord.checkedOwner(claim.id(), claim.application()));
+    }
+
+    private void verifyOwner(Principal user, @Nullable String owner) {
         if (owner == null) throw conflict();
         if (!owner.equals(user.discord().id())) throw forbidden();
     }

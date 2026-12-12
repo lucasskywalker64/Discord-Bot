@@ -3,10 +3,18 @@ package com.github.lucasskywalker64.installation.admin;
 import com.github.lucasskywalker64.DiscordBotApplication;
 import com.github.lucasskywalker64.discord.DiscordGatewayFactory;
 import com.github.lucasskywalker64.installation.ProviderTestServer;
+import net.dv8tion.jda.api.JDA;
+import net.dv8tion.jda.api.JDABuilder;
+import net.dv8tion.jda.api.entities.Guild;
+import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
+import net.dv8tion.jda.api.hooks.EventListener;
+import org.mockito.ArgumentCaptor;
 import org.apache.catalina.connector.Connector;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.tomcat.TomcatWebServer;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
@@ -34,6 +42,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -45,6 +54,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 @Testcontainers
 class LocalAdminHttpTest {
@@ -78,8 +92,72 @@ class LocalAdminHttpTest {
             assertEquals(204, owner.guild(confirm));
             assertEquals(204, owner.guild(confirm));
             assertEquals("111", owner.guilds().path("current").path("id").asString());
+            String enrollment = owner.guilds().path("current").path("enrollment").asString();
+            assertEquals(503, owner.guild("retry?enrollment=" + enrollment));
             assertEquals(409, other.guild("prepare?id=111"));
             assertEquals(403, other.guild("detach?id=111&enrollment=" + preparation.path("attempt").asString()));
+        }
+    }
+
+    @Test
+    void removalDuringActivationRequiresReconnectAndASecondRemovalStillSuspends() throws Exception {
+        var gateway = mock(JDA.class);
+        var builder = mock(JDABuilder.class, RETURNS_SELF);
+        when(builder.build()).thenReturn(gateway);
+        when(gateway.awaitShutdown(Duration.ofSeconds(10))).thenReturn(true);
+        var guild = mock(Guild.class);
+        when(guild.getId()).thenReturn("111");
+        providers.guildOwners.put("111", "101");
+        try (var application = startApplication((_, _) -> builder);
+             var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort())) {
+            saveDiscordOAuth(admin, owner.port);
+            var events = ArgumentCaptor.forClass(Object.class);
+            verify(builder, timeout(5000)).addEventListeners(events.capture());
+            var listener = (EventListener) events.getValue();
+            owner.signInAs("101");
+            assertEquals(204, owner.guild("prepare?id=111"));
+            providers.onGuildLookup = _ -> listener.onEvent(new GuildLeaveEvent(gateway, 1, guild));
+            assertEquals(204, owner.confirmGuild());
+            owner.awaitGuild("SUSPENDED", "111");
+            String reconnect = "retry?reconnect=true&enrollment=" + owner.guilds().path("current").path("enrollment").asString();
+            providers.onGuildLookup = _ -> {};
+            assertEquals(204, owner.guild(reconnect));
+            owner.awaitGuild("ACTIVE", "111");
+            listener.onEvent(new GuildLeaveEvent(gateway, 2, guild));
+            owner.awaitGuild("SUSPENDED", "111");
+            providers.onGuildLookup = _ -> listener.onEvent(new GuildLeaveEvent(gateway, 3, guild));
+            assertEquals(204, owner.guild(reconnect));
+            owner.awaitGuild("SUSPENDED", "111");
+        }
+    }
+
+    @Test
+    void onlyTheServingApplicationCanCompleteDepartureAfterTokenRotation() throws Exception {
+        providers.guildOwners.put("111", "101");
+        try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort())) {
+            saveDiscordOAuth(admin, owner.port);
+            owner.signInAs("101");
+            assertEquals(204, owner.guild("prepare?id=111"));
+            assertEquals(204, owner.confirmGuild());
+            String enrollment = owner.guilds().path("current").path("enrollment").asString();
+            assertEquals(200, admin.post("setup/storage", storageDisabled()).statusCode());
+            var settings = new HashMap<>(discordOAuth("test-discord-secret"));
+            settings.put("botToken", Map.of("action", "REPLACE", "value", "other-token"));
+            settings.put("clientId", "other-client");
+            assertEquals(200, admin.post("configuration/discord", settings).statusCode());
+            assertEquals(204, owner.guild("detach?id=111&enrollment=" + enrollment));
+            for (int i = 0; i < 50 && owner.guilds().path("current").path("problem").isNull(); i++) Thread.sleep(100);
+            assertEquals("DISCORD_UNAVAILABLE", owner.guilds().path("current").path("problem").asString(""));
+            assertTrue(providers.guildOwners.containsKey("111"));
+            settings.put("botToken", Map.of("action", "REPLACE", "value", "rotated-token"));
+            settings.put("clientId", "test-client");
+            assertEquals(200, admin.post("configuration/discord", settings).statusCode());
+            clock.advance(Duration.ofMinutes(5));
+            for (int i = 0; i < 50 && !owner.guilds().path("current").isNull(); i++) Thread.sleep(100);
+            assertTrue(owner.guilds().path("current").isNull());
+            assertFalse(providers.guildOwners.containsKey("111"));
         }
     }
 
@@ -177,7 +255,7 @@ class LocalAdminHttpTest {
     }
 
     @Test
-    void stalledReservationExpiresWithoutRestoringTheOldGuild() throws Exception {
+    void reconfirmationSupersedesAnInFlightCheckEvenWithoutALoginChange() throws Exception {
         providers.discovery = providers.discovery.replace("false", "true");
         providers.guildOwners.put("111", "101");
         providers.guildOwners.put("222", "101");
@@ -189,13 +267,70 @@ class LocalAdminHttpTest {
             assertEquals(204, owner.confirmGuild());
             providers.status("/discord/guilds/111", 503);
             assertEquals(204, owner.guild("prepare?id=222"));
+            var started = new CompletableFuture<Void>();
+            var resume = new CompletableFuture<Void>();
+            var nextCheck = new CompletableFuture<Void>();
+            providers.onGuildLookup = id -> {
+                if (!id.equals("222")) return;
+                if (providers.guildOwners.remove(id, "101")) return;
+                if (started.complete(null)) resume.orTimeout(5, TimeUnit.SECONDS).join();
+            };
+            try {
+                assertEquals(204, owner.confirmGuild());
+                var target = owner.guilds().path("destination").path("enrollment").asString();
+                started.get(5, TimeUnit.SECONDS);
+                providers.onGuildLookup = _ -> {};
+                providers.guildOwners.put("222", "101");
+                assertEquals(204, owner.guild("reconfirm?enrollment=" + target));
+                providers.onGuildLookup = id -> {
+                    if (id.equals("222")) nextCheck.complete(null);
+                };
+            } finally {
+                resume.complete(null);
+            }
+            // The test clock stays fixed. A stale backoff would prevent this next check.
+            nextCheck.get(5, TimeUnit.SECONDS);
+            assertTrue(owner.guilds().path("destination").path("problem").isNull());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stalledReservationExpiresWithoutRestoringTheOldGuild(boolean expireDuringLookup) throws Exception {
+        providers.discovery = providers.discovery.replace("false", "true");
+        providers.guildOwners.put("111", "101");
+        providers.guildOwners.put("222", "101");
+        try (var application = startApplication(); var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort())) {
+            saveDiscordOAuth(admin, owner.port);
+            owner.signInAs("101");
+            assertEquals(204, owner.guild("prepare?id=111"));
             assertEquals(204, owner.confirmGuild());
-            clock.advance(Duration.ofHours(25));
+            providers.status("/discord/guilds/111", 503);
+            assertEquals(204, owner.guild("prepare?id=222"));
+            var expired = new CompletableFuture<Void>();
+            if (expireDuringLookup) {
+                providers.onGuildLookup = id -> {
+                    // The fixture captures the owner before this callback. Change it for the worker's lookup.
+                    if (id.equals("222") && !providers.guildOwners.replace(id, "101", "303")) {
+                        clock.advance(Duration.ofHours(25));
+                        expired.complete(null);
+                    }
+                };
+            }
+            assertEquals(204, owner.confirmGuild());
+            if (expireDuringLookup) {
+                expired.get(5, TimeUnit.SECONDS);
+            } else {
+                clock.advance(Duration.ofHours(25));
+            }
             owner.signInAs("101");
             for (int i = 0; i < 50 && !owner.guilds().path("destination").isNull(); i++) Thread.sleep(100);
             assertTrue(owner.guilds().path("destination").isNull());
             assertEquals("EXPIRED", owner.guilds().path("notice").asString());
             owner.awaitGuild("LEAVING", "111");
+            providers.onGuildLookup = _ -> {};
+            providers.guildOwners.put("222", "101");
             assertEquals(204, owner.guild("prepare?id=222"));
             assertEquals(409, owner.confirmGuild());
         }
@@ -261,8 +396,9 @@ class LocalAdminHttpTest {
         }
     }
 
-    @Test
-    void releasesDestinationOnOwnershipLossEvenWhileDepartureIsStalled() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void releasesDestinationOnOwnershipLossEvenWhileDepartureIsStalled(boolean changeLogin) throws Exception {
         providers.discovery = providers.discovery.replace("false", "true");
         providers.guildOwners.put("111", "101");
         providers.guildOwners.put("222", "101");
@@ -275,6 +411,7 @@ class LocalAdminHttpTest {
             providers.status("/discord/guilds/111", 503);
             assertEquals(204, owner.guild("prepare?id=222"));
             assertEquals(204, owner.confirmGuild());
+            if (changeLogin) assertEquals(204, owner.confirmReplacement(owner.proveReplacement("202")).statusCode());
             providers.guildOwners.put("222", "303");
             for (int i = 0; i < 50 && !owner.guilds().path("destination").isNull(); i++) {
                 clock.advance(Duration.ofSeconds(30));
@@ -1101,14 +1238,16 @@ class LocalAdminHttpTest {
     }
 
     private ConfigurableApplicationContext startApplication() {
+        return startApplication((_, _) -> { throw new IllegalArgumentException("Provider unavailable"); });
+    }
+
+    private ConfigurableApplicationContext startApplication(DiscordGatewayFactory gateway) {
         var application = new SpringApplication(DiscordBotApplication.class);
         application.addInitializers(context -> providers.register((GenericApplicationContext) context));
         application.addInitializers(context -> ((GenericApplicationContext) context).registerBean(
                 "testClock", Clock.class, () -> clock, bean -> bean.setPrimary(true)));
         application.addInitializers(context -> ((GenericApplicationContext) context).registerBean(
-                "testGatewayFactory", DiscordGatewayFactory.class, () -> (token, _) -> {
-                    throw new IllegalArgumentException("Provider unavailable: " + token);
-                }));
+                "testGatewayFactory", DiscordGatewayFactory.class, () -> gateway));
         return application.run(databaseArguments());
     }
 

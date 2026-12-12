@@ -71,6 +71,7 @@ public class GuildReleases {
 
     void prove(Principal user, ProofTarget target) {
         tx.executeWithoutResult(_ -> {
+            lockAccounts(user.accountId(), target.enrollment());
             guilds.lock(user);
             UUID holder = holder(target.enrollment());
             if (holder.equals(user.accountId())) throw conflict();
@@ -96,15 +97,16 @@ public class GuildReleases {
 
     public void review(UUID id, boolean approve, String reason, String administrator) {
         var request = db.query("""
-                SELECT guild_id,enrollment,requester,login_version,requester_discord
-                FROM guild_release WHERE id=? AND status='PENDING'
+                SELECT r.guild_id,enrollment,requester,r.login_version,requester_discord,c.application_id
+                FROM guild_release r JOIN guild_claim c USING(enrollment) WHERE id=? AND status='PENDING'
                 """, (rs, _) -> new Pending(rs.getString(1), rs.getObject(2, UUID.class),
-                rs.getObject(3, UUID.class), rs.getLong(4), rs.getString(5)), id)
+                rs.getObject(3, UUID.class), rs.getLong(4), rs.getString(5), rs.getString(6)), id)
                 .stream().findFirst().orElseThrow(GuildEnrollments::conflict);
-        String owner = approve ? discord.owner(request.guild()) : null;
+        String owner = approve ? discord.checkedOwner(request.guild(), request.application()) : null;
         if (owner != null && !owner.equals(request.discord())) throw conflict();
         String status = !approve ? "REJECTED" : owner == null ? "APPROVED" : "RELEASING";
         tx.executeWithoutResult(_ -> {
+            lockAccounts(request.requester(), request.enrollment());
             var requester = accounts.lock(request.requester()).orElseThrow();
             if (requester.loginVersion != request.version()) throw conflict();
             UUID holder = holder(request.enrollment());
@@ -116,20 +118,32 @@ public class GuildReleases {
         if (owner != null) guilds.refresh();
     }
 
+    private void lockAccounts(UUID requester, UUID enrollment) {
+        // Reciprocal requests must take both account locks in the same order, before locking the claim.
+        var ids = db.queryForList("""
+                SELECT id FROM dashboard_account
+                WHERE id=? OR id=(SELECT account_id FROM guild_claim WHERE enrollment=?)
+                ORDER BY id FOR UPDATE
+                """, UUID.class, requester, enrollment);
+        if (ids.size() != 2) throw conflict();
+    }
+
     private UUID holder(UUID enrollment) {
-        return db.query("SELECT account_id FROM guild_claim WHERE enrollment=? AND state IN ('ACTIVE','SUSPENDED')",
+        return db.query("""
+                SELECT account_id FROM guild_claim WHERE enrollment=? AND state IN ('ACTIVE','SUSPENDED') FOR UPDATE
+                """,
                 (rs, _) -> rs.getObject(1, UUID.class), enrollment)
                 .stream().findFirst().orElseThrow(GuildEnrollments::conflict);
     }
 
     private void release(UUID account, UUID enrollment) {
-        accounts.lock(account).orElseThrow();
-        var current = guilds.claim(account, false);
+        var current = guilds.claims(account).current();
         if (current == null || !current.enrollment().equals(enrollment) || current.state().equals("LEAVING")) {
             throw conflict();
         }
         guilds.leave(account, current, null, "RELEASE");
     }
 
-    private record Pending(String guild, UUID enrollment, UUID requester, long version, String discord) {}
+    private record Pending(String guild, UUID enrollment, UUID requester, long version, String discord,
+                           String application) {}
 }

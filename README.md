@@ -180,7 +180,10 @@ snapshot covers provisioning only; feature authorization remains separate.
 
 ### Guild settings
 
-Enable the bot and Discord OAuth for the same Discord application. Sign in at
+Enable the bot and Discord OAuth for the same Discord application. You can
+rotate its token. Finish pending departures before switching applications.
+If cleanup stalls after a switch, restore the original application's bot
+token so the worker can verify departure and retry. Sign in at
 `/dashboard/` and choose a guild you own. Sign-in requests `identify guilds`.
 Refresh the list after creating a guild. Invite the bot, return to the dashboard
 and confirm enrollment. You may need to verify your login again after ten minutes.

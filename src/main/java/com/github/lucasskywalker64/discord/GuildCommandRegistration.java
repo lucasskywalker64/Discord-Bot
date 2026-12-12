@@ -59,25 +59,34 @@ public class GuildCommandRegistration {
         return active != null && active.equals(registered.get(id));
     }
 
-    synchronized void refresh(Guild guild) {
-        register(guild, generation);
+    synchronized boolean refresh(Guild guild) {
+        return register(guild, generation);
+    }
+
+    synchronized boolean pending(String id) {
+        var registration = pending.get(id);
+        return registration != null && registration.current();
     }
 
     synchronized void discardStale() {
-        registered.entrySet().removeIf(e -> !e.getValue().equals(configuredGuilds.snapshot().get(e.getKey())));
-        pending.values().removeIf(registration -> !registration.current());
+        registered.entrySet().removeIf(e -> !e.getValue().equals(configuredGuilds.enrollment(e.getKey())));
+        pending.values().removeIf(registration -> {
+            if (registration.current()) return false;
+            if (registration.retry != null) registration.retry.cancel(false);
+            return true;
+        });
     }
 
-    synchronized void register(Guild guild, long session) {
-        if (!running || session != generation || pending.containsKey(guild.getId())) {
-            return;
-        }
+    synchronized boolean register(Guild guild, long session) {
+        if (!running || session != generation) return false;
+        if (pending.containsKey(guild.getId())) return pending(guild.getId());
         var enrollment = configuredGuilds.enrollment(guild.getId());
-        if (enrollment == null) return;
+        if (enrollment == null) return false;
         registered.remove(guild.getId());
         var registration = new Registration(guild, enrollment);
         pending.put(guild.getId(), registration);
         attempt(registration);
+        return pending(guild.getId()) || ready(guild.getId());
     }
 
     private synchronized void attempt(Registration registration) {

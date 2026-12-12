@@ -9,6 +9,7 @@ import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import net.dv8tion.jda.api.JDABuilder;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.task.SimpleAsyncTaskExecutor;
@@ -81,8 +82,8 @@ public class DiscordConfiguration {
 
     @Bean
     DiscordListener discordListener(ConfiguredGuilds configuredGuilds, CommandRegistry commands,
-                                     GuildCommandRegistration registrations) {
-        return new DiscordListener(configuredGuilds, commands, registrations);
+                                     GuildCommandRegistration registrations, ApplicationEventPublisher events) {
+        return new DiscordListener(configuredGuilds, commands, registrations, events);
     }
 
     @Bean

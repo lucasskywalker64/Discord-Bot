@@ -139,11 +139,42 @@ class DiscordAdapterTest {
             snapshot.refresh();
             listener.onEvent(new GuildJoinEvent(discord, 2, guild));
             verify(guild, never()).updateCommands();
-            Thread.sleep(1500);
+            for (int i = 0; i < 50 && !"SUSPENDED".equals(jdbc.queryForObject(
+                    "SELECT state FROM guild_claim WHERE guild_id=?", String.class, guildId)); i++) {
+                Thread.sleep(100);
+            }
+            assertEquals("SUSPENDED", jdbc.queryForObject(
+                    "SELECT state FROM guild_claim WHERE guild_id=?", String.class, guildId));
         }
         try (var _ = startApplication()) {
             var guild = guild(guildId);
             listener().onEvent(new GuildReadyEvent(discord, 3, guild));
+            verify(guild, never()).updateCommands();
+        }
+    }
+
+    @Test
+    void removalCancelsRegistrationAndSurvivesImmediateShutdown() {
+        String id = "100000000000000071";
+        try (var application = startApplication()) {
+            application.getBean(GuildConfigurationRepository.class).saveAndFlush(new GuildConfiguration(id, null));
+            var guild = guild(id);
+            var action = mock(CommandListUpdateAction.class, RETURNS_SELF);
+            when(guild.updateCommands()).thenReturn(action);
+            ScheduledFuture<?> retry = mock();
+            doReturn(retry).when(registrationScheduler).schedule(any(Runnable.class), eq(1L), eq(TimeUnit.SECONDS));
+            doAnswer(call -> {
+                call.<Consumer<Throwable>>getArgument(1).accept(new IOException("disconnected"));
+                return null;
+            }).when(action).queue(any(), any());
+            var listener = listener();
+            listener.onEvent(new GuildReadyEvent(discord, 1, guild));
+            listener.onEvent(new GuildLeaveEvent(discord, 2, guild));
+            verify(retry).cancel(false);
+        }
+        try (var _ = startApplication()) {
+            var guild = guild(id);
+            listener().onEvent(new GuildJoinEvent(discord, 3, guild));
             verify(guild, never()).updateCommands();
         }
     }
