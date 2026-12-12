@@ -25,8 +25,10 @@ import static com.github.lucasskywalker64.dashboard.DashboardWeb.redirect;
 class DashboardRecoveryController {
     private final DiscordDashboardOAuth oauth;
     private final DashboardRecovery recovery;
+    private final GuildEnrollments guilds;
 
-    DashboardRecoveryController(DiscordDashboardOAuth oauth, DashboardRecovery recovery) {
+    DashboardRecoveryController(DiscordDashboardOAuth oauth, DashboardRecovery recovery, GuildEnrollments guilds) {
+        this.guilds = guilds;
         this.oauth = oauth;
         this.recovery = recovery;
     }
@@ -71,6 +73,7 @@ class DashboardRecoveryController {
             return ResponseEntity.status(HttpStatus.GONE).build();
         }
         recovery.complete(proof.recovery(), proof.proposed());
+        guilds.refresh();
         return ResponseEntity.noContent().build();
     }
 

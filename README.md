@@ -19,6 +19,13 @@ at startup. Hibernate validates the resulting schema without changing it. Failed
 migrations or incompatible schemas prevent startup. Add schema changes as new
 migrations; do not edit applied migrations.
 
+The first production deployment assumes an empty database. Before upgrading a
+development database with existing guild bindings through V10, verify that
+`installation_configuration.discord_client_id` matches the Discord application
+that enrolled every guild. V10 copies that value into each claim. If it is
+missing or incorrect, stop the upgrade. Changing OAuth settings later cannot
+repair those claims, and departures may stay pending.
+
 `guild_configuration` stores one row per Discord guild ID and an optional
 member-count voice-channel ID. Discord IDs use decimal strings to preserve the
 full unsigned snowflake range. An unset channel is stored as SQL `NULL`.

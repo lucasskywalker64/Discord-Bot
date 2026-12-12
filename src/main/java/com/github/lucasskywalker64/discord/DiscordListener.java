@@ -2,6 +2,7 @@ package com.github.lucasskywalker64.discord;
 
 import com.github.lucasskywalker64.commands.CommandRegistry;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
+import com.github.lucasskywalker64.guild.GuildConfigurationRepository.Membership;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.events.guild.GuildAvailableEvent;
 import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
@@ -18,7 +19,6 @@ import com.github.lucasskywalker64.installation.InstallationConfiguration.State;
 import org.springframework.context.ApplicationEventPublisher;
 
 import java.util.List;
-import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -66,7 +66,7 @@ public class DiscordListener extends ListenerAdapter {
         };
     }
 
-    public record MembershipChanged(String guild, UUID enrollment, boolean installed) {}
+    public record MembershipChanged(Membership membership, boolean installed) {}
 
     private void unavailable(String guild) {
         configuredGuilds.unavailable(guild);
@@ -84,7 +84,7 @@ public class DiscordListener extends ListenerAdapter {
         if (!installed) registrations.discardStale();
         var enrollment = configuredGuilds.snapshot().get(guild);
         if (enrollment != null && (!installed || previous != null)) {
-            events.publishEvent(new MembershipChanged(guild, enrollment, installed));
+            events.publishEvent(new MembershipChanged(enrollment, installed));
         }
     }
 

@@ -7,7 +7,10 @@ import com.github.lucasskywalker64.discord.DiscordListener;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import jakarta.annotation.PreDestroy;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.event.EventListener;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -24,6 +27,8 @@ import java.util.concurrent.Executors;
 
 @Service
 class GuildEnrollments {
+    private static final Logger log = LoggerFactory.getLogger(GuildEnrollments.class);
+
     private final DashboardAccounts accounts;
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
@@ -226,21 +231,44 @@ class GuildEnrollments {
             return;
         }
         gateway.discardStaleCommands();
-        routing.snapshot().forEach((id, enrollment) -> {
-            if (recovering || !enrollment.equals(previous.get(id))) gateway.refreshCommands(id);
+        routing.snapshot().forEach((id, guild) -> {
+            var old = previous.get(id);
+            if (recovering || old == null || !guild.enrollment().equals(old.enrollment())) gateway.refreshCommands(id);
         });
     }
 
     @EventListener
     void membershipChanged(DiscordListener.MembershipChanged event) {
         var observed = Timestamp.from(clock.instant());
-        membershipAudit.execute(() -> db.update("""
-                INSERT INTO guild_audit(occurred_at,account_id,discord_id,guild_id,action,outcome)
-                SELECT ?,a.id,a.discord_id,c.guild_id,?,?
-                FROM guild_claim c JOIN dashboard_account a ON a.id=c.account_id
-                WHERE c.guild_id=? AND c.enrollment=? AND c.state='ACTIVE'
-                """, observed, event.installed() ? "RESUME" : "SUSPEND",
-                event.installed() ? "REINSTALLED" : "REMOVED", event.guild(), event.enrollment()));
+        membershipAudit.execute(() -> recordMembership(event, observed));
+    }
+
+    private void recordMembership(DiscordListener.MembershipChanged event, Timestamp observed) {
+        var id = UUID.randomUUID();
+        var guild = event.membership();
+        // Retry in order on the audit thread. A lost commit response must not duplicate the event.
+        for (int delay = 1; ; delay = Math.min(5, delay * 2)) {
+            try {
+                db.update("""
+                        INSERT INTO guild_audit(event_id,occurred_at,account_id,discord_id,guild_id,action,outcome)
+                        VALUES (?,?,?,?,?,?,?) ON CONFLICT (event_id) DO NOTHING
+                        """, id, observed, guild.account(), guild.discordId(), guild.id(),
+                        event.installed() ? "RESUME" : "SUSPEND", event.installed() ? "REINSTALLED" : "REMOVED");
+                return;
+            } catch (DataAccessException failure) {
+                if (membershipAudit.isShutdown()) {
+                    log.error("Could not save membership event {} during shutdown", id, failure);
+                    return;
+                }
+                log.warn("Could not save membership event {}, retrying in {} seconds", id, delay, failure);
+                try {
+                    Thread.sleep(Duration.ofSeconds(delay));
+                } catch (InterruptedException _) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
     }
 
     @PreDestroy

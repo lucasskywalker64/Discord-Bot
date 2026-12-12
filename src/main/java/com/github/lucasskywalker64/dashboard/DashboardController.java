@@ -40,10 +40,13 @@ class DashboardController {
     private final DashboardAccounts accounts;
     private final DashboardRecovery recovery;
     private final GuildReleases releases;
+    private final GuildEnrollments guilds;
     private final CookieCsrfTokenRepository csrfTokens;
 
     DashboardController(DiscordDashboardOAuth oauth, DiscordOAuthClient discord, DashboardAccounts accounts,
-                        DashboardRecovery recovery, CookieCsrfTokenRepository csrfTokens, GuildReleases releases) {
+                        DashboardRecovery recovery, CookieCsrfTokenRepository csrfTokens, GuildReleases releases,
+                        GuildEnrollments guilds) {
+        this.guilds = guilds;
         this.releases = releases;
         this.oauth = oauth;
         this.discord = discord;
@@ -168,6 +171,7 @@ class DashboardController {
         }
         try {
             setSessionCookie(request, response, accounts.replaceDiscord(principal, proof.proposed()), settings.callbackUrl());
+            guilds.refresh();
             return ResponseEntity.noContent().build();
         } catch (DataIntegrityViolationException _) {
             return ResponseEntity.status(HttpStatus.CONFLICT).build();

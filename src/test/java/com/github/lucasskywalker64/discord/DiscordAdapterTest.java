@@ -58,6 +58,7 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.dao.DataAccessException;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -121,6 +122,67 @@ class DiscordAdapterTest {
     void configureConnection() throws InterruptedException {
         when(builder.build()).thenReturn(discord);
         when(discord.awaitShutdown(Duration.ofSeconds(10))).thenReturn(true);
+    }
+
+    @Test
+    void retriesAFailedRemovalAuditBeforeRecordingResumption() throws InterruptedException {
+        String id = "100000000000000073";
+        try (var application = startApplication()) {
+            application.getBean(GuildConfigurationRepository.class).saveAndFlush(new GuildConfiguration(id, null));
+            var listener = listener();
+            var guild = guild(id);
+            when(guild.updateCommands()).thenReturn(mock(CommandListUpdateAction.class, RETURNS_SELF));
+            var jdbc = application.getBean(JdbcTemplate.class);
+            // Sequence increments survive rollback, so exactly the first insert fails.
+            jdbc.execute("CREATE SEQUENCE audit_attempt");
+            try {
+                jdbc.execute("""
+                        ALTER TABLE guild_audit ADD CONSTRAINT fail_once
+                        CHECK (nextval('audit_attempt') > 1) NOT VALID
+                        """);
+                listener.onEvent(new GuildLeaveEvent(discord, 1, guild));
+                listener.onEvent(new GuildJoinEvent(discord, 2, guild));
+                assertMembershipHistory(jdbc, id, List.of("SUSPEND", "RESUME"));
+            } finally {
+                jdbc.execute("ALTER TABLE guild_audit DROP CONSTRAINT IF EXISTS fail_once");
+                jdbc.execute("DROP SEQUENCE audit_attempt");
+            }
+        }
+    }
+
+    @Test
+    void queuedMembershipHistoryKeepsTheObservedIdentityAfterDeparture() throws InterruptedException {
+        String id = "100000000000000072";
+        try (var application = startApplication()) {
+            application.getBean(GuildConfigurationRepository.class).saveAndFlush(new GuildConfiguration(id, null));
+            var listener = listener();
+            var guild = guild(id);
+            when(guild.updateCommands()).thenReturn(mock(CommandListUpdateAction.class, RETURNS_SELF));
+            var jdbc = application.getBean(JdbcTemplate.class);
+            application.getBean(TransactionTemplate.class).executeWithoutResult(_ -> {
+                // Hold the first write so the second event cannot reach storage until after departure.
+                jdbc.execute("LOCK TABLE guild_audit IN ACCESS EXCLUSIVE MODE");
+                listener.onEvent(new GuildLeaveEvent(discord, 1, guild));
+                listener.onEvent(new GuildJoinEvent(discord, 2, guild));
+                jdbc.update("DELETE FROM guild_claim WHERE guild_id=?", id);
+                jdbc.update("UPDATE dashboard_account SET discord_id='90072' WHERE discord_id=?", id);
+            });
+            assertMembershipHistory(jdbc, id, List.of("SUSPEND", "RESUME"));
+        }
+    }
+
+    private static void assertMembershipHistory(JdbcTemplate jdbc, String id, List<String> expected)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        List<String> actions;
+        do {
+            actions = jdbc.queryForList("""
+                    SELECT action FROM guild_audit WHERE guild_id=? AND discord_id=? ORDER BY id
+                    """, String.class, id, id);
+            if (actions.size() >= expected.size()) break;
+            Thread.sleep(25);
+        } while (System.nanoTime() < deadline);
+        assertEquals(expected, actions);
     }
 
     @Test

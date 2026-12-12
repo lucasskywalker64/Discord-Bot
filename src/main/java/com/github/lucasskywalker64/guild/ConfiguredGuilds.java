@@ -11,7 +11,7 @@ import java.util.stream.Collectors;
 public class ConfiguredGuilds {
 
     private final GuildConfigurationRepository repository;
-    private volatile Map<String, UUID> guildIds = Map.of();
+    private volatile Map<String, Membership> guilds = Map.of();
     private final Map<String, Boolean> membership = new ConcurrentHashMap<>();
     private volatile boolean reloadRequired;
 
@@ -25,7 +25,9 @@ public class ConfiguredGuilds {
     }
 
     public @Nullable UUID enrollment(String guildId) {
-        return !reloadRequired && Boolean.TRUE.equals(membership.get(guildId)) ? guildIds.get(guildId) : null;
+        if (reloadRequired || !Boolean.TRUE.equals(membership.get(guildId))) return null;
+        var guild = guilds.get(guildId);
+        return guild == null ? null : guild.enrollment();
     }
 
     public boolean missing(String guildId) {
@@ -49,15 +51,15 @@ public class ConfiguredGuilds {
         return reloadRequired;
     }
 
-    public Map<String, UUID> snapshot() {
-        return guildIds;
+    public Map<String, Membership> snapshot() {
+        return guilds;
     }
 
     // Blocking: call outside gateway callbacks, after configuration transactions commit.
     public synchronized void refresh() {
         try {
-            guildIds = repository.active().stream()
-                    .collect(Collectors.toUnmodifiableMap(Membership::getId, Membership::getEnrollment));
+            guilds = repository.active().stream()
+                    .collect(Collectors.toUnmodifiableMap(Membership::id, guild -> guild));
             reloadRequired = false;
         } catch (RuntimeException failure) {
             reloadRequired = true;
