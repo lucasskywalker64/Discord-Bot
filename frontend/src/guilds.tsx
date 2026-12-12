@@ -10,6 +10,7 @@ type Guilds = {
   requests: { id: string; guild: string; status: string; reason: string | null }[];
   invite: string | null;
   ready: boolean;
+  missing: boolean;
   notice: string | null;
 };
 
@@ -42,7 +43,7 @@ export function GuildPanel({ csrf, recent }: { csrf: string; recent: boolean }) 
         const view = await response.json() as Guilds;
         if (active) {
           setData(view);
-          const waiting = view.destination || view.current?.state === "LEAVING"
+          const waiting = view.destination || view.missing || view.current?.state === "LEAVING"
             || view.requests.some(r => r.status === "RELEASING");
           timer = window.setTimeout(refresh, waiting ? 1500 : 15000);
         }
@@ -111,11 +112,10 @@ export function GuildPanel({ csrf, recent }: { csrf: string; recent: boolean }) 
             <button className="secondary" onClick={() => setDetach("")}>Cancel</button>
           </div>
         </> : <>
-          {current.state === "SUSPENDED" ? <>
-            <p>Bot removed. Your settings are saved.</p>
+          {data.missing ? <>
+            <p role="status">Bot not installed. Invite it again to resume with your saved settings.</p>
             <div className="form-actions">
               {data.invite && <a href={data.invite} target="_blank" rel="noreferrer">Invite bot again</a>}
-              {checkLogin || button("retry?reconnect=true&enrollment=" + current.enrollment, "Reconnect")}
             </div>
           </> : data.ready ? <p className="saved">Commands ready</p> : <>
             <p role="status">Enrolled. Commands are unavailable or still registering.</p>

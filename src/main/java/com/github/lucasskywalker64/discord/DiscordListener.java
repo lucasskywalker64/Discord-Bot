@@ -2,10 +2,12 @@ package com.github.lucasskywalker64.discord;
 
 import com.github.lucasskywalker64.commands.CommandRegistry;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
+import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.events.guild.GuildAvailableEvent;
 import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
 import net.dv8tion.jda.api.events.guild.GuildJoinEvent;
 import net.dv8tion.jda.api.events.guild.GuildReadyEvent;
+import net.dv8tion.jda.api.events.guild.GuildUnavailableEvent;
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.events.session.ReadyEvent;
@@ -16,6 +18,7 @@ import com.github.lucasskywalker64.installation.InstallationConfiguration.State;
 import org.springframework.context.ApplicationEventPublisher;
 
 import java.util.List;
+import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -46,29 +49,42 @@ public class DiscordListener extends ListenerAdapter {
                 }
             }
             switch (event) {
-                case GuildLeaveEvent left -> removed(left.getGuild().getId());
+                case GuildLeaveEvent left -> membership(left.getGuild().getId(), false);
+                case GuildUnavailableEvent unavailable -> unavailable(unavailable.getGuild().getId());
                 case ReadyEvent ready -> {
                     var jda = ready.getJDA();
                     for (String id : configuredGuilds.snapshot().keySet()) {
-                        if (jda.getGuildById(id) == null && !jda.getUnavailableGuilds().contains(id)) {
-                            removed(id);
-                        }
+                        if (jda.getUnavailableGuilds().contains(id)) unavailable(id);
+                        else membership(id, jda.getGuildById(id) != null);
                     }
                 }
-                case GuildReadyEvent ready -> registrations.register(ready.getGuild(), registrationSession);
-                case GuildJoinEvent joined -> registrations.register(joined.getGuild(), registrationSession);
-                case GuildAvailableEvent available -> registrations.register(available.getGuild(), registrationSession);
+                case GuildReadyEvent ready -> available(ready.getGuild(), registrationSession);
+                case GuildJoinEvent joined -> available(joined.getGuild(), registrationSession);
+                case GuildAvailableEvent available -> available(available.getGuild(), registrationSession);
                 default -> onEvent(event);
             }
         };
     }
 
-    public record RemovalObserved() {}
+    public record MembershipChanged(String guild, UUID enrollment, boolean installed) {}
 
-    private void removed(String id) {
-        if (configuredGuilds.removed(id)) {
-            registrations.discardStale();
-            events.publishEvent(new RemovalObserved());
+    private void unavailable(String guild) {
+        configuredGuilds.unavailable(guild);
+        registrations.discardStale();
+    }
+
+    private void available(Guild guild, long session) {
+        membership(guild.getId(), true);
+        registrations.register(guild, session);
+    }
+
+    private void membership(String guild, boolean installed) {
+        var previous = configuredGuilds.membership(guild, installed);
+        if (previous != null && previous == installed) return;
+        if (!installed) registrations.discardStale();
+        var enrollment = configuredGuilds.snapshot().get(guild);
+        if (enrollment != null && (!installed || previous != null)) {
+            events.publishEvent(new MembershipChanged(guild, enrollment, installed));
         }
     }
 

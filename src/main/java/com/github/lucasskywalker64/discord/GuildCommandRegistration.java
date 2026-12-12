@@ -52,6 +52,7 @@ public class GuildCommandRegistration {
         });
         pending.clear();
         registered.clear();
+        configuredGuilds.resetMembership();
     }
 
     public synchronized boolean ready(String id) {

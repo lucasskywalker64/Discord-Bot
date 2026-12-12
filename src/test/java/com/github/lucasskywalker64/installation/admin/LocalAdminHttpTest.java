@@ -6,7 +6,11 @@ import com.github.lucasskywalker64.installation.ProviderTestServer;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
 import net.dv8tion.jda.api.entities.Guild;
+import net.dv8tion.jda.api.events.guild.GuildJoinEvent;
 import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
+import net.dv8tion.jda.api.events.guild.GuildUnavailableEvent;
+import net.dv8tion.jda.api.events.guild.GuildAvailableEvent;
+import net.dv8tion.jda.api.requests.restaction.CommandListUpdateAction;
 import net.dv8tion.jda.api.hooks.EventListener;
 import org.mockito.ArgumentCaptor;
 import org.apache.catalina.connector.Connector;
@@ -55,7 +59,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -100,7 +106,7 @@ class LocalAdminHttpTest {
     }
 
     @Test
-    void removalDuringActivationRequiresReconnectAndASecondRemovalStillSuspends() throws Exception {
+    void removalDuringActivationShowsAnInviteAndRejoiningResumesWithoutLogin() throws Exception {
         var gateway = mock(JDA.class);
         var builder = mock(JDABuilder.class, RETURNS_SELF);
         when(builder.build()).thenReturn(gateway);
@@ -119,16 +125,34 @@ class LocalAdminHttpTest {
             assertEquals(204, owner.guild("prepare?id=111"));
             providers.onGuildLookup = _ -> listener.onEvent(new GuildLeaveEvent(gateway, 1, guild));
             assertEquals(204, owner.confirmGuild());
-            owner.awaitGuild("SUSPENDED", "111");
-            String reconnect = "retry?reconnect=true&enrollment=" + owner.guilds().path("current").path("enrollment").asString();
+            var missing = owner.guilds();
+            assertTrue(missing.path("missing").asBoolean());
+            assertTrue(missing.path("invite").asString().contains("guild_id=111"));
+            var claim = missing.path("current");
+            assertEquals("ACTIVE", claim.path("state").asString());
             providers.onGuildLookup = _ -> {};
-            assertEquals(204, owner.guild(reconnect));
-            owner.awaitGuild("ACTIVE", "111");
-            listener.onEvent(new GuildLeaveEvent(gateway, 2, guild));
-            owner.awaitGuild("SUSPENDED", "111");
-            providers.onGuildLookup = _ -> listener.onEvent(new GuildLeaveEvent(gateway, 3, guild));
-            assertEquals(204, owner.guild(reconnect));
-            owner.awaitGuild("SUSPENDED", "111");
+            clock.advance(Duration.ofMinutes(11));
+            var action = mock(CommandListUpdateAction.class, RETURNS_SELF);
+            when(guild.updateCommands()).thenReturn(action);
+            listener.onEvent(new GuildJoinEvent(gateway, 2, guild));
+            verify(action).queue(any(), any());
+            var resumed = owner.guilds();
+            assertFalse(resumed.path("missing").asBoolean());
+            assertTrue(resumed.path("invite").isNull());
+            assertEquals(claim, resumed.path("current"));
+            listener.onEvent(new GuildUnavailableEvent(gateway, 3, guild));
+            assertFalse(owner.guilds().path("missing").asBoolean());
+            listener.onEvent(new GuildAvailableEvent(gateway, 4, guild));
+            verify(action, times(2)).queue(any(), any());
+            listener.onEvent(new GuildLeaveEvent(gateway, 5, guild));
+            assertTrue(owner.guilds().path("missing").asBoolean());
+            listener.onEvent(new GuildJoinEvent(gateway, 6, guild));
+            verify(action, times(3)).queue(any(), any());
+            assertEquals(claim, owner.guilds().path("current"));
+            owner.getPath(discordCallback(owner.beginDiscord("reauthenticate"), "101"));
+            assertEquals(204, owner.guild("detach?id=111&enrollment=" + claim.path("enrollment").asString()));
+            listener.onEvent(new GuildJoinEvent(gateway, 7, guild));
+            verify(action, times(3)).queue(any(), any());
         }
     }
 

@@ -190,7 +190,9 @@ and confirm enrollment. You may need to verify your login again after ten minute
 Existing imported settings survive enrollment. New guilds start without a
 member-count channel.
 
-Removing the bot suspends service. Reinvite and reconnect it to keep settings.
+Removing the bot pauses service and keeps the enrollment and settings.
+The dashboard shows "Bot not installed" and an invitation link. Service
+resumes automatically when the bot rejoins, even after a restart.
 Detaching or confirming a replacement permanently clears the old settings.
 You can cancel a saved selection before confirmation. After confirmation,
 abandoning the destination leaves cleanup running. The destination reservation

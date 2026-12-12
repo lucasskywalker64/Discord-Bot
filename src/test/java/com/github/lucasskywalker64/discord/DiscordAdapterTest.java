@@ -25,6 +25,8 @@ import net.dv8tion.jda.api.events.guild.GuildReadyEvent;
 import net.dv8tion.jda.api.events.guild.UnavailableGuildJoinedEvent;
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.events.session.ReadyEvent;
+import net.dv8tion.jda.api.events.session.SessionState;
 import net.dv8tion.jda.api.hooks.EventListener;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.Interaction;
@@ -75,6 +77,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_SELF;
@@ -121,7 +124,7 @@ class DiscordAdapterTest {
     }
 
     @Test
-    void reinvitationDoesNotResumeARemovedGuild() throws Exception {
+    void reinvitationResumesAfterAStorageOutageAndAfterRestart() {
         String guildId = "100000000000000070";
         try (var application = startApplication()) {
             application.getBean(GuildConfigurationRepository.class).saveAndFlush(new GuildConfiguration(guildId, null));
@@ -137,24 +140,24 @@ class DiscordAdapterTest {
                 jdbc.execute("ALTER TABLE unavailable_for_removal RENAME TO guild_configuration");
             }
             snapshot.refresh();
+            assertFalse(snapshot.contains(guildId));
+            var action = mock(CommandListUpdateAction.class, RETURNS_SELF);
+            when(guild.updateCommands()).thenReturn(action);
             listener.onEvent(new GuildJoinEvent(discord, 2, guild));
-            verify(guild, never()).updateCommands();
-            for (int i = 0; i < 50 && !"SUSPENDED".equals(jdbc.queryForObject(
-                    "SELECT state FROM guild_claim WHERE guild_id=?", String.class, guildId)); i++) {
-                Thread.sleep(100);
-            }
-            assertEquals("SUSPENDED", jdbc.queryForObject(
-                    "SELECT state FROM guild_claim WHERE guild_id=?", String.class, guildId));
+            verify(action).queue(any(), any());
+            assertTrue(snapshot.contains(guildId));
         }
         try (var _ = startApplication()) {
             var guild = guild(guildId);
+            var action = mock(CommandListUpdateAction.class, RETURNS_SELF);
+            when(guild.updateCommands()).thenReturn(action);
             listener().onEvent(new GuildReadyEvent(discord, 3, guild));
-            verify(guild, never()).updateCommands();
+            verify(action).queue(any(), any());
         }
     }
 
     @Test
-    void removalCancelsRegistrationAndSurvivesImmediateShutdown() {
+    void removalCancelsPendingRetriesAndOfflineReinvitationResumesOnReady() {
         String id = "100000000000000071";
         try (var application = startApplication()) {
             application.getBean(GuildConfigurationRepository.class).saveAndFlush(new GuildConfiguration(id, null));
@@ -174,8 +177,10 @@ class DiscordAdapterTest {
         }
         try (var _ = startApplication()) {
             var guild = guild(id);
-            listener().onEvent(new GuildJoinEvent(discord, 3, guild));
-            verify(guild, never()).updateCommands();
+            var action = mock(CommandListUpdateAction.class, RETURNS_SELF);
+            when(guild.updateCommands()).thenReturn(action);
+            listener().onEvent(new GuildReadyEvent(discord, 3, guild));
+            verify(action).queue(any(), any());
         }
     }
 
@@ -868,7 +873,15 @@ class DiscordAdapterTest {
         activeApplication.getBean(ConfiguredGuilds.class).refresh();
         var listener = ArgumentCaptor.forClass(Object.class);
         verify(builder, atLeastOnce()).addEventListeners(listener.capture());
-        return (EventListener) listener.getValue();
+        var session = (EventListener) listener.getValue();
+        var ready = mock(ReadyEvent.class);
+        when(ready.getState()).thenReturn(SessionState.READY);
+        when(ready.getJDA()).thenReturn(discord);
+        if (!activeApplication.getBean(ConfiguredGuilds.class).snapshot().isEmpty()) {
+            doReturn(mock(Guild.class)).when(discord).getGuildById(anyString());
+        }
+        session.onEvent(ready);
+        return session;
     }
 
     private static Guild guild(String id) {

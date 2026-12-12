@@ -49,14 +49,14 @@ public class GuildReleases {
                 SELECT r.id,r.guild_id,r.requester_discord,a.discord_id FROM guild_release r
                 JOIN guild_claim c USING(enrollment) JOIN dashboard_account a ON a.id=c.account_id
                 JOIN dashboard_account b ON b.id=r.requester AND b.discord_login_version=r.login_version
-                WHERE r.status='PENDING' AND c.state IN ('ACTIVE','SUSPENDED') ORDER BY r.requested_at
+                WHERE r.status='PENDING' AND c.state='ACTIVE' ORDER BY r.requested_at
                 """, (rs, _) -> new Review(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3), rs.getString(4)));
     }
 
     ProofTarget request(Principal user, String guild) {
         return db.query("""
                 SELECT enrollment FROM guild_claim JOIN session_guild USING(guild_id)
-                WHERE session_id=? AND guild_id=? AND account_id<>? AND state IN ('ACTIVE','SUSPENDED')
+                WHERE session_id=? AND guild_id=? AND account_id<>? AND state='ACTIVE'
                 """, (rs, _) -> new ProofTarget(guild, rs.getObject(1, UUID.class), null),
                 user.sessionId(), guild, user.accountId()).stream().findFirst().orElseThrow(GuildEnrollments::conflict);
     }
@@ -130,7 +130,7 @@ public class GuildReleases {
 
     private UUID holder(UUID enrollment) {
         return db.query("""
-                SELECT account_id FROM guild_claim WHERE enrollment=? AND state IN ('ACTIVE','SUSPENDED') FOR UPDATE
+                SELECT account_id FROM guild_claim WHERE enrollment=? AND state='ACTIVE' FOR UPDATE
                 """,
                 (rs, _) -> rs.getObject(1, UUID.class), enrollment)
                 .stream().findFirst().orElseThrow(GuildEnrollments::conflict);

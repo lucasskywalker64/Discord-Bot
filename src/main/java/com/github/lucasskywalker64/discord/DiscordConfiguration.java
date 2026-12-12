@@ -45,9 +45,10 @@ public class DiscordConfiguration {
 
     @Bean
     GeneralMemberCountAdd generalMemberCountAdd(GuildConfigurationRepository configurations,
+                                               ConfiguredGuilds guilds,
                                                SimpleAsyncTaskExecutor guildSettingsExecutor,
                                                PlatformTransactionManager transactionManager) {
-        return new GeneralMemberCountAdd(configurations, guildSettingsExecutor, transactionManager);
+        return new GeneralMemberCountAdd(configurations, guilds, guildSettingsExecutor, transactionManager);
     }
 
     @Bean

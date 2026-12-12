@@ -4,6 +4,7 @@ import com.github.lucasskywalker64.commands.CommandContext;
 import com.github.lucasskywalker64.commands.CommandDefinition;
 import com.github.lucasskywalker64.commands.SubcommandModule;
 import com.github.lucasskywalker64.guild.GuildConfiguration;
+import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
@@ -21,12 +22,14 @@ import java.util.concurrent.Executor;
 public class GeneralMemberCountAdd implements SubcommandModule {
 
     private final GuildConfigurationRepository configurations;
+    private final ConfiguredGuilds guilds;
     private final Executor executor;
     private final TransactionTemplate transactions;
 
-    public GeneralMemberCountAdd(GuildConfigurationRepository configurations, Executor executor,
+    public GeneralMemberCountAdd(GuildConfigurationRepository configurations, ConfiguredGuilds guilds, Executor executor,
                                  PlatformTransactionManager transactionManager) {
         this.configurations = configurations;
+        this.guilds = guilds;
         this.executor = executor;
         this.transactions = new TransactionTemplate(transactionManager);
         this.transactions.setTimeout(5);
@@ -67,6 +70,7 @@ public class GeneralMemberCountAdd implements SubcommandModule {
         var guildId = context.guildId();
         var found = configurations.lockOwner(context.actorId())
                 .flatMap(account -> configurations.owned(guildId, account, context.enrollment()));
+        if (!guilds.contains(guildId)) return "Use this command in a configured guild.";
         if (found.isEmpty()) {
             return "Only the current guild owner can read or change this setting.";
         }

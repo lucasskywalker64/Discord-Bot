@@ -47,21 +47,21 @@ class GuildController {
         var claims = guilds.claims(principal.accountId());
         var current = claims.current();
         var destination = claims.destination();
+        boolean missing = current != null && current.state().equals("ACTIVE") && guilds.missing(current.id());
         var invite = destination != null ? discord.invite(destination.id())
-                : current != null && current.state().equals("SUSPENDED") ? discord.invite(current.id()) : null;
+                : missing ? discord.invite(current.id()) : null;
         var notice = db.query("""
                 SELECT outcome FROM guild_audit WHERE account_id=? AND action<>'LEAVE' ORDER BY id DESC LIMIT 1
                 """,
                 (rs, _) -> rs.getString(1), principal.accountId()).stream().findFirst().orElse(null);
         return new View(owned, current, guilds.preparation(principal), destination, releases.requests(principal),
-                current != null && commands.ready(current.id()), invite, notice);
+                current != null && commands.ready(current.id()), missing, invite, notice);
     }
 
     @PostMapping("/retry")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    void retry(@AuthenticationPrincipal Principal user, @RequestParam UUID enrollment,
-               @RequestParam(defaultValue = "false") boolean reconnect) {
-        guilds.retry(user, enrollment, reconnect);
+    void retry(@AuthenticationPrincipal Principal user, @RequestParam UUID enrollment) {
+        guilds.retry(user, enrollment);
     }
 
     @PostMapping("/prepare")
@@ -114,6 +114,6 @@ class GuildController {
 
     record View(List<Owned> owned, GuildEnrollments.@Nullable Claim current,
                 GuildEnrollments.@Nullable Preparation preparation, GuildEnrollments.@Nullable Claim destination,
-                List<GuildReleases.Request> requests, boolean ready, @Nullable String invite, @Nullable String notice) {}
+                List<GuildReleases.Request> requests, boolean ready, boolean missing, @Nullable String invite, @Nullable String notice) {}
     record Owned(String id, String name, boolean occupied, boolean reserved) {}
 }

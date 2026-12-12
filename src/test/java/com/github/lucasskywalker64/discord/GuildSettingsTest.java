@@ -5,6 +5,8 @@ import com.github.lucasskywalker64.DiscordBotApplication;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.DiscordUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.SecretUpdate;
+import net.dv8tion.jda.api.events.session.ReadyEvent;
+import net.dv8tion.jda.api.events.session.SessionState;
 import net.dv8tion.jda.api.hooks.EventListener;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
@@ -17,6 +19,8 @@ import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
 import net.dv8tion.jda.api.entities.channel.unions.GuildChannelUnion;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.events.guild.GuildJoinEvent;
+import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
 import net.dv8tion.jda.api.events.guild.GuildReadyEvent;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
@@ -206,6 +210,26 @@ class GuildSettingsTest {
     }
 
     @Test
+    void removalPausesSettingsWorkAndReinvitationKeepsThePreviousChannel() throws Exception {
+        provisionGuilds();
+        try (var application = startApplication()) {
+            var guild = guild(GUILD_A, OWNER_A);
+            assertEquals("Member-count voice channel set to <#200000000000000001>.",
+                    invoke(application, guild, OWNER_A, channel(guild, CHANNEL_A)));
+            var pending = request(guild, OWNER_A, channel(guild, "200000000000000003"));
+            dispatch(application, pending);
+            activeListener.onEvent(new GuildLeaveEvent(discord, 1, guild));
+            pending.acknowledged().complete(pending.hook());
+            assertEquals("Use this command in a configured guild.", pending.result().get(5, TimeUnit.SECONDS));
+            assertEquals("Use this command in a configured guild.", invoke(application, guild, OWNER_A, null));
+            var registration = mock(CommandListUpdateAction.class, RETURNS_SELF);
+            when(guild.updateCommands()).thenReturn(registration);
+            activeListener.onEvent(new GuildJoinEvent(discord, 2, guild));
+            assertEquals("Member-count voice channel: <#200000000000000001>.", invoke(application, guild, OWNER_A, null));
+        }
+    }
+
+    @Test
     void delayedSettingWriteCannotTargetANewEnrollmentOfTheSameGuild() throws Exception {
         provisionGuilds();
         try (var application = startApplication()) {
@@ -339,6 +363,12 @@ class GuildSettingsTest {
         var listener = ArgumentCaptor.forClass(Object.class);
         verify(builder).addEventListeners(listener.capture());
         activeListener = (EventListener) listener.getValue();
+        var ready = mock(ReadyEvent.class);
+        when(ready.getState()).thenReturn(SessionState.READY);
+        when(ready.getJDA()).thenReturn(discord);
+        var installed = mock(Guild.class);
+        when(discord.getGuildById(anyString())).thenReturn(installed);
+        activeListener.onEvent(ready);
         return context;
     }
 

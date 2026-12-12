@@ -37,7 +37,7 @@ class GuildProgress {
     // One worker owns outbound departures. Never hold a database lock during a Discord call.
     @Scheduled(fixedDelay = 1000)
     void resume() {
-        guilds.reconcileRemovals();
+        guilds.retryRefresh();
         var now = Timestamp.from(clock.instant());
         var work = db.query("""
                 SELECT account_id, guild_id, enrollment, state='LEAVING', deadline<=?, login_version, failures,
@@ -86,13 +86,11 @@ class GuildProgress {
     }
 
     private void checkDestination(Work item) {
-        try (var activation = guilds.watch(item.guild(), item.enrollment())) {
-            String owner = discord.checkedOwner(item.guild(), item.application());
-            if (owner == null) {
-                retry(item, "INVITE_REQUIRED");
-            } else if (activate(item, owner)) {
-                guilds.publish(activation);
-            }
+        String owner = discord.checkedOwner(item.guild(), item.application());
+        if (owner == null) {
+            retry(item, "INVITE_REQUIRED");
+        } else if (activate(item, owner)) {
+            guilds.refresh();
         }
     }
 

@@ -25,8 +25,8 @@ _Avoid_: Server, when it could mean the machine hosting the bot.
 **Guild enrollment**:
 The association between a **Dashboard account** and its managed **Guild**. Transferring ownership on Discord leaves this association in place.
 
-**Suspended enrollment**:
-A **Guild enrollment** that retains its settings but pauses service after the bot is removed. Reinviting the bot alone does not resume service.
+**Bot presence**:
+Whether the bot is installed in a **Guild**. Removing the bot pauses service and preserves its **Guild enrollment** and settings. Reinviting the bot resumes service automatically.
 
 **Guild detachment**:
 The **Dashboard user**'s decision to end their account's **Guild enrollment** and clear its operational settings.

@@ -31,8 +31,8 @@ class GuildEnrollments {
     private final DiscordLifecycle gateway;
     private final ConfiguredGuilds routing;
     private final Clock clock;
-    private final ExecutorService suspensions = Executors.newSingleThreadExecutor(
-            Thread.ofVirtual().name("guild-suspension").factory());
+    private final ExecutorService membershipAudit = Executors.newSingleThreadExecutor(
+            Thread.ofVirtual().name("guild-membership-audit").factory());
 
     GuildEnrollments(DashboardAccounts accounts, JdbcTemplate db, TransactionTemplate tx,
                      DiscordGuilds discord, ConfiguredGuilds routing, DiscordLifecycle gateway, Clock clock) {
@@ -121,17 +121,9 @@ class GuildEnrollments {
             if (destination != null && destination.enrollment().equals(attempt)) return;
             throw conflict();
         }
-        try (var activation = watch(selected.id(), attempt)) {
-            var access = discord.lookup(selected.id());
-            verifyOwner(user, access.owner());
-            confirm(user, selected, access.application());
-            if (selected.source() == null) publish(activation);
-            else refresh();
-        }
-    }
-
-    private void confirm(Principal user, Preparation selected, String application) {
-        var attempt = selected.attempt();
+        var access = discord.lookup(selected.id());
+        verifyOwner(user, access.owner());
+        var application = access.application();
         tx.executeWithoutResult(_ -> {
             lock(user);
             recent(user);
@@ -156,6 +148,7 @@ class GuildEnrollments {
                     """, selected.id(), user.accountId(), attempt, user.loginVersion(), application);
             activate(user.accountId(), selected.id());
         });
+        refresh();
     }
 
     Timestamp deadline() {
@@ -215,14 +208,12 @@ class GuildEnrollments {
         audit(account, current.id(), destination, action, "LEAVING");
     }
 
-    ConfiguredGuilds.Activation watch(String guild, UUID enrollment) {
-        return routing.watch(guild, enrollment);
+    void retryRefresh() {
+        if (routing.reloadRequired()) refresh();
     }
 
-    synchronized void publish(ConfiguredGuilds.Activation activation) {
-        activation.committed();
-        refresh();
-        if (!routing.removals().isEmpty()) reconcileRemovals();
+    boolean missing(String guild) {
+        return routing.missing(guild);
     }
 
     synchronized void refresh() {
@@ -240,58 +231,30 @@ class GuildEnrollments {
         });
     }
 
-    @EventListener(DiscordListener.RemovalObserved.class)
-    void removalObserved() {
-        suspensions.execute(this::reconcileRemovals);
+    @EventListener
+    void membershipChanged(DiscordListener.MembershipChanged event) {
+        var observed = Timestamp.from(clock.instant());
+        membershipAudit.execute(() -> db.update("""
+                INSERT INTO guild_audit(occurred_at,account_id,discord_id,guild_id,action,outcome)
+                SELECT ?,a.id,a.discord_id,c.guild_id,?,?
+                FROM guild_claim c JOIN dashboard_account a ON a.id=c.account_id
+                WHERE c.guild_id=? AND c.enrollment=? AND c.state='ACTIVE'
+                """, observed, event.installed() ? "RESUME" : "SUSPEND",
+                event.installed() ? "REINSTALLED" : "REMOVED", event.guild(), event.enrollment()));
     }
 
     @PreDestroy
-    void flushRemovals() {
-        suspensions.close();
-        if (!routing.removals().isEmpty()) reconcileRemovals();
+    void flushAudit() {
+        membershipAudit.close();
     }
 
-    synchronized void reconcileRemovals() {
-        var removed = routing.removals();
-        if (!removed.isEmpty()) {
-            tx.executeWithoutResult(_ -> removed.forEach((guild, enrollment) -> {
-                var ids = db.query("""
-                        UPDATE guild_claim SET state='SUSPENDED' WHERE enrollment=? AND state='ACTIVE'
-                        RETURNING account_id
-                        """, (rs, _) -> rs.getObject(1, UUID.class), enrollment);
-                ids.forEach(account -> audit(account, guild, null, "SUSPEND", "REMOVED"));
-            }));
-        }
-        if (!removed.isEmpty() || routing.reloadRequired()) refresh();
-    }
-
-    void retry(Principal user, UUID enrollment, boolean reconnect) {
+    void retry(Principal user, UUID enrollment) {
         var current = claims(user.accountId()).current();
         if (current == null || !current.enrollment().equals(enrollment)) throw forbidden();
-        if (reconnect) {
-            recent(user);
-            if (!current.state().equals("SUSPENDED")) throw conflict();
-            // Finish publishing the suspension before reusing its enrollment ID.
-            reconcileRemovals();
-            if (routing.reloadRequired()) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
-            try (var activation = watch(current.id(), enrollment)) {
-                verifyOwner(user, current);
-                tx.executeWithoutResult(_ -> {
-                    lock(user);
-                    recent(user);
-                    if (db.update("UPDATE guild_claim SET state='ACTIVE' WHERE enrollment=? AND state='SUSPENDED'",
-                            enrollment) != 1) throw conflict();
-                    audit(user.accountId(), current.id(), null, "RECONNECT", "ACTIVE");
-                });
-                publish(activation);
-            }
-        } else if (current.state().equals("ACTIVE")) {
-            verifyOwner(user, current);
-            if (!gateway.refreshCommands(current.id())) {
-                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
-            }
-        } else {
-            throw conflict();
+        if (!current.state().equals("ACTIVE")) throw conflict();
+        verifyOwner(user, current);
+        if (!gateway.refreshCommands(current.id())) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         }
     }
 
