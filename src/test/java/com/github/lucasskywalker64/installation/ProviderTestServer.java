@@ -51,11 +51,7 @@ public final class ProviderTestServer implements AutoCloseable {
             if (rest.endsWith("/channels")) {
                 String id = rest.substring(0, rest.length() - "/channels".length());
                 if (!guildOwners.containsKey(id)) {
-                    try (request) {
-                        request.getResponseHeaders().set("Content-Type", "application/json");
-                        if (id.equals("111")) send(request, "{\"code\":50001}", 403);
-                        else send(request, "{\"code\":10004}", 404);
-                    }
+                    sendAbsentGuild(request, id);
                 } else {
                     respond(request, guildChannels.getOrDefault(id, "[]"));
                 }
@@ -65,11 +61,7 @@ public final class ProviderTestServer implements AutoCloseable {
             String owner = guildOwners.get(id);
             onGuildLookup.accept(id);
             if (owner == null) {
-                try (request) {
-                    request.getResponseHeaders().set("Content-Type", "application/json");
-                    if (id.equals("111")) send(request, "{\"code\":50001}", 403);
-                    else send(request, "{\"code\":10004}", 404);
-                }
+                sendAbsentGuild(request, id);
             } else {
                 respond(request, "{\"id\":\"" + id + "\",\"owner_id\":\"" + owner + "\"}");
             }
@@ -91,6 +83,14 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/twitch/oauth2/token", request -> respond(request, "{\"access_token\":\"twitch-test\"}"));
         registerStorageBucket("attachments");
         server.start();
+    }
+
+    private static void sendAbsentGuild(HttpExchange request, String id) throws IOException {
+        try (request) {
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            if (id.equals("111")) send(request, "{\"code\":50001}", 403);
+            else send(request, "{\"code\":10004}", 404);
+        }
     }
 
     private static boolean bot(HttpExchange request) throws IOException {

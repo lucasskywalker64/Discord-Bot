@@ -16,6 +16,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -45,27 +46,28 @@ public class GeneralSettingsHandler {
     public GuildOperationOutcome<GeneralSettingsView> get(GetGeneralSettingsQuery query, GuildDirectory directory) {
         Objects.requireNonNull(query, "query");
         Objects.requireNonNull(directory, "directory");
-        return execute(query.actor(), query.guildId(), null, false, null, directory);
+        return execute(query.actor(), query.guildId(), new Operation.Read(), directory);
     }
 
     public GuildOperationOutcome<GeneralSettingsView> setMemberCountChannel(SetMemberCountChannelCommand command,
                                                                             GuildDirectory directory) {
         Objects.requireNonNull(command, "command");
         Objects.requireNonNull(directory, "directory");
-        return execute(command.actor(), command.guildId(), command.expectedEnrollment(), true, command.channelId(),
-                directory);
+        return execute(command.actor(), command.guildId(),
+                new Operation.Write(command.expectedEnrollment(), command.channelId()), directory);
     }
 
-    private GuildOperationOutcome<GeneralSettingsView> execute(GuildActor actor, String guildId,
-                                                               @Nullable UUID expectedEnrollment, boolean write,
-                                                               @Nullable String channelId, GuildDirectory directory) {
+    private GuildOperationOutcome<GeneralSettingsView> execute(GuildActor actor, String guildId, Operation operation,
+                                                               GuildDirectory directory) {
         String expectedApplicationId = null;
         if (actor instanceof GuildActor.Dashboard dashboard) {
-            var precheck = runBounded(readTransactions, () -> precheckDashboard(dashboard, guildId, expectedEnrollment, write));
-            if (precheck instanceof Precheck.Rejected(var outcome)) {
+            var precheck = runBounded(readTransactions,
+                    () -> precheckDashboard(dashboard, guildId, operation),
+                    () -> new ClaimCheck.Rejected(storageUnavailable()));
+            if (precheck instanceof ClaimCheck.Rejected(var outcome)) {
                 return outcome;
             }
-            expectedApplicationId = ((Precheck.Ready) precheck).applicationId();
+            expectedApplicationId = ((ClaimCheck.Valid) precheck).claim().applicationId();
         }
 
         var lookup = directory.inspect(guildId, expectedApplicationId);
@@ -89,37 +91,29 @@ public class GeneralSettingsHandler {
         if (!guildView.ownerId().equals(actor.discordId())) {
             return notOwner();
         }
-        if (write && channelId != null && (channelId.isBlank() || !guildView.hasVoiceChannel(channelId))) {
+        if (operation instanceof Operation.Write(_, var channelId)
+                && channelId != null && (channelId.isBlank() || !guildView.hasVoiceChannel(channelId))) {
             return new GuildOperationOutcome.ValidationFailed<>(
                     "invalid_channel",
                     "Choose an existing voice channel in this guild.");
         }
 
-        return runBoundedOutcome(writeTransactions, () -> switch (actor) {
-            case GuildActor.Discord discord -> executeDiscord(discord, guildId, write, channelId, guildView);
-            case GuildActor.Dashboard dashboard -> executeDashboard(dashboard, guildId, expectedEnrollment, write,
-                    channelId, guildView);
-        });
+        return runBounded(writeTransactions, () -> switch (actor) {
+            case GuildActor.Discord discord -> executeDiscord(discord, guildId, operation, guildView);
+            case GuildActor.Dashboard dashboard -> executeDashboard(dashboard, guildId, operation, guildView);
+        }, GeneralSettingsHandler::storageUnavailable);
     }
 
-    private Precheck precheckDashboard(GuildActor.Dashboard dashboard, String guildId,
-                                       @Nullable UUID expectedEnrollment, boolean write) {
-        var claim = configurations.findClaim(dashboard.accountId(), guildId);
-        if (claim.isEmpty()) {
-            return new Precheck.Rejected(notEnrolled());
+    private ClaimCheck precheckDashboard(GuildActor.Dashboard dashboard, String guildId, Operation operation) {
+        if (!configurations.hasActiveDashboardSession(dashboard.accountId(), dashboard.loginVersion(),
+                dashboard.sessionId(), clock.instant())) {
+            return new ClaimCheck.Rejected(staleSession());
         }
-        var info = claim.get();
-        if (!"ACTIVE".equals(info.state())) {
-            return new Precheck.Rejected(guildNotActive());
-        }
-        if (write && expectedEnrollment != null && !expectedEnrollment.equals(info.enrollment())) {
-            return new Precheck.Rejected(staleEnrollment());
-        }
-        return new Precheck.Ready(info.applicationId());
+        return validateClaim(configurations.findClaim(dashboard.accountId(), guildId), operation);
     }
 
     private GuildOperationOutcome<GeneralSettingsView> executeDiscord(GuildActor.Discord actor, String guildId,
-                                                                      boolean write, @Nullable String channelId,
+                                                                      Operation operation,
                                                                       GuildDirectory.GuildView guildView) {
         var found = configurations.lockOwner(actor.discordId())
                 .flatMap(account -> configurations.owned(guildId, account, actor.enrollment()));
@@ -132,66 +126,71 @@ public class GeneralSettingsHandler {
         if (found.isEmpty()) {
             return notOwner();
         }
-        return finish(guildId, actor.enrollment(), found.orElseThrow(), write, channelId, guildView);
+        return finish(guildId, actor.enrollment(), found.orElseThrow(), operation, guildView);
     }
 
     private GuildOperationOutcome<GeneralSettingsView> executeDashboard(GuildActor.Dashboard actor, String guildId,
-                                                                        @Nullable UUID expectedEnrollment, boolean write,
-                                                                        @Nullable String channelId,
+                                                                        Operation operation,
                                                                         GuildDirectory.GuildView guildView) {
         if (configurations.lockDashboardAccount(actor.accountId(), actor.loginVersion(), actor.sessionId(),
                 clock.instant()).isEmpty()) {
-            return new GuildOperationOutcome.Unauthenticated<>(
-                    "stale_session",
-                    "Your session expired. Sign in again.");
+            return staleSession();
         }
-        var claim = configurations.lockClaim(actor.accountId(), guildId);
-        if (claim.isEmpty()) {
-            return notEnrolled();
+        var checked = validateClaim(configurations.lockClaim(actor.accountId(), guildId), operation);
+        if (checked instanceof ClaimCheck.Rejected(var outcome)) {
+            return outcome;
         }
-        var info = claim.get();
-        if (!"ACTIVE".equals(info.state())) {
-            return guildNotActive();
-        }
-        UUID activeEnrollment = info.enrollment();
-        if (write && expectedEnrollment != null && !expectedEnrollment.equals(activeEnrollment)) {
-            return staleEnrollment();
-        }
+        UUID activeEnrollment = ((ClaimCheck.Valid) checked).claim().enrollment();
         var found = configurations.owned(guildId, actor.accountId(), activeEnrollment);
         if (found.isEmpty()) {
             return guildNotActive();
         }
-        return finish(guildId, activeEnrollment, found.orElseThrow(), write, channelId, guildView);
+        return finish(guildId, activeEnrollment, found.orElseThrow(), operation, guildView);
+    }
+
+    private static ClaimCheck validateClaim(Optional<GuildConfigurationRepository.ClaimInfo> claim,
+                                            Operation operation) {
+        if (claim.isEmpty()) {
+            return new ClaimCheck.Rejected(notEnrolled());
+        }
+        var info = claim.get();
+        if (!"ACTIVE".equals(info.state())) {
+            return new ClaimCheck.Rejected(guildNotActive());
+        }
+        if (operation instanceof Operation.Write(var expectedEnrollment, _)
+                && !expectedEnrollment.equals(info.enrollment())) {
+            return new ClaimCheck.Rejected(staleEnrollment());
+        }
+        return new ClaimCheck.Valid(info);
     }
 
     private GuildOperationOutcome<GeneralSettingsView> finish(String guildId, UUID enrollment,
-                                                              GuildConfiguration configuration, boolean write,
-                                                              @Nullable String channelId,
+                                                              GuildConfiguration configuration, Operation operation,
                                                               GuildDirectory.GuildView guildView) {
-        if (write) {
+        String stored;
+        if (operation instanceof Operation.Write(_, var channelId)) {
             configurations.saveAndFlush(new GuildConfiguration(guildId, channelId));
+            stored = channelId;
+        } else {
+            stored = configuration.getMemberCountVoiceChannelId();
         }
-        String stored = write ? channelId : configuration.getMemberCountVoiceChannelId();
         boolean missing = stored != null && !guildView.hasVoiceChannel(stored);
         return new GuildOperationOutcome.Success<>(new GeneralSettingsView(
                 guildId, enrollment, stored, missing, guildView.voiceChannels()));
     }
 
-    private Precheck runBounded(TransactionTemplate template, Supplier<Precheck> action) {
+    private <T> T runBounded(TransactionTemplate template, Supplier<T> action, Supplier<T> onFailure) {
         try {
             return Objects.requireNonNull(template.execute(_ -> action.get()));
         } catch (DataAccessException | TransactionException | PersistenceException _) {
-            return new Precheck.Rejected(storageUnavailable());
+            return onFailure.get();
         }
     }
 
-    private GuildOperationOutcome<GeneralSettingsView> runBoundedOutcome(
-            TransactionTemplate template, Supplier<GuildOperationOutcome<GeneralSettingsView>> action) {
-        try {
-            return Objects.requireNonNull(template.execute(_ -> action.get()));
-        } catch (DataAccessException | TransactionException | PersistenceException _) {
-            return storageUnavailable();
-        }
+    private static GuildOperationOutcome.Unauthenticated<GeneralSettingsView> staleSession() {
+        return new GuildOperationOutcome.Unauthenticated<>(
+                "stale_session",
+                "Your session expired. Sign in again.");
     }
 
     private static GuildOperationOutcome.Forbidden<GeneralSettingsView> notOwner() {
@@ -229,9 +228,15 @@ public class GeneralSettingsHandler {
                 "Settings storage is temporarily unavailable. Try again.");
     }
 
-    private sealed interface Precheck {
-        record Ready(@Nullable String applicationId) implements Precheck {}
+    private sealed interface Operation {
+        record Read() implements Operation {}
 
-        record Rejected(GuildOperationOutcome<GeneralSettingsView> outcome) implements Precheck {}
+        record Write(UUID expectedEnrollment, @Nullable String channelId) implements Operation {}
+    }
+
+    private sealed interface ClaimCheck {
+        record Valid(GuildConfigurationRepository.ClaimInfo claim) implements ClaimCheck {}
+
+        record Rejected(GuildOperationOutcome<GeneralSettingsView> outcome) implements ClaimCheck {}
     }
 }

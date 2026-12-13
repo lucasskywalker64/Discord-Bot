@@ -25,6 +25,16 @@ public interface GuildConfigurationRepository extends JpaRepository<GuildConfigu
     Optional<UUID> lockOwner(String actor);
 
     @NativeQuery("""
+            SELECT EXISTS (
+                SELECT 1 FROM dashboard_account a
+                JOIN dashboard_session s ON s.account_id=a.id
+                WHERE a.id=:account AND a.discord_login_version=:loginVersion
+                  AND s.id=:sessionId AND s.login_version=a.discord_login_version AND s.expires_at>:now
+            )
+            """)
+    boolean hasActiveDashboardSession(UUID account, long loginVersion, String sessionId, Instant now);
+
+    @NativeQuery("""
             SELECT a.id FROM dashboard_account a
             WHERE a.id=:account AND a.discord_login_version=:loginVersion
               AND EXISTS (

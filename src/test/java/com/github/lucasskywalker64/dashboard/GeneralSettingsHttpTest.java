@@ -224,8 +224,10 @@ class GeneralSettingsHttpTest {
             assertEquals(200, ownerA.putJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general",
                     "{\"enrollment\":\"" + enrollmentA + "\",\"memberCountChannelId\":\"" + VOICE_1 + "\"}").statusCode());
 
-            // Unauthenticated & private admin cookie rejected on public endpoint.
+            // Unauthenticated, missing CSRF on PUT, and private admin listener rejected.
             assertEquals(401, anonymous.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general").statusCode());
+            assertEquals(403, ownerA.putJsonWithoutCsrf("/dashboard/api/guilds/" + GUILD_A + "/settings/general",
+                    "{\"enrollment\":\"" + enrollmentA + "\",\"memberCountChannelId\":\"" + VOICE_2 + "\"}").statusCode());
             assertEquals(404, admin.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general").statusCode());
 
             // Another account's guild -> 403 Forbidden (both read and write).
@@ -271,19 +273,25 @@ class GeneralSettingsHttpTest {
                     invokeDiscord(gateway.jda(), listener, jdaGuild(GUILD_A, OWNER_B), OWNER_A, null));
             providers.guildOwners.put(GUILD_A, OWNER_A);
 
-            // Deleted stored voice channel -> read succeeds with memberCountChannelMissing=true.
+            // Deleted stored voice channel -> HTTP read succeeds with memberCountChannelMissing=true, Discord preserves #54 read.
             providers.guildChannels.put(GUILD_A,
                     "[{\"id\":\"9002\",\"guild_id\":\"111\",\"type\":2,\"name\":\"Zeta Voice\",\"position\":1}]");
             var missingChannel = ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general");
             assertEquals(200, missingChannel.statusCode());
             assertEquals(VOICE_1, JSON.readTree(missingChannel.body()).path("memberCountChannelId").asString());
             assertTrue(JSON.readTree(missingChannel.body()).path("memberCountChannelMissing").asBoolean());
+            assertEquals("Member-count voice channel: <#" + VOICE_1 + ">.",
+                    invokeDiscord(gateway.jda(), listener, jdaGuild(GUILD_A, OWNER_A), OWNER_A, null));
 
-            // Bot absent -> 409 Conflict (bot_absent).
+            // Bot absent -> 409 Conflict (bot_absent) for both read and write.
             providers.guildOwners.remove(GUILD_A);
             var absent = ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general");
             assertEquals(409, absent.statusCode());
             assertEquals("bot_absent", JSON.readTree(absent.body()).path("code").asString());
+            var absentWrite = ownerA.putJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general",
+                    "{\"enrollment\":\"" + enrollmentA + "\",\"memberCountChannelId\":\"" + VOICE_2 + "\"}");
+            assertEquals(409, absentWrite.statusCode());
+            assertEquals("bot_absent", JSON.readTree(absentWrite.body()).path("code").asString());
             providers.guildOwners.put(GUILD_A, OWNER_A);
 
             // Discord REST failure -> 503 (discord_unavailable).
@@ -293,13 +301,17 @@ class GeneralSettingsHttpTest {
             assertEquals("discord_unavailable", JSON.readTree(discordDown.body()).path("code").asString());
             providers.status("/discord/guilds/" + GUILD_A + "/channels", 200);
 
-            // Storage failure -> 503 (storage_unavailable).
+            // Storage failure -> 503 (storage_unavailable) for both read and write.
             var jdbc = application.getBean(JdbcTemplate.class);
             jdbc.execute("ALTER TABLE guild_configuration RENAME TO unavailable_configuration");
             try {
                 var storageDown = ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general");
                 assertEquals(503, storageDown.statusCode());
                 assertEquals("storage_unavailable", JSON.readTree(storageDown.body()).path("code").asString());
+                var storageDownWrite = ownerA.putJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general",
+                        "{\"enrollment\":\"" + enrollmentA + "\",\"memberCountChannelId\":\"" + VOICE_2 + "\"}");
+                assertEquals(503, storageDownWrite.statusCode());
+                assertEquals("storage_unavailable", JSON.readTree(storageDownWrite.body()).path("code").asString());
             } finally {
                 jdbc.execute("ALTER TABLE unavailable_configuration RENAME TO guild_configuration");
             }
@@ -308,12 +320,25 @@ class GeneralSettingsHttpTest {
             assertEquals("Member-count voice channel: <#" + VOICE_1 + ">.",
                     invokeDiscord(gateway.jda(), listener, jdaGuild(GUILD_A, OWNER_A), OWNER_A, null));
 
-            // Guild in LEAVING state -> 409 Conflict (guild_not_active).
+            // Guild in LEAVING state -> 409 Conflict (guild_not_active) for both read and write.
             providers.failLeave = true;
             assertEquals(204, ownerA.postEmpty("/dashboard/api/guilds/detach?id=" + GUILD_A + "&enrollment=" + enrollmentA));
             var leavingRead = ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general");
             assertEquals(409, leavingRead.statusCode());
             assertEquals("guild_not_active", JSON.readTree(leavingRead.body()).path("code").asString());
+            var leavingWrite = ownerA.putJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general",
+                    "{\"enrollment\":\"" + enrollmentA + "\",\"memberCountChannelId\":\"" + VOICE_2 + "\"}");
+            assertEquals(409, leavingWrite.statusCode());
+            assertEquals("guild_not_active", JSON.readTree(leavingWrite.body()).path("code").asString());
+
+            // Mid-flight session revocation -> 401 stale_session; subsequent request rejected by security filter with 401.
+            providers.onGuildLookup = _ -> jdbc.update("DELETE FROM dashboard_session WHERE account_id=("
+                    + "SELECT id FROM dashboard_account WHERE discord_id=?)", OWNER_B);
+            var revokedMidFlight = ownerB.getJson("/dashboard/api/guilds/" + GUILD_B + "/settings/general");
+            providers.onGuildLookup = _ -> {};
+            assertEquals(401, revokedMidFlight.statusCode());
+            assertEquals("stale_session", JSON.readTree(revokedMidFlight.body()).path("code").asString());
+            assertEquals(401, ownerB.getJson("/dashboard/api/guilds/" + GUILD_B + "/settings/general").statusCode());
         }
     }
 
@@ -524,6 +549,13 @@ class GeneralSettingsHttpTest {
             var request = HttpRequest.newBuilder(uri(path))
                     .header("Content-Type", "application/json")
                     .header("X-CSRF-TOKEN", csrf(path))
+                    .PUT(HttpRequest.BodyPublishers.ofString(json)).build();
+            return client.send(request, HttpResponse.BodyHandlers.ofString());
+        }
+
+        HttpResponse<String> putJsonWithoutCsrf(String path, String json) throws Exception {
+            var request = HttpRequest.newBuilder(uri(path))
+                    .header("Content-Type", "application/json")
                     .PUT(HttpRequest.BodyPublishers.ofString(json)).build();
             return client.send(request, HttpResponse.BodyHandlers.ofString());
         }

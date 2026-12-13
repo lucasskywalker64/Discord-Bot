@@ -170,11 +170,12 @@ class GeneralSettingsHandlerTest {
                             directoryA));
             assertEquals(GuildOperationOutcome.Conflict.Reason.STALE_ENROLLMENT, staleEnrollment.reason());
 
-            // Stale session (revoked) -> Unauthenticated.
+            // Stale session (revoked) -> Unauthenticated before any Discord lookup.
             var jdbc = context.getBean(JdbcTemplate.class);
             jdbc.update("DELETE FROM dashboard_session WHERE id=?", fixtures.dashboardA().sessionId());
             assertInstanceOf(GuildOperationOutcome.Unauthenticated.class,
-                    handler.get(new GetGeneralSettingsQuery(fixtures.dashboardA(), GUILD_A), directoryA));
+                    handler.get(new GetGeneralSettingsQuery(fixtures.dashboardA(), GUILD_A),
+                            (_, _) -> { throw new AssertionError("Should not inspect Discord for a revoked session"); }));
 
             // Storage outage -> Unavailable (STORAGE).
             jdbc.execute("ALTER TABLE guild_configuration RENAME TO unavailable_configuration");
