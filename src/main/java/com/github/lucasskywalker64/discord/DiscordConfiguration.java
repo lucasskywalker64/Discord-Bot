@@ -6,6 +6,7 @@ import com.github.lucasskywalker64.commands.general.GeneralPing;
 import com.github.lucasskywalker64.commands.general.GeneralMemberCountAdd;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
+import com.github.lucasskywalker64.guild.general.GeneralSettingsHandler;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import net.dv8tion.jda.api.JDABuilder;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -14,7 +15,6 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.task.SimpleAsyncTaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
-import org.springframework.transaction.PlatformTransactionManager;
 
 import java.util.List;
 import java.util.concurrent.Executors;
@@ -44,11 +44,9 @@ public class DiscordConfiguration {
     }
 
     @Bean
-    GeneralMemberCountAdd generalMemberCountAdd(GuildConfigurationRepository configurations,
-                                               ConfiguredGuilds guilds,
-                                               SimpleAsyncTaskExecutor guildSettingsExecutor,
-                                               PlatformTransactionManager transactionManager) {
-        return new GeneralMemberCountAdd(configurations, guilds, guildSettingsExecutor, transactionManager);
+    GeneralMemberCountAdd generalMemberCountAdd(GeneralSettingsHandler handler,
+                                               SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new GeneralMemberCountAdd(handler, guildSettingsExecutor);
     }
 
     @Bean

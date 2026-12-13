@@ -3,36 +3,36 @@ package com.github.lucasskywalker64.commands.general;
 import com.github.lucasskywalker64.commands.CommandContext;
 import com.github.lucasskywalker64.commands.CommandDefinition;
 import com.github.lucasskywalker64.commands.SubcommandModule;
-import com.github.lucasskywalker64.guild.GuildConfiguration;
-import com.github.lucasskywalker64.guild.ConfiguredGuilds;
-import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
+import com.github.lucasskywalker64.guild.GuildActor;
+import com.github.lucasskywalker64.guild.GuildDirectory;
+import com.github.lucasskywalker64.guild.GuildOperationOutcome;
+import com.github.lucasskywalker64.guild.general.GeneralSettingsHandler;
+import com.github.lucasskywalker64.guild.general.GeneralSettingsView;
+import com.github.lucasskywalker64.guild.general.GetGeneralSettingsQuery;
+import com.github.lucasskywalker64.guild.general.SetMemberCountChannelCommand;
+import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
+import net.dv8tion.jda.api.entities.channel.unions.GuildChannelUnion;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.interactions.commands.DefaultMemberPermissions;
 import net.dv8tion.jda.api.interactions.commands.OptionType;
 import net.dv8tion.jda.api.interactions.commands.build.OptionData;
 import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
+import org.jspecify.annotations.Nullable;
 
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 
 public class GeneralMemberCountAdd implements SubcommandModule {
 
-    private final GuildConfigurationRepository configurations;
-    private final ConfiguredGuilds guilds;
+    private final GeneralSettingsHandler handler;
     private final Executor executor;
-    private final TransactionTemplate transactions;
 
-    public GeneralMemberCountAdd(GuildConfigurationRepository configurations, ConfiguredGuilds guilds, Executor executor,
-                                 PlatformTransactionManager transactionManager) {
-        this.configurations = configurations;
-        this.guilds = guilds;
+    public GeneralMemberCountAdd(GeneralSettingsHandler handler, Executor executor) {
+        this.handler = handler;
         this.executor = executor;
-        this.transactions = new TransactionTemplate(transactionManager);
-        this.transactions.setTimeout(5);
     }
 
     @Override
@@ -46,41 +46,68 @@ public class GeneralMemberCountAdd implements SubcommandModule {
 
     @Override
     public CompletionStage<?> handle(CommandContext context, SlashCommandInteractionEvent event) {
-        if (!Long.toUnsignedString(event.getGuild().getOwnerIdLong()).equals(context.actorId())) {
-            return event.reply("Only the current guild owner can read or change this setting.")
-                    .setEphemeral(true).submit();
-        }
+        var guild = event.getGuild();
         var option = event.getOption("channel");
-        String channelId = null;
-        if (option != null) {
-            var channel = option.getAsChannel();
-            if (channel.getType() != ChannelType.VOICE || !context.guildId().equals(channel.getGuild().getId())
-                    || event.getGuild().getVoiceChannelById(channel.getId()) == null) {
-                return event.reply("Choose an existing voice channel in this guild.").setEphemeral(true).submit();
-            }
-            channelId = channel.getId();
-        }
-        String selectedChannelId = channelId;
+        var selectedChannel = option == null ? null : option.getAsChannel();
+        var actor = new GuildActor.Discord(context.actorId(), context.enrollment());
+        GuildDirectory directory = (_, _) -> new GuildDirectory.LookupResult.Present(
+                new JdaGuildView(guild, selectedChannel));
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture
-                .supplyAsync(() -> transactions.execute(_ -> readOrSet(context, selectedChannelId)), executor)
+                .supplyAsync(() -> execute(actor, context.guildId(), selectedChannel, directory), executor)
                 .thenCompose(message -> hook.editOriginal(message).submit()));
     }
 
-    private String readOrSet(CommandContext context, String channelId) {
-        var guildId = context.guildId();
-        var found = configurations.lockOwner(context.actorId())
-                .flatMap(account -> configurations.owned(guildId, account, context.enrollment()));
-        if (!guilds.contains(guildId)) return "Use this command in a configured guild.";
-        if (found.isEmpty()) {
-            return "Only the current guild owner can read or change this setting.";
+    private String execute(GuildActor.Discord actor, String guildId, @Nullable GuildChannelUnion selectedChannel,
+                           GuildDirectory directory) {
+        boolean write = selectedChannel != null;
+        var outcome = write
+                ? handler.setMemberCountChannel(
+                        new SetMemberCountChannelCommand(actor, guildId, actor.enrollment(), selectedChannel.getId()),
+                        directory)
+                : handler.get(new GetGeneralSettingsQuery(actor, guildId), directory);
+        return render(outcome, write);
+    }
+
+    private static String render(GuildOperationOutcome<GeneralSettingsView> outcome, boolean write) {
+        return switch (outcome) {
+            case GuildOperationOutcome.Success(var view) -> {
+                if (write) {
+                    yield "Member-count voice channel set to <#%s>.".formatted(view.memberCountChannelId());
+                }
+                var stored = view.memberCountChannelId();
+                yield stored == null
+                        ? "Member-count voice channel is not set."
+                        : "Member-count voice channel: <#%s>.".formatted(stored);
+            }
+            case GuildOperationOutcome.ValidationFailed(_, var message) -> message;
+            case GuildOperationOutcome.Forbidden(_, _, var message) -> message;
+            case GuildOperationOutcome.Conflict(_, _, var message) -> message;
+            case GuildOperationOutcome.Unauthenticated _ ->
+                    "Only the current guild owner can read or change this setting.";
+            case GuildOperationOutcome.Unavailable _ -> "Command failed. Please try again.";
+        };
+    }
+
+    private record JdaGuildView(Guild guild, @Nullable GuildChannelUnion selectedChannel)
+            implements GuildDirectory.GuildView {
+        @Override
+        public String ownerId() {
+            return Long.toUnsignedString(guild.getOwnerIdLong());
         }
-        var configuration = found.orElseThrow();
-        if (channelId != null) {
-            configurations.saveAndFlush(new GuildConfiguration(guildId, channelId));
-            return "Member-count voice channel set to <#%s>.".formatted(channelId);
+
+        @Override
+        public boolean hasVoiceChannel(String channelId) {
+            if (selectedChannel != null && channelId.equals(selectedChannel.getId())) {
+                return selectedChannel.getType() == ChannelType.VOICE
+                        && guild.getId().equals(selectedChannel.getGuild().getId())
+                        && guild.getVoiceChannelById(channelId) != null;
+            }
+            return guild.getVoiceChannelById(channelId) != null;
         }
-        var storedChannel = configuration.getMemberCountVoiceChannelId();
-        return storedChannel == null ? "Member-count voice channel is not set."
-                : "Member-count voice channel: <#%s>.".formatted(storedChannel);
+
+        @Override
+        public List<GuildDirectory.VoiceChannel> voiceChannels() {
+            return List.of();
+        }
     }
 }

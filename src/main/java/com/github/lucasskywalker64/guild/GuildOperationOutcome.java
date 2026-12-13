@@ -1,0 +1,65 @@
+package com.github.lucasskywalker64.guild;
+
+import java.util.Objects;
+
+public sealed interface GuildOperationOutcome<T> {
+    record Success<T>(T value) implements GuildOperationOutcome<T> {
+        public Success {
+            Objects.requireNonNull(value, "value");
+        }
+    }
+
+    record ValidationFailed<T>(String code, String message) implements GuildOperationOutcome<T> {
+        public ValidationFailed {
+            Objects.requireNonNull(code, "code");
+            Objects.requireNonNull(message, "message");
+        }
+    }
+
+    record Unauthenticated<T>(String code, String message) implements GuildOperationOutcome<T> {
+        public Unauthenticated {
+            Objects.requireNonNull(code, "code");
+            Objects.requireNonNull(message, "message");
+        }
+    }
+
+    record Forbidden<T>(Reason reason, String code, String message) implements GuildOperationOutcome<T> {
+        public Forbidden {
+            Objects.requireNonNull(reason, "reason");
+            Objects.requireNonNull(code, "code");
+            Objects.requireNonNull(message, "message");
+        }
+
+        public enum Reason {
+            NOT_OWNER,
+            NOT_ENROLLED
+        }
+    }
+
+    record Conflict<T>(Reason reason, String code, String message) implements GuildOperationOutcome<T> {
+        public Conflict {
+            Objects.requireNonNull(reason, "reason");
+            Objects.requireNonNull(code, "code");
+            Objects.requireNonNull(message, "message");
+        }
+
+        public enum Reason {
+            BOT_ABSENT,
+            GUILD_NOT_ACTIVE,
+            STALE_ENROLLMENT
+        }
+    }
+
+    record Unavailable<T>(Reason reason, String code, String message) implements GuildOperationOutcome<T> {
+        public Unavailable {
+            Objects.requireNonNull(reason, "reason");
+            Objects.requireNonNull(code, "code");
+            Objects.requireNonNull(message, "message");
+        }
+
+        public enum Reason {
+            STORAGE,
+            DISCORD
+        }
+    }
+}

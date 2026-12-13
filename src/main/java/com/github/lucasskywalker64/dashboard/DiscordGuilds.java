@@ -1,6 +1,7 @@
 package com.github.lucasskywalker64.dashboard;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.github.lucasskywalker64.guild.GuildDirectory;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.annotation.Value;
@@ -13,9 +14,14 @@ import org.springframework.web.client.RestClientException;
 
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
 
 @Component
-class DiscordGuilds {
+class DiscordGuilds implements GuildDirectory {
+    private static final int GUILD_VOICE_TYPE = 2;
+
     private final InstallationConfigurationService installation;
     private final RestClient api;
 
@@ -64,6 +70,27 @@ class DiscordGuilds {
         return access.owner();
     }
 
+    @Override
+    public LookupResult inspect(String guildId, @Nullable String expectedApplicationId) {
+        try {
+            var token = authorization();
+            if (expectedApplicationId == null || !application(token).equals(expectedApplicationId)) {
+                return new LookupResult.Unavailable();
+            }
+            var owner = owner(guildId, token);
+            if (owner == null) {
+                return new LookupResult.Absent();
+            }
+            var channels = voiceChannels(guildId, token);
+            if (channels == null) {
+                return new LookupResult.Absent();
+            }
+            return new LookupResult.Present(new RemoteGuildView(owner, channels));
+        } catch (RestClientException _) {
+            return new LookupResult.Unavailable();
+        }
+    }
+
     private @Nullable String owner(String guild, String authorization) {
         try {
             var result = api.get().uri("/guilds/{id}", guild).header("Authorization", authorization)
@@ -73,13 +100,44 @@ class DiscordGuilds {
             }
             return result.owner();
         } catch (HttpClientErrorException failure) {
-            // Only a Discord Unknown Guild or Missing Access response identifies an absent bot.
-            if (failure.getStatusCode() == HttpStatus.NOT_FOUND || failure.getStatusCode() == HttpStatus.FORBIDDEN) {
-                var error = failure.getResponseBodyAs(DiscordError.class);
-                if (error != null && (error.code() == 10004 || error.code() == 50001)) return null;
-            }
+            if (isAbsent(failure)) return null;
             throw failure;
         }
+    }
+
+    private @Nullable List<VoiceChannel> voiceChannels(String guild, String authorization) {
+        try {
+            var result = api.get().uri("/guilds/{id}/channels", guild).header("Authorization", authorization)
+                    .retrieve().body(DiscordChannel[].class);
+            if (result == null) {
+                throw new RestClientException("Invalid Discord channels response");
+            }
+            return Arrays.stream(result)
+                    .filter(channel -> channel != null
+                            && channel.type() == GUILD_VOICE_TYPE
+                            && channel.id() != null && !channel.id().isBlank()
+                            && (channel.guildId() == null || guild.equals(channel.guildId())))
+                    .map(channel -> new VoiceChannel(
+                            channel.id(),
+                            channel.name() == null || channel.name().isBlank() ? channel.id() : channel.name(),
+                            channel.position()))
+                    .sorted(Comparator.comparingInt(VoiceChannel::position)
+                            .thenComparing(VoiceChannel::name, String.CASE_INSENSITIVE_ORDER)
+                            .thenComparing(VoiceChannel::id))
+                    .toList();
+        } catch (HttpClientErrorException failure) {
+            if (isAbsent(failure)) return null;
+            throw failure;
+        }
+    }
+
+    // Only a Discord Unknown Guild or Missing Access response identifies an absent bot.
+    private static boolean isAbsent(HttpClientErrorException failure) {
+        if (failure.getStatusCode() == HttpStatus.NOT_FOUND || failure.getStatusCode() == HttpStatus.FORBIDDEN) {
+            var error = failure.getResponseBodyAs(DiscordError.class);
+            return error != null && (error.code() == 10004 || error.code() == 50001);
+        }
+        return false;
     }
 
     void leave(String guild, String expected) {
@@ -91,7 +149,16 @@ class DiscordGuilds {
         }
     }
 
+    private record RemoteGuildView(String ownerId, List<VoiceChannel> voiceChannels) implements GuildView {
+        @Override
+        public boolean hasVoiceChannel(String channelId) {
+            return voiceChannels.stream().anyMatch(channel -> channel.id().equals(channelId));
+        }
+    }
+
     private record Application(String id) {}
     private record DiscordError(int code) {}
     private record Membership(String id, @JsonProperty("owner_id") String owner) {}
+    private record DiscordChannel(String id, @JsonProperty("guild_id") @Nullable String guildId, int type,
+                                  @Nullable String name, int position) {}
 }
