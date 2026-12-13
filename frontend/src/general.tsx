@@ -42,13 +42,17 @@ function errorMessage(status: number, body: ErrorBody, fallback: string): string
     case "storage_unavailable":
       return "Settings storage is temporarily unavailable. Try again.";
     default:
-      if (status === 403) return "Only the current Discord guild owner can read or change general settings.";
+      if (status === 403) return body.message || "Your session or security token changed. Reload the page and try again.";
       if (status === 409) return "Guild state changed. Reload and try again.";
       return body.message || fallback;
   }
 }
 
-export function GeneralSettingsPanel({ csrf, onManageGuild }: { csrf: string; onManageGuild: () => void }) {
+export function GeneralSettingsPanel({ csrf, onManageGuild, onBusyChange }: {
+  csrf: string;
+  onManageGuild: () => void;
+  onBusyChange?: (busy: boolean) => void;
+}) {
   const [guildName, setGuildName] = useState("");
   const [guildState, setGuildState] = useState<"loading" | "none" | "leaving" | "active" | "error">("loading");
   const [settings, setSettings] = useState<GeneralSettings>();
@@ -117,10 +121,13 @@ export function GeneralSettingsPanel({ csrf, onManageGuild }: { csrf: string; on
     return () => { active = false; };
   }, [revision]);
 
+  useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
+
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!settings) return;
     setSaving(true);
+    onBusyChange?.(true);
     setSaveError("");
     setSaved("");
     try {
@@ -149,6 +156,7 @@ export function GeneralSettingsPanel({ csrf, onManageGuild }: { csrf: string; on
       setSaveError("General settings could not be saved. Try again.");
     } finally {
       setSaving(false);
+      onBusyChange?.(false);
     }
   }
 

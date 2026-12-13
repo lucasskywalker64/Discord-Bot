@@ -8,6 +8,8 @@ import com.github.lucasskywalker64.guild.GuildDirectory;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome;
 import jakarta.persistence.PersistenceException;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -23,6 +25,7 @@ import java.util.function.Supplier;
 @Service
 public class GeneralSettingsHandler {
 
+    private static final Logger log = LoggerFactory.getLogger(GeneralSettingsHandler.class);
     private static final int TRANSACTION_TIMEOUT_SECONDS = 5;
 
     private final GuildConfigurationRepository configurations;
@@ -70,7 +73,13 @@ public class GeneralSettingsHandler {
             expectedApplicationId = ((ClaimCheck.Valid) precheck).claim().applicationId();
         }
 
-        var lookup = directory.inspect(guildId, expectedApplicationId);
+        GuildDirectory.LookupResult lookup;
+        try {
+            lookup = directory.inspect(guildId, expectedApplicationId);
+        } catch (DataAccessException | TransactionException | PersistenceException failure) {
+            log.warn("Guild settings storage read failed during Discord lookup", failure);
+            return storageUnavailable();
+        }
         GuildDirectory.GuildView guildView;
         switch (lookup) {
             case GuildDirectory.LookupResult.Absent _ -> {
@@ -182,7 +191,8 @@ public class GeneralSettingsHandler {
     private <T> T runBounded(TransactionTemplate template, Supplier<T> action, Supplier<T> onFailure) {
         try {
             return Objects.requireNonNull(template.execute(_ -> action.get()));
-        } catch (DataAccessException | TransactionException | PersistenceException _) {
+        } catch (DataAccessException | TransactionException | PersistenceException failure) {
+            log.warn("Guild settings storage operation failed", failure);
             return onFailure.get();
         }
     }

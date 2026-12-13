@@ -35,6 +35,7 @@ function PublicDashboard() {
   const [showRecovery, setShowRecovery] = useState(() =>
     linkCode !== null || new URLSearchParams(location.search).get("oauth") === "recovery_invalid");
   const [saving, setSaving] = useState(false);
+  const [sectionBusy, setSectionBusy] = useState(false);
   const [error, setError] = useState("");
   const [active, setActive] = useState<"guild" | "general" | "account">("guild");
   const [result] = useState(() => new URLSearchParams(location.search).get("oauth"));
@@ -124,11 +125,11 @@ function PublicDashboard() {
 
   return <DashboardShell context="Public dashboard"
     navigation={account && !replacement ? <>
-      <button aria-current={active === "guild" ? "page" : undefined}
+      <button aria-current={active === "guild" ? "page" : undefined} disabled={sectionBusy}
         onClick={() => setActive("guild")}>Guild</button>
-      <button aria-current={active === "general" ? "page" : undefined}
+      <button aria-current={active === "general" ? "page" : undefined} disabled={sectionBusy}
         onClick={() => setActive("general")}>General</button>
-      <button aria-current={active === "account" ? "page" : undefined}
+      <button aria-current={active === "account" ? "page" : undefined} disabled={sectionBusy}
         onClick={() => setActive("account")}>Account</button>
     </> : null}
     account={account && <>
@@ -157,7 +158,8 @@ function PublicDashboard() {
     </Panel> : account ? active === "guild" ? (
       <GuildPanel csrf={session.csrfToken} recent={session.recent} />
     ) : active === "general" ? (
-      <GeneralSettingsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")} />
+      <GeneralSettingsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
+        onBusyChange={setSectionBusy} />
     ) : <>
       <Panel title="Discord login">
         <p className="muted">{account.discordUsername} ({account.discordId})</p>

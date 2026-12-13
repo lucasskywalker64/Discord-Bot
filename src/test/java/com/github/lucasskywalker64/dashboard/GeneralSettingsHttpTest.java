@@ -110,9 +110,9 @@ class GeneralSettingsHttpTest {
         providers.guildChannels.put(GUILD_A, """
                 [
                   {"id":"9002","guild_id":"111","type":2,"name":"Zeta Voice","position":2},
-                  {"id":"9003","guild_id":"111","type":0,"name":"general-text","position":0},
+                  {"id":"9003","guild_id":"111","type":0,"name":"general-text"},
                   {"id":"9001","guild_id":"111","type":2,"name":"Alpha Voice","position":1},
-                  {"id":"9004","guild_id":"111","type":13,"name":"Stage Room","position":0},
+                  {"id":"9004","guild_id":"111","type":13,"name":"Stage Room","position":null},
                   {"id":"9009","guild_id":"333","type":2,"name":"Foreign Voice","position":0}
                 ]
                 """);
@@ -314,6 +314,22 @@ class GeneralSettingsHttpTest {
                 assertEquals("storage_unavailable", JSON.readTree(storageDownWrite.body()).path("code").asString());
             } finally {
                 jdbc.execute("ALTER TABLE unavailable_configuration RENAME TO guild_configuration");
+            }
+
+            // Storage failure during installation-settings lookup inside directory.inspect -> 503 (storage_unavailable).
+            String existingCsrf = ownerA.csrfToken("/dashboard/api/guilds/" + GUILD_A + "/settings/general");
+            jdbc.execute("ALTER TABLE installation_configuration RENAME TO unavailable_installation_configuration");
+            try {
+                var installDown = ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general");
+                assertEquals(503, installDown.statusCode());
+                assertEquals("storage_unavailable", JSON.readTree(installDown.body()).path("code").asString());
+                var installDownWrite = ownerA.putJsonWithCsrf("/dashboard/api/guilds/" + GUILD_A + "/settings/general",
+                        "{\"enrollment\":\"" + enrollmentA + "\",\"memberCountChannelId\":\"" + VOICE_2 + "\"}",
+                        existingCsrf);
+                assertEquals(503, installDownWrite.statusCode());
+                assertEquals("storage_unavailable", JSON.readTree(installDownWrite.body()).path("code").asString());
+            } finally {
+                jdbc.execute("ALTER TABLE unavailable_installation_configuration RENAME TO installation_configuration");
             }
 
             // Stored value stayed VOICE_1 throughout every rejected attempt.
@@ -546,11 +562,19 @@ class GeneralSettingsHttpTest {
         }
 
         HttpResponse<String> putJson(String path, String json) throws Exception {
+            return putJsonWithCsrf(path, json, csrf(path));
+        }
+
+        HttpResponse<String> putJsonWithCsrf(String path, String json, String csrfToken) throws Exception {
             var request = HttpRequest.newBuilder(uri(path))
                     .header("Content-Type", "application/json")
-                    .header("X-CSRF-TOKEN", csrf(path))
+                    .header("X-CSRF-TOKEN", csrfToken)
                     .PUT(HttpRequest.BodyPublishers.ofString(json)).build();
             return client.send(request, HttpResponse.BodyHandlers.ofString());
+        }
+
+        String csrfToken(String path) throws Exception {
+            return csrf(path);
         }
 
         HttpResponse<String> putJsonWithoutCsrf(String path, String json) throws Exception {

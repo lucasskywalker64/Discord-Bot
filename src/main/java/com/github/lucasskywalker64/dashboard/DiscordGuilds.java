@@ -120,7 +120,7 @@ class DiscordGuilds implements GuildDirectory {
                     .map(channel -> new VoiceChannel(
                             channel.id(),
                             channel.name() == null || channel.name().isBlank() ? channel.id() : channel.name(),
-                            channel.position()))
+                            channel.position() == null ? 0 : channel.position()))
                     .sorted(Comparator.comparingInt(VoiceChannel::position)
                             .thenComparing(VoiceChannel::name, String.CASE_INSENSITIVE_ORDER)
                             .thenComparing(VoiceChannel::id))
@@ -160,5 +160,5 @@ class DiscordGuilds implements GuildDirectory {
     private record DiscordError(int code) {}
     private record Membership(String id, @JsonProperty("owner_id") String owner) {}
     private record DiscordChannel(String id, @JsonProperty("guild_id") @Nullable String guildId, int type,
-                                  @Nullable String name, int position) {}
+                                  @Nullable String name, @Nullable Integer position) {}
 }

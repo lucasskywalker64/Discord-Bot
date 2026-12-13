@@ -36,7 +36,7 @@ public class InstallationConfigurationService {
         this.events = events;
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, timeout = 5)
     public Snapshot read() {
         return snapshot(configurations.findById(1).orElseThrow());
     }
@@ -144,13 +144,13 @@ public class InstallationConfigurationService {
     }
 
     // Server-only connection input. Never expose this as a browser operation.
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, timeout = 5)
     public DiscordConnectionSettings discordConnectionSettings() {
         var saved = configurations.findById(1).orElseThrow();
         return new DiscordConnectionSettings(saved.discordBotEnabled, saved.discordBotToken, saved.discordBotRevision);
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, timeout = 5)
     public DiscordOAuthSettings discordOAuthSettings() {
         var saved = configurations.findById(1).orElseThrow();
         return new DiscordOAuthSettings(saved.discordOauthEnabled, saved.discordClientId, saved.discordClientSecret,
