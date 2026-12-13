@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { DashboardShell, Field, Panel } from "./dashboard";
+import { GeneralSettingsPanel } from "./general";
 import { GuildPanel } from "./guilds";
 import "./dashboard.css";
 
@@ -34,7 +35,9 @@ function PublicDashboard() {
   const [showRecovery, setShowRecovery] = useState(() =>
     linkCode !== null || new URLSearchParams(location.search).get("oauth") === "recovery_invalid");
   const [saving, setSaving] = useState(false);
+  const [sectionBusy, setSectionBusy] = useState(false);
   const [error, setError] = useState("");
+  const [active, setActive] = useState<"guild" | "general" | "account">("guild");
   const [result] = useState(() => new URLSearchParams(location.search).get("oauth"));
   const isRecovery = result === "recovery_confirm";
   const outcome = outcomes.get(result ?? "");
@@ -114,11 +117,26 @@ function PublicDashboard() {
     }
   }
 
-  return <DashboardShell context="Public dashboard" navigation={null} account={account && <>
-    <span className="account-name">{account.discordUsername}</span>
-    <button onClick={() => void logout().catch(() => setError("Sign out failed. Try again."))}>Sign out</button>
-  </>}>
-    <header className="heading"><h1>{account ? "Your account" : "Discord dashboard"}</h1></header>
+  const heading = !account ? "Discord dashboard"
+    : replacement ? "Your account"
+    : active === "general" ? "General settings"
+    : active === "account" ? "Your account"
+    : "Managed guild";
+
+  return <DashboardShell context="Public dashboard"
+    navigation={account && !replacement ? <>
+      <button aria-current={active === "guild" ? "page" : undefined} disabled={sectionBusy}
+        onClick={() => setActive("guild")}>Guild</button>
+      <button aria-current={active === "general" ? "page" : undefined} disabled={sectionBusy}
+        onClick={() => setActive("general")}>General</button>
+      <button aria-current={active === "account" ? "page" : undefined} disabled={sectionBusy}
+        onClick={() => setActive("account")}>Account</button>
+    </> : null}
+    account={account && <>
+      <span className="account-name">{account.discordUsername}</span>
+      <button onClick={() => void logout().catch(() => setError("Sign out failed. Try again."))}>Sign out</button>
+    </>}>
+    <header className="heading"><h1>{heading}</h1></header>
     {(error || outcome) && <p className="form-error" role="alert">{error || outcome}</p>}
     {result === "recovered" && <p className="muted" role="status">Discord login recovered. Sign in with the new identity.</p>}
     {account && linkCode !== null &&
@@ -137,8 +155,12 @@ function PublicDashboard() {
             <button type="submit" disabled={saving}>Cancel</button>
           </form>
         </div>
-    </Panel> : account ? <>
+    </Panel> : account ? active === "guild" ? (
       <GuildPanel csrf={session.csrfToken} recent={session.recent} />
+    ) : active === "general" ? (
+      <GeneralSettingsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
+        onBusyChange={setSectionBusy} />
+    ) : <>
       <Panel title="Discord login">
         <p className="muted">{account.discordUsername} ({account.discordId})</p>
         {session.discordAvailable && (session.recent

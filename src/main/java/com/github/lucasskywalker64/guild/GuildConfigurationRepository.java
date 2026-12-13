@@ -1,14 +1,18 @@
 package com.github.lucasskywalker64.guild;
 
+import org.jspecify.annotations.Nullable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.NativeQuery;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 public interface GuildConfigurationRepository extends JpaRepository<GuildConfiguration, String> {
     record Membership(String id, UUID enrollment, UUID account, String discordId) {}
+
+    record ClaimInfo(String guildId, UUID enrollment, String state, @Nullable String applicationId) {}
 
     @NativeQuery("""
             SELECT guild_id, enrollment, account_id, a.discord_id FROM guild_configuration
@@ -19,6 +23,43 @@ public interface GuildConfigurationRepository extends JpaRepository<GuildConfigu
 
     @NativeQuery("SELECT id FROM dashboard_account WHERE discord_id=:actor FOR UPDATE")
     Optional<UUID> lockOwner(String actor);
+
+    @NativeQuery("""
+            SELECT EXISTS (
+                SELECT 1 FROM dashboard_account a
+                JOIN dashboard_session s ON s.account_id=a.id
+                WHERE a.id=:account AND a.discord_login_version=:loginVersion
+                  AND s.id=:sessionId AND s.login_version=a.discord_login_version AND s.expires_at>:now
+            )
+            """)
+    boolean hasActiveDashboardSession(UUID account, long loginVersion, String sessionId, Instant now);
+
+    @NativeQuery("""
+            SELECT a.id FROM dashboard_account a
+            WHERE a.id=:account AND a.discord_login_version=:loginVersion
+              AND EXISTS (
+                  SELECT 1 FROM dashboard_session s
+                  WHERE s.id=:sessionId AND s.account_id=a.id
+                    AND s.login_version=a.discord_login_version AND s.expires_at>:now
+              )
+            FOR UPDATE OF a
+            """)
+    Optional<UUID> lockDashboardAccount(UUID account, long loginVersion, String sessionId, Instant now);
+
+    @NativeQuery("""
+            SELECT guild_id, enrollment, state, application_id
+            FROM guild_claim
+            WHERE account_id=:account AND guild_id=:guildId
+            """)
+    Optional<ClaimInfo> findClaim(UUID account, String guildId);
+
+    @NativeQuery("""
+            SELECT guild_id, enrollment, state, application_id
+            FROM guild_claim
+            WHERE account_id=:account AND guild_id=:guildId
+            FOR UPDATE
+            """)
+    Optional<ClaimInfo> lockClaim(UUID account, String guildId);
 
     @NativeQuery("""
             SELECT g.* FROM guild_configuration g JOIN guild_claim c USING (guild_id)

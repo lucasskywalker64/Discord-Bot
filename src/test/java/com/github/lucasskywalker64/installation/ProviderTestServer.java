@@ -28,6 +28,7 @@ public final class ProviderTestServer implements AutoCloseable {
     public volatile boolean failLeave;
     public volatile Consumer<String> onGuildLookup = _ -> {};
     public final Map<String, String> guildOwners = new ConcurrentHashMap<>();
+    public final Map<String, String> guildChannels = new ConcurrentHashMap<>();
     private final Map<String, String> discordChallenges = new ConcurrentHashMap<>();
     private final List<Received> storageRequests = new CopyOnWriteArrayList<>();
     private final Map<String, String> storageObjects = new ConcurrentHashMap<>();
@@ -46,15 +47,21 @@ public final class ProviderTestServer implements AutoCloseable {
         });
         server.createContext("/discord/guilds/", request -> {
             if (!bot(request)) return;
-            String id = request.getRequestURI().getPath().substring("/discord/guilds/".length());
+            String rest = request.getRequestURI().getPath().substring("/discord/guilds/".length());
+            if (rest.endsWith("/channels")) {
+                String id = rest.substring(0, rest.length() - "/channels".length());
+                if (!guildOwners.containsKey(id)) {
+                    sendAbsentGuild(request, id);
+                } else {
+                    respond(request, guildChannels.getOrDefault(id, "[]"));
+                }
+                return;
+            }
+            String id = rest;
             String owner = guildOwners.get(id);
             onGuildLookup.accept(id);
             if (owner == null) {
-                try (request) {
-                    request.getResponseHeaders().set("Content-Type", "application/json");
-                    if (id.equals("111")) send(request, "{\"code\":50001}", 403);
-                    else send(request, "{\"code\":10004}", 404);
-                }
+                sendAbsentGuild(request, id);
             } else {
                 respond(request, "{\"id\":\"" + id + "\",\"owner_id\":\"" + owner + "\"}");
             }
@@ -76,6 +83,14 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/twitch/oauth2/token", request -> respond(request, "{\"access_token\":\"twitch-test\"}"));
         registerStorageBucket("attachments");
         server.start();
+    }
+
+    private static void sendAbsentGuild(HttpExchange request, String id) throws IOException {
+        try (request) {
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            if (id.equals("111")) send(request, "{\"code\":50001}", 403);
+            else send(request, "{\"code\":10004}", 404);
+        }
     }
 
     private static boolean bot(HttpExchange request) throws IOException {

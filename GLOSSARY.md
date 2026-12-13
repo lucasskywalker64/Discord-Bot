@@ -46,6 +46,9 @@ A switch from one managed **Guild** to another on the same **Dashboard account**
 **Destination reservation**:
 An exclusive claim on a **Guild** for a confirmed **Guild replacement**. It holds the guild for the **Dashboard account** until activation, abandonment, loss of ownership or expiry.
 
+**Core guild settings**:
+Guild-scoped bot configuration requiring both current Discord guild ownership and the matching enrolled **Dashboard account** to read or change. Distinct from feature-specific Discord commands that operate under their own Discord permissions without a **Dashboard account**.
+
 **Transcript reader**:
 A person authorized to view a retained ticket transcript, independently of having a dashboard account.
 
