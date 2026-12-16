@@ -59,7 +59,7 @@ Rules for parallel agent sessions, ports, and untracked build outputs. See `docs
 
 ### Live E2E verification
 
-Booting a disposable built JAR against ephemeral PostgreSQL and completing first-run admin setup. See `docs/agents/e2e.md`.
+Booting a disposable built JAR against ephemeral PostgreSQL and driving both dashboards. See `.agents/skills/verify-discord-bot/SKILL.md`.
 
 ### Local scratch notes
 
