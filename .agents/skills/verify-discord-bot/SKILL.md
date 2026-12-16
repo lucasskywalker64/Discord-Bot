@@ -31,7 +31,7 @@ until docker exec "$PG_CID" pg_isready -U discord_e2e -d discord_bot_e2e >/dev/n
 3. Boot the packaged JAR on isolated public (`18080`) and private admin (`18081`) listeners, recording `APP_PID`:
 
 ```bash
-JAR=$(ls target/DiscordBot-*.jar | head -n 1)
+JAR=$(ls -t target/DiscordBot-*.jar | head -n 1)
 SERVER_ADDRESS=127.0.0.1 \
 SERVER_PORT=18080 \
 INSTALLATION_ADMIN_ADDRESS=127.0.0.1 \
@@ -41,7 +41,12 @@ SPRING_DATASOURCE_USERNAME=discord_e2e \
 SPRING_DATASOURCE_PASSWORD=discord_e2e \
 java -jar "$JAR" > /tmp/discord-bot-e2e.log 2>&1 &
 APP_PID=$!
-until curl -sf http://127.0.0.1:18080/actuator/health/readiness | grep -q '"UP"'; do sleep 0.5; done
+for ((i = 0; i < 120; i++)); do
+  curl -sf http://127.0.0.1:18080/actuator/health/readiness | grep -q '"UP"' && break
+  kill -0 "$APP_PID" 2>/dev/null || { tail -n 50 /tmp/discord-bot-e2e.log; docker rm -f "$PG_CID" >/dev/null 2>&1 || true; exit 1; }
+  sleep 0.5
+done
+curl -sf http://127.0.0.1:18080/actuator/health/readiness | grep -q '"UP"' || { tail -n 50 /tmp/discord-bot-e2e.log; kill "$APP_PID" 2>/dev/null || true; docker rm -f "$PG_CID" >/dev/null 2>&1 || true; exit 1; }
 ```
 
 4. Complete first-run local administrator setup (username: 3-64 `[A-Za-z0-9._-]`, password: 12-256 chars):
