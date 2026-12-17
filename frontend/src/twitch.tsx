@@ -3,6 +3,7 @@ import { Panel } from "./dashboard";
 
 type Capability = { id: string; label: string; ready: boolean };
 type Identity = { userId: string; login: string };
+type Cancellation = { operation: string; reason: string; occurredAt: string };
 type Link = {
   bindingId: string;
   userId: string;
@@ -19,6 +20,7 @@ type Overview = {
   current: Link | null;
   pending: Link | null;
   hasPendingConfirmation: boolean;
+  lastCancellation: Cancellation | null;
 };
 type PendingConfirmation = {
   confirmation: string;
@@ -70,6 +72,20 @@ function problemText(problem: string | null) {
   }
 }
 
+function cancellationText(cancellation: Cancellation) {
+  const action = cancellation.operation === "REPLACE" ? "Twitch streamer replacement" : "Twitch streamer connection";
+  switch (cancellation.reason) {
+    case "OWNERSHIP_LOST":
+      return `Your ${action} was cancelled because your account no longer owns the enrolled Discord guild.`;
+    case "BOT_ABSENT":
+      return `Your ${action} was cancelled because the bot is not installed in the enrolled Discord guild.`;
+    case "EXPIRED":
+      return `Your pending ${action} expired after 24 hours without progress.`;
+    default:
+      return `Your ${action} was cancelled.`;
+  }
+}
+
 function stateBadge(link: Link): { label: string; className: string } {
   if (link.state === "DEACTIVATING") return { label: "Disconnecting", className: "configured" };
   if (link.state === "PENDING_ACTIVATION") return { label: "Waiting to activate", className: "configured" };
@@ -108,6 +124,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
 }) {
   const [overview, setOverview] = useState<Overview>();
   const [confirmation, setConfirmation] = useState<PendingConfirmation>();
+  const [pendingLoadError, setPendingLoadError] = useState("");
   const [confirmingDetach, setConfirmingDetach] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(() => (initialOutcome && initialOutcome !== "confirm"
@@ -128,6 +145,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
     let active = true;
     async function load() {
       setConfirmingDetach(false);
+      setPendingLoadError("");
       try {
         const response = await fetch("/dashboard/api/twitch");
         if (!active) return;
@@ -144,19 +162,30 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
           clearOutcomeRef.current?.();
         }
 
-        if (data.hasPendingConfirmation || (outcomeOnMount === "confirm" && reloadTick === 0)) {
-          initialOutcomeRef.current = null;
-          const pendingResponse = await fetch("/dashboard/api/twitch/pending-confirmation");
-          if (!active) return;
-          if (pendingResponse.ok) {
-            setConfirmation(await pendingResponse.json() as PendingConfirmation);
-          } else {
-            setConfirmation(undefined);
-            if (outcomeOnMount === "confirm" && reloadTick === 0) {
-              setError(outcomeMessages.get("expired")!);
-              clearTwitchQuery();
-              clearOutcomeRef.current?.();
+        if (data.hasPendingConfirmation || outcomeOnMount === "confirm") {
+          try {
+            const pendingResponse = await fetch("/dashboard/api/twitch/pending-confirmation");
+            if (!active) return;
+            if (pendingResponse.status === 401) return location.reload();
+            if (pendingResponse.ok) {
+              initialOutcomeRef.current = null;
+              setConfirmation(await pendingResponse.json() as PendingConfirmation);
+            } else if (pendingResponse.status === 410) {
+              initialOutcomeRef.current = null;
+              setConfirmation(undefined);
+              if (outcomeOnMount === "confirm") {
+                setError(outcomeMessages.get("expired")!);
+                clearTwitchQuery();
+                clearOutcomeRef.current?.();
+              }
+            } else {
+              setConfirmation(undefined);
+              setPendingLoadError("The staged Twitch confirmation could not be loaded right now. Try again.");
             }
+          } catch {
+            if (!active) return;
+            setConfirmation(undefined);
+            setPendingLoadError("The staged Twitch confirmation could not be loaded right now. Try again.");
           }
         } else {
           setConfirmation(undefined);
@@ -217,6 +246,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
 
   async function confirmStaged() {
     if (!confirmation) return;
+    const purpose = confirmation.purpose;
     await runAction(async () => {
       const response = await fetch("/dashboard/api/twitch/confirm", {
         method: "POST",
@@ -234,16 +264,25 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
         setReloadTick(v => v + 1);
         return;
       }
-      setOverview(await response.json() as Overview);
+      const updated = await response.json() as Overview;
+      setOverview(updated);
       setConfirmation(undefined);
       setConfirmingDetach(false);
       clearTwitchQuery();
       onClearOutcome?.();
-      setNotice(confirmation.purpose === "REAUTHORIZE"
-        ? "Twitch authorization refreshed."
-        : confirmation.purpose === "REPLACE"
-          ? "Primary Twitch streamer replacement confirmed."
-          : "Primary Twitch streamer connected.");
+      if (purpose === "REAUTHORIZE") {
+        setNotice("Twitch authorization refreshed.");
+      } else if (purpose === "REPLACE") {
+        if (updated.current?.state === "ACTIVE" && !updated.pending) {
+          setNotice("Primary Twitch streamer replaced.");
+        } else if (updated.pending) {
+          setNotice("Primary Twitch streamer replacement confirmed. Waiting to finish switching.");
+        }
+      } else if (updated.current?.state === "ACTIVE") {
+        setNotice("Primary Twitch streamer connected.");
+      } else if (updated.pending) {
+        setNotice("Primary Twitch streamer connection confirmed. Waiting to finish activation.");
+      }
     }, "Could not confirm the Twitch change. Try again.");
   }
 
@@ -267,11 +306,12 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
     }, "Could not discard the staged Twitch change. Try again.");
   }
 
-  async function postOverview(path: string, successNotice: string) {
+  async function postOverview(path: string, successNotice: string, params?: Record<string, string>) {
     await runAction(async () => {
       const response = await fetch(`/dashboard/api/twitch/${path}`, {
         method: "POST",
         headers: { "X-CSRF-TOKEN": csrf },
+        body: params ? new URLSearchParams(params) : undefined,
       });
       if (response.status === 401) return location.reload();
       if (!response.ok) {
@@ -291,7 +331,10 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
     return <Panel title="Primary Twitch streamer">
       {error ? <>
         <p role="alert" className="form-error">{error}</p>
-        <button className="secondary" type="button" onClick={() => setReloadTick(v => v + 1)}>Try again</button>
+        <button className="secondary" type="button" onClick={() => {
+          setError("");
+          setReloadTick(v => v + 1);
+        }}>Try again</button>
       </> : <p role="status">Loading Twitch connection…</p>}
     </Panel>;
   }
@@ -302,6 +345,18 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
 
   return <>
     {error && <p role="alert" className="form-error">{error}</p>}
+    {pendingLoadError && <div role="alert" className="form-error">
+      <p>{pendingLoadError}</p>
+      <div className="form-actions">
+        <button className="secondary" type="button" onClick={() => {
+          setPendingLoadError("");
+          setReloadTick(v => v + 1);
+        }}>Try again</button>
+      </div>
+    </div>}
+    {overview.lastCancellation && !current && !pending && (
+      <p role="alert" className="form-error">{cancellationText(overview.lastCancellation)}</p>
+    )}
     {notice && <p role="status" className="saved">{notice}</p>}
 
     {confirmation && <Panel title={confirmTitle(confirmation.purpose)}
@@ -382,7 +437,8 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
             </button>
           ) : <>
             <button className="primary" type="button" disabled={busy}
-              onClick={() => void postOverview("detach", "Primary Twitch streamer detached locally.")}>
+              onClick={() => void postOverview("detach", "Primary Twitch streamer detached locally.",
+                { bindingId: current.bindingId })}>
               Confirm detach
             </button>
             <button className="secondary" type="button" disabled={busy} onClick={() => setConfirmingDetach(false)}>

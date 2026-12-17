@@ -28,11 +28,13 @@ public class TwitchDashboardOAuth {
     static final Duration ATTEMPT_LIFETIME = Duration.ofMinutes(5);
     static final int MAX_ATTEMPTS = 10_000;
     static final int MAX_ATTEMPTS_PER_BROWSER = 4;
+    static final int MAX_ATTEMPTS_PER_ACCOUNT = 4;
 
     private final InstallationConfigurationService installation;
     private final TwitchOAuthClient twitch;
     private final Clock clock;
-    private final Map<String, Attempt> attempts = new LinkedHashMap<>();
+    private final Map<String, Attempt> userAttempts = new LinkedHashMap<>();
+    private final Map<String, Attempt> adminTestAttempts = new LinkedHashMap<>();
     private final Map<String, Proof> proofs = new HashMap<>();
     private final Map<String, AdminTest> launches = new HashMap<>();
 
@@ -67,11 +69,12 @@ public class TwitchDashboardOAuth {
         if (state == null || browser == null) {
             return null;
         }
-        var attempt = attempts.get(state);
+        var pool = state.startsWith(TEST_STATE_PREFIX) ? adminTestAttempts : userAttempts;
+        var attempt = pool.get(state);
         if (attempt == null || !Objects.equals(attempt.browser(), browser)) {
             return null;
         }
-        attempts.remove(state);
+        pool.remove(state);
         return clock.instant().isBefore(attempt.expiresAt()) ? attempt : null;
     }
 
@@ -201,24 +204,30 @@ public class TwitchDashboardOAuth {
     private synchronized URI registerAttempt(TwitchOAuthSettings settings, String browser, Intent intent,
                                              Instant expiresAt, List<String> scopes) {
         var now = clock.instant();
-        attempts.values().removeIf(attempt -> !now.isBefore(attempt.expiresAt()));
-        evictExcessForBrowser(attempts, browser);
-        if (attempts.size() >= MAX_ATTEMPTS) {
+        boolean isAdminTest = intent.purpose() == Purpose.ADMIN_TEST;
+        var pool = isAdminTest ? adminTestAttempts : userAttempts;
+        pool.values().removeIf(attempt -> !now.isBefore(attempt.expiresAt()));
+        evictExcess(pool, attempt -> attempt.browser().equals(browser), MAX_ATTEMPTS_PER_BROWSER);
+        if (!isAdminTest && intent.accountId() != null) {
+            UUID accountId = intent.accountId();
+            evictExcess(pool, attempt -> accountId.equals(attempt.intent().accountId()), MAX_ATTEMPTS_PER_ACCOUNT);
+        }
+        if (pool.size() >= MAX_ATTEMPTS) {
             throw new AttemptsFull();
         }
-        String state = (intent.purpose() == Purpose.ADMIN_TEST ? TEST_STATE_PREFIX : "") + DashboardTokens.create();
-        attempts.put(state, new Attempt(browser, settings.revision(), intent, expiresAt));
+        String state = (isAdminTest ? TEST_STATE_PREFIX : "") + DashboardTokens.create();
+        pool.put(state, new Attempt(browser, settings.revision(), intent, expiresAt));
         return twitch.authorization(settings, state, scopes, true);
     }
 
-    private static void evictExcessForBrowser(Map<String, Attempt> pool, String browser) {
-        long count = pool.values().stream().filter(attempt -> attempt.browser().equals(browser)).count();
-        if (count < MAX_ATTEMPTS_PER_BROWSER) {
+    private static void evictExcess(Map<String, Attempt> pool, Predicate<Attempt> matcher, int limit) {
+        long count = pool.values().stream().filter(matcher).count();
+        if (count < limit) {
             return;
         }
         var entries = pool.entrySet().iterator();
-        while (entries.hasNext() && count >= MAX_ATTEMPTS_PER_BROWSER) {
-            if (entries.next().getValue().browser().equals(browser)) {
+        while (entries.hasNext() && count >= limit) {
+            if (matcher.test(entries.next().getValue())) {
                 entries.remove();
                 count--;
             }

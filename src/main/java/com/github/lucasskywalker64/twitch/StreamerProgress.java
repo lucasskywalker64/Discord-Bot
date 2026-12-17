@@ -83,6 +83,14 @@ public class StreamerProgress {
         }
     }
 
+    void safeAdvance(UUID accountId) {
+        try {
+            tryAdvance(accountId);
+        } catch (RuntimeException failure) {
+            log.warn("streamer_immediate_progress_deferred accountId={}", accountId, failure);
+        }
+    }
+
     StreamerLinks.ActionOutcome abandonPending(TwitchActor actor) {
         var lock = accountLocks.computeIfAbsent(actor.accountId(), _ -> new ReentrantLock());
         lock.lock();
@@ -92,24 +100,17 @@ public class StreamerProgress {
                     return AbandonResult.STALE_SESSION;
                 }
                 var pending = db.query("""
-                        SELECT binding_id, twitch_user_id, grant_id, state
+                        SELECT binding_id, twitch_user_id, grant_id, state, operation
                         FROM streamer_link
                         WHERE account_id = ? AND state IN ('PENDING_ACTIVATION', 'ACTIVATING')
                         FOR UPDATE
                         """, (rs, _) -> new PendingRow(
-                        rs.getObject(1, UUID.class), rs.getString(2),
-                        rs.getObject(3, UUID.class), LinkState.valueOf(rs.getString(4))),
+                        rs.getObject(1, UUID.class), rs.getString(2), rs.getObject(3, UUID.class),
+                        LinkState.valueOf(rs.getString(4)), rs.getString(5)),
                         actor.accountId()).stream().findFirst().orElse(null);
                 if (pending == null) {
                     return AbandonResult.NOT_FOUND;
                 }
-                boolean hasCurrent = Boolean.TRUE.equals(db.queryForObject("""
-                        SELECT EXISTS (
-                            SELECT 1 FROM streamer_link
-                            WHERE account_id = ? AND state IN ('ACTIVE', 'DEACTIVATING')
-                        )
-                        """, Boolean.class, actor.accountId()));
-                String action = hasCurrent ? "REPLACE" : "LINK";
                 if (pending.state() == LinkState.ACTIVATING) {
                     var now = Timestamp.from(clock.instant());
                     db.update("""
@@ -120,7 +121,7 @@ public class StreamerProgress {
                             """, now, pending.bindingId());
                     TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
                             actor.accountId(), actor.discordId(), pending.twitchUserId(), null,
-                            pending.bindingId(), action, "ABANDONED"));
+                            pending.bindingId(), pending.operation(), "ABANDONED"));
                     return AbandonResult.NEEDS_TEARDOWN;
                 }
                 db.update("DELETE FROM streamer_link WHERE binding_id = ? AND state = 'PENDING_ACTIVATION'",
@@ -128,11 +129,15 @@ public class StreamerProgress {
                 grants.deleteIfUnused(pending.grantId());
                 TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
                         actor.accountId(), actor.discordId(), pending.twitchUserId(), null,
-                        pending.bindingId(), action, "ABANDONED"));
+                        pending.bindingId(), pending.operation(), "ABANDONED"));
                 return AbandonResult.DONE;
             }));
             if (result == AbandonResult.NEEDS_TEARDOWN) {
-                advanceLocked(actor.accountId());
+                try {
+                    advanceLocked(actor.accountId());
+                } catch (RuntimeException failure) {
+                    log.warn("streamer_abandon_teardown_deferred accountId={}", actor.accountId(), failure);
+                }
             }
             return switch (result) {
                 case DONE, NEEDS_TEARDOWN -> StreamerLinks.ActionOutcome.OK;
@@ -204,13 +209,6 @@ public class StreamerProgress {
             if (account.isEmpty()) {
                 return;
             }
-            boolean hasCurrent = Boolean.TRUE.equals(db.queryForObject("""
-                    SELECT EXISTS (
-                        SELECT 1 FROM streamer_link
-                        WHERE account_id = ? AND state IN ('ACTIVE', 'DEACTIVATING')
-                    )
-                    """, Boolean.class, pending.accountId()));
-            String action = hasCurrent ? "REPLACE" : "LINK";
             if (pending.state() == LinkState.ACTIVATING) {
                 var now = Timestamp.from(clock.instant());
                 int updated = db.update("""
@@ -222,7 +220,7 @@ public class StreamerProgress {
                 if (updated == 1) {
                     TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
                             pending.accountId(), account.get().discordId(), pending.twitchUserId(), null,
-                            pending.bindingId(), action, "EXPIRED"));
+                            pending.bindingId(), pending.operation(), "EXPIRED"));
                 }
                 return;
             }
@@ -233,7 +231,7 @@ public class StreamerProgress {
                 grants.deleteIfUnused(pending.grantId());
                 TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
                         pending.accountId(), account.get().discordId(), pending.twitchUserId(), null,
-                        pending.bindingId(), action, "EXPIRED"));
+                        pending.bindingId(), pending.operation(), "EXPIRED"));
             }
         });
     }
@@ -280,23 +278,18 @@ public class StreamerProgress {
             return false;
         }
         var activeGuild = context.activeGuild();
-        if (activeGuild != null) {
-            var lookup = guildDirectory.inspect(activeGuild.guildId(), activeGuild.applicationId());
-            switch (lookup) {
-                case GuildDirectory.LookupResult.Unavailable _ -> {
-                    recordFailure(pending, "DISCORD_UNAVAILABLE");
-                    return false;
-                }
-                case GuildDirectory.LookupResult.Absent _ -> {
-                    cancelPending(pending, activeGuild, "BOT_ABSENT");
-                    return false;
-                }
-                case GuildDirectory.LookupResult.Present(var guild) -> {
-                    if (!guild.ownerId().equals(context.discordId())) {
-                        cancelPending(pending, activeGuild, "OWNERSHIP_LOST");
-                        return false;
-                    }
-                }
+        var check = verifyActiveGuild(context);
+        switch (check) {
+            case GuildCheck.Unavailable _ -> {
+                recordFailure(pending, "DISCORD_UNAVAILABLE");
+                return false;
+            }
+            case GuildCheck.Denied(var outcome) -> {
+                cancelPending(pending, Objects.requireNonNull(activeGuild), outcome);
+                return false;
+            }
+            case GuildCheck.Allowed _ -> {
+                // Continue to promotion below.
             }
         }
         return Boolean.TRUE.equals(writeTx.execute(_ -> {
@@ -345,12 +338,58 @@ public class StreamerProgress {
                 grants.deleteIfUnused(pending.grantId());
                 TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
                         pending.accountId(), account.get().discordId(), pending.twitchUserId(), null,
-                        pending.bindingId(), "REPLACE", outcome));
+                        pending.bindingId(), pending.operation(), outcome));
             }
         });
     }
 
+    private boolean cancelActivating(LinkRow activating, ActiveGuild checkedGuild, String outcome) {
+        return Boolean.TRUE.equals(writeTx.execute(_ -> {
+            var account = lockAccount(activating.accountId());
+            if (account.isEmpty()) {
+                return false;
+            }
+            var currentGuild = findActiveGuild(activating.accountId()).orElse(null);
+            if (!Objects.equals(checkedGuild, currentGuild)) {
+                return true;
+            }
+            var now = Timestamp.from(clock.instant());
+            int updated = db.update("""
+                    UPDATE streamer_link
+                    SET state = 'DEACTIVATING', deadline = NULL, retry_at = NULL,
+                        failures = 0, problem = NULL, updated_at = ?
+                    WHERE binding_id = ? AND state = 'ACTIVATING'
+                    """, now, activating.bindingId());
+            if (updated == 1) {
+                TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                        activating.accountId(), account.get().discordId(), activating.twitchUserId(), null,
+                        activating.bindingId(), activating.operation(), outcome));
+                return true;
+            }
+            return false;
+        }));
+    }
+
     private boolean activate(LinkRow activating) {
+        // Recheck active guild authority on every activation attempt (including after restart or retry).
+        var context = readTx.execute(_ -> readPromotionContext(activating.accountId()));
+        if (context == null) {
+            return false;
+        }
+        var activeGuild = context.activeGuild();
+        var check = verifyActiveGuild(context);
+        switch (check) {
+            case GuildCheck.Unavailable _ -> {
+                recordFailure(activating, "DISCORD_UNAVAILABLE");
+                return false;
+            }
+            case GuildCheck.Denied(var outcome) -> {
+                return cancelActivating(activating, Objects.requireNonNull(activeGuild), outcome);
+            }
+            case GuildCheck.Allowed _ -> {
+                // Authority confirmed; continue to lifecycle hooks.
+            }
+        }
         var binding = activating.toBinding();
         try {
             for (var hook : hooks) {
@@ -383,6 +422,20 @@ public class StreamerProgress {
         }));
     }
 
+    private GuildCheck verifyActiveGuild(PromotionContext context) {
+        var activeGuild = context.activeGuild();
+        if (activeGuild == null) {
+            return new GuildCheck.Allowed();
+        }
+        return switch (guildDirectory.inspect(activeGuild.guildId(), activeGuild.applicationId())) {
+            case GuildDirectory.LookupResult.Unavailable _ -> new GuildCheck.Unavailable();
+            case GuildDirectory.LookupResult.Absent _ -> new GuildCheck.Denied("BOT_ABSENT");
+            case GuildDirectory.LookupResult.Present(var guild) -> guild.ownerId().equals(context.discordId())
+                    ? new GuildCheck.Allowed()
+                    : new GuildCheck.Denied("OWNERSHIP_LOST");
+        };
+    }
+
     private void recordFailure(LinkRow link, String reason) {
         long delaySeconds = Math.min(MAX_BACKOFF_SECONDS, 2L << Math.min(link.failures(), MAX_BACKOFF_SHIFT));
         var now = clock.instant();
@@ -397,7 +450,7 @@ public class StreamerProgress {
     private List<LinkRow> loadLinks(UUID accountId) {
         return db.query("""
                 SELECT l.binding_id, l.account_id, l.twitch_user_id, i.login, l.grant_id,
-                       l.state, l.deadline, l.retry_at, l.failures
+                       l.state, l.operation, l.deadline, l.retry_at, l.failures
                 FROM streamer_link l
                 JOIN twitch_identity i ON i.twitch_user_id = l.twitch_user_id
                 WHERE l.account_id = ?
@@ -408,9 +461,10 @@ public class StreamerProgress {
                 rs.getString(4),
                 rs.getObject(5, UUID.class),
                 LinkState.valueOf(rs.getString(6)),
-                rs.getTimestamp(7) == null ? null : rs.getTimestamp(7).toInstant(),
+                rs.getString(7),
                 rs.getTimestamp(8) == null ? null : rs.getTimestamp(8).toInstant(),
-                rs.getInt(9)), accountId);
+                rs.getTimestamp(9) == null ? null : rs.getTimestamp(9).toInstant(),
+                rs.getInt(10)), accountId);
     }
 
     private Optional<AccountRow> lockAccount(UUID accountId) {
@@ -454,20 +508,26 @@ public class StreamerProgress {
 
     private enum AbandonResult { DONE, NEEDS_TEARDOWN, NOT_FOUND, STALE_SESSION }
 
+    private sealed interface GuildCheck {
+        record Allowed() implements GuildCheck {}
+        record Unavailable() implements GuildCheck {}
+        record Denied(String outcome) implements GuildCheck {}
+    }
+
     record ActiveGuild(String guildId, @Nullable String applicationId) {
     }
 
     private record AccountRow(UUID id, String discordId) {
     }
 
-    private record PendingRow(UUID bindingId, String twitchUserId, UUID grantId, LinkState state) {
+    private record PendingRow(UUID bindingId, String twitchUserId, UUID grantId, LinkState state, String operation) {
     }
 
     private record PromotionContext(String discordId, @Nullable ActiveGuild activeGuild) {
     }
 
     private record LinkRow(UUID bindingId, UUID accountId, String twitchUserId, String twitchLogin, UUID grantId,
-                           LinkState state, @Nullable Instant deadline,
+                           LinkState state, String operation, @Nullable Instant deadline,
                            @Nullable Instant retryAt, int failures) {
         StreamerBinding toBinding() {
             return new StreamerBinding(bindingId, accountId, twitchUserId, twitchLogin, grantId);

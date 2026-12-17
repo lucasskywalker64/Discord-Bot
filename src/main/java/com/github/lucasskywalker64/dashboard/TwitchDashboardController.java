@@ -7,6 +7,7 @@ import com.github.lucasskywalker64.installation.InstallationConfigurationService
 import com.github.lucasskywalker64.installation.OAuthCallbackUrls;
 import com.github.lucasskywalker64.twitch.StreamerLinks;
 import com.github.lucasskywalker64.twitch.StreamerLinks.ActionOutcome;
+import com.github.lucasskywalker64.twitch.StreamerLinks.CancellationView;
 import com.github.lucasskywalker64.twitch.StreamerLinks.CapabilityView;
 import com.github.lucasskywalker64.twitch.StreamerLinks.CommitOutcome;
 import com.github.lucasskywalker64.twitch.StreamerLinks.IdentityView;
@@ -39,6 +40,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.UUID;
 
 import static com.github.lucasskywalker64.dashboard.DashboardWeb.redirect;
 
@@ -168,8 +170,10 @@ class TwitchDashboardController {
         var capabilities = Arrays.stream(TwitchCapability.values())
                 .map(cap -> new CapabilityView(cap.name(), cap.label(), cap.isSatisfiedBy(proposed.scopes())))
                 .toList();
+        var current = proof.current() == null ? null
+                : new StagedIdentity(proof.current().userId(), proof.current().login());
         return ResponseEntity.ok(new PendingConfirmationView(proof.confirmation(), proof.purpose().name(),
-                proof.current(), new IdentityView(proposed.userId(), proposed.login()), capabilities));
+                current, new StagedIdentity(proposed.userId(), proposed.login()), capabilities));
     }
 
     @PostMapping("/dashboard/api/twitch/confirm")
@@ -184,13 +188,17 @@ class TwitchDashboardController {
         }
         var actor = actor(principal);
         CommitOutcome outcome = switch (proof.purpose()) {
-            case LINK -> streamerLinks.commitFirstLink(actor, proof.proposed());
-            case REAUTHORIZE -> streamerLinks.commitReauthorize(actor, proof.proposed());
-            case REPLACE -> streamerLinks.commitReplacement(actor, proof.proposed());
+            case LINK -> streamerLinks.commitFirstLink(actor, proof.proposed(), proof.revision());
+            case REAUTHORIZE -> streamerLinks.commitReauthorize(actor, proof.proposed(),
+                    Objects.requireNonNull(proof.current()).bindingId(), proof.revision());
+            case REPLACE -> streamerLinks.commitReplacement(actor, proof.proposed(),
+                    Objects.requireNonNull(proof.current()).bindingId(), proof.revision());
             case ADMIN_TEST -> throw new IllegalStateException("Unexpected admin test proof");
         };
         return switch (outcome) {
             case CommitOutcome.Succeeded _ -> ResponseEntity.ok(buildOverview(principal, browser));
+            case CommitOutcome.SettingsChanged _ -> ResponseEntity.status(HttpStatus.GONE)
+                    .body(new ErrorBody("expired", "Twitch installation settings changed. Start again."));
             case CommitOutcome.Occupied _ -> ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(new ErrorBody("occupied",
                             "That Twitch account is already linked to another dashboard account."));
@@ -213,8 +221,9 @@ class TwitchDashboardController {
     }
 
     @PostMapping("/dashboard/api/twitch/detach")
-    ResponseEntity<?> detach(@AuthenticationPrincipal Principal principal, HttpServletRequest request) {
-        return respondAction(principal, request, streamerLinks.detach(actor(principal)),
+    ResponseEntity<?> detach(@AuthenticationPrincipal Principal principal,
+                             @RequestParam UUID bindingId, HttpServletRequest request) {
+        return respondAction(principal, request, streamerLinks.detach(actor(principal), bindingId),
                 "No active Twitch streamer is linked.");
     }
 
@@ -243,7 +252,7 @@ class TwitchDashboardController {
                 && proof.accountId().equals(principal.accountId())
                 && oauth.settings(proof.revision()) != null;
         return new TwitchView(overview.twitchAvailable(), overview.current(), overview.pending(),
-                hasPendingConfirmation);
+                hasPendingConfirmation, overview.lastCancellation());
     }
 
     private ResponseEntity<Void> completeAccountCallback(Attempt attempt, Principal principal,
@@ -358,6 +367,8 @@ class TwitchDashboardController {
                     principal, DashboardWeb.cookie(request, DashboardWeb.TWITCH_OAUTH_COOKIE)));
             case STALE_SESSION -> ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(new ErrorBody("stale_session", "Your session expired. Sign in again."));
+            case CONFLICT -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("link_changed", "Your Twitch streamer link changed. Reload and try again."));
             case NOT_FOUND -> ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(new ErrorBody("not_found", notFoundMessage));
         };
@@ -411,12 +422,16 @@ class TwitchDashboardController {
         OCCUPIED, ALREADY_LINKED, DEACTIVATING, NOT_OWNER, BOT_ABSENT, DISCORD_UNAVAILABLE
     }
 
-    record TwitchView(boolean twitchAvailable, @Nullable LinkView current,
-                      @Nullable LinkView pending, boolean hasPendingConfirmation) {
+    record StagedIdentity(String userId, String login) {
     }
 
-    record PendingConfirmationView(String confirmation, String purpose, @Nullable IdentityView current,
-                                   IdentityView proposed, List<CapabilityView> capabilities) {
+    record TwitchView(boolean twitchAvailable, @Nullable LinkView current,
+                      @Nullable LinkView pending, boolean hasPendingConfirmation,
+                      @Nullable CancellationView lastCancellation) {
+    }
+
+    record PendingConfirmationView(String confirmation, String purpose, @Nullable StagedIdentity current,
+                                   StagedIdentity proposed, List<CapabilityView> capabilities) {
     }
 
     record ErrorBody(String code, String message) {

@@ -235,17 +235,42 @@ class TwitchPrimaryLinkingHttpTest {
             String confirmB = JSON.readTree(userB.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).body())
                     .path("confirmation").asText();
 
-            var responseA = userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
-                    Map.of("confirmation", confirmA));
-            var responseB = userB.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
-                    Map.of("confirmation", confirmB));
+            // Release both confirmations concurrently and verify exactly one wins (200) and one conflicts (409).
+            var pool = Executors.newFixedThreadPool(2);
+            HttpResponse<String> responseA;
+            HttpResponse<String> responseB;
+            try {
+                var ready = new CountDownLatch(2);
+                var go = new CountDownLatch(1);
+                var futureA = pool.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    return userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
+                            Map.of("confirmation", confirmA));
+                });
+                var futureB = pool.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    return userB.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
+                            Map.of("confirmation", confirmB));
+                });
+                ready.await();
+                go.countDown();
+                responseA = futureA.get();
+                responseB = futureB.get();
+            } finally {
+                pool.shutdownNow();
+            }
 
-            assertEquals(200, responseA.statusCode());
-            assertEquals(409, responseB.statusCode());
-            assertEquals("occupied", JSON.readTree(responseB.body()).path("code").asText());
-            assertEquals("5001", JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body())
+            List<Integer> statuses = List.of(responseA.statusCode(), responseB.statusCode()).stream().sorted().toList();
+            assertEquals(List.of(200, 409), statuses);
+            var loser = responseA.statusCode() == 409 ? responseA : responseB;
+            assertEquals("occupied", JSON.readTree(loser.body()).path("code").asText());
+            var winnerUser = responseA.statusCode() == 200 ? userA : userB;
+            var loserUser = responseA.statusCode() == 200 ? userB : userA;
+            assertEquals("5001", JSON.readTree(winnerUser.get(app.publicUri("/dashboard/api/twitch")).body())
                     .path("current").path("userId").asText());
-            assertTrue(JSON.readTree(userB.get(app.publicUri("/dashboard/api/twitch")).body())
+            assertTrue(JSON.readTree(loserUser.get(app.publicUri("/dashboard/api/twitch")).body())
                     .path("current").isNull());
         }
     }
@@ -368,6 +393,53 @@ class TwitchPrimaryLinkingHttpTest {
             assertEquals(List.of("deactivate:5005"), lifecycleHook.events);
             assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM twitch_grant WHERE twitch_user_id = '5005'", Integer.class));
             lifecycleHook.failActivate.set(false);
+
+            // Stale replacement confirmation from another session is rejected when the active binding changed.
+            providers.registerTwitchCode("code-5006", "access-5006", "refresh-5006", 14400,
+                    TWITCH_CLIENT_ID, "5006", "streamer_six", ALL_SCOPES);
+            providers.registerTwitchCode("code-5007", "access-5007", "refresh-5007", 14400,
+                    TWITCH_CLIENT_ID, "5007", "streamer_seven", ALL_SCOPES);
+            providers.registerTwitchCode("code-5008", "access-5008", "refresh-5008", 14400,
+                    TWITCH_CLIENT_ID, "5008", "streamer_eight", ALL_SCOPES);
+            UUID bindingSix = linkAndConfirm(app, userA, "link", "code-5006");
+            var userASecondSession = signIn(app, "101");
+            String staleReplaceAuth = startTwitchFlow(app, userA, "replace");
+            assertTrue(location(userA.get(app.publicUri(twitchCallback(staleReplaceAuth, "code-5007")))).contains("twitch=confirm"));
+            String staleReplaceConfirm = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).body())
+                    .path("confirmation").asText();
+
+            // Second session completes 5006 -> 5008 first.
+            UUID bindingEight = linkAndConfirm(app, userASecondSession, "replace", "code-5008");
+            assertNotEquals(bindingSix, bindingEight);
+
+            // First session's stale replacement and stale detach targeting bindingSix must both return 409 without touching 5008.
+            var staleConfirmResp = userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
+                    Map.of("confirmation", staleReplaceConfirm));
+            assertEquals(409, staleConfirmResp.statusCode());
+            assertEquals("link_changed", JSON.readTree(staleConfirmResp.body()).path("code").asText());
+            var staleDetachResp = userA.postForm(app.publicUri("/dashboard/api/twitch/detach"),
+                    Map.of("bindingId", bindingSix.toString()));
+            assertEquals(409, staleDetachResp.statusCode());
+            assertEquals("link_changed", JSON.readTree(staleDetachResp.body()).path("code").asText());
+            assertEquals("5008", JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body())
+                    .path("current").path("userId").asText());
+
+            // Savepoint test: an external FK referencing twitch_grant preserves the grant without aborting the detach transaction.
+            UUID grantEight = db.queryForObject("SELECT grant_id FROM streamer_link WHERE binding_id = ?", UUID.class, bindingEight);
+            db.execute("CREATE TABLE test_external_grant_ref (grant_id UUID NOT NULL REFERENCES twitch_grant(id))");
+            try {
+                db.update("INSERT INTO test_external_grant_ref (grant_id) VALUES (?)", grantEight);
+                var detachedWithFk = userASecondSession.postForm(app.publicUri("/dashboard/api/twitch/detach"),
+                        Map.of("bindingId", bindingEight.toString()));
+                assertEquals(200, detachedWithFk.statusCode(), detachedWithFk::body);
+                assertTrue(JSON.readTree(detachedWithFk.body()).path("current").isNull());
+                assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM twitch_grant WHERE id = ?", Integer.class, grantEight));
+                assertEquals(1, db.queryForObject(
+                        "SELECT COUNT(*) FROM twitch_audit WHERE binding_id = ? AND action = 'DEACTIVATE' AND outcome = 'COMPLETE'",
+                        Integer.class, bindingEight));
+            } finally {
+                db.execute("DROP TABLE test_external_grant_ref");
+            }
         }
     }
 
@@ -390,7 +462,7 @@ class TwitchPrimaryLinkingHttpTest {
                     accountId);
 
             // Owner A can link primary Twitch while owning guild 111.
-            linkAndConfirm(app, userA, "link", "code-5001");
+            UUID bindingId = linkAndConfirm(app, userA, "link", "code-5001");
 
             // Ownership transfers to 202 on Discord.
             providers.guildOwners.put("111", "202");
@@ -408,12 +480,38 @@ class TwitchPrimaryLinkingHttpTest {
             linkAndConfirm(app, userA, "reauthorize", "code-5001-reauth");
 
             // Local detach is still allowed after losing guild ownership and deletes unused local grant without Twitch revoke.
-            var detached = userA.postForm(app.publicUri("/dashboard/api/twitch/detach"), Map.of());
+            var detached = userA.postForm(app.publicUri("/dashboard/api/twitch/detach"),
+                    Map.of("bindingId", bindingId.toString()));
             assertEquals(200, detached.statusCode());
             assertTrue(JSON.readTree(detached.body()).path("current").isNull());
             assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM twitch_grant WHERE twitch_user_id = '5001'", Integer.class));
             assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM twitch_identity WHERE twitch_user_id = '5001'", Integer.class));
             assertTrue(providers.twitchRevokeRequests().isEmpty());
+
+            // Resumed ACTIVATING binding rechecks guild ownership: losing ownership routes through DEACTIVATING and reports lastCancellation.
+            providers.guildOwners.put("111", "101");
+            lifecycleHook.failActivate.set(true);
+            String activatingAuth = startTwitchFlow(app, userA, "link");
+            assertTrue(location(userA.get(app.publicUri(twitchCallback(activatingAuth, "code-5002")))).contains("twitch=confirm"));
+            String activatingConfirm = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).body())
+                    .path("confirmation").asText();
+            var activatingStart = userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
+                    Map.of("confirmation", activatingConfirm));
+            assertEquals(200, activatingStart.statusCode());
+            assertEquals("ACTIVATING", JSON.readTree(activatingStart.body()).path("pending").path("state").asText());
+
+            // Guild ownership transfers before retry succeeds.
+            providers.guildOwners.put("111", "202");
+            lifecycleHook.failActivate.set(false);
+            lifecycleHook.events.clear();
+            var resumedAfterTransfer = userA.postForm(app.publicUri("/dashboard/api/twitch/retry"), Map.of());
+            assertEquals(200, resumedAfterTransfer.statusCode());
+            var cancelledJson = JSON.readTree(resumedAfterTransfer.body());
+            assertTrue(cancelledJson.path("current").isNull());
+            assertTrue(cancelledJson.path("pending").isNull());
+            assertEquals("LINK", cancelledJson.path("lastCancellation").path("operation").asText());
+            assertEquals("OWNERSHIP_LOST", cancelledJson.path("lastCancellation").path("reason").asText());
+            assertEquals(List.of("deactivate:5002"), lifecycleHook.events);
 
             // Bot absent on active enrolled guild blocks new pairing.
             providers.guildOwners.remove("111");
@@ -467,6 +565,19 @@ class TwitchPrimaryLinkingHttpTest {
                     .filter(req -> req.body().contains("grant_type=refresh_token")).count();
             assertEquals(beforeRefreshes + 1, afterRefreshes);
 
+            // Disabling Twitch and clearing Client ID on a healthy link pauses without falsely flagging CLIENT_CHANGED.
+            var admin = loginAdmin(app);
+            assertEquals(200, admin.postJson(app.adminUri("/admin/api/configuration/twitch"),
+                    Map.of("enabled", false, "clientId", "",
+                            "clientSecret", Map.of("action", "KEEP"))).statusCode());
+            assertInstanceOf(TwitchGrants.TokenResult.Paused.class, grants.accessToken(grantId));
+            var healthyPaused = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body()).path("current");
+            assertEquals("5001", healthyPaused.path("userId").asText());
+            assertFalse(healthyPaused.path("reauthorizationRequired").asBoolean());
+            assertEquals(200, admin.postJson(app.adminUri("/admin/api/configuration/twitch"),
+                    Map.of("enabled", true, "clientId", TWITCH_CLIENT_ID,
+                            "clientSecret", Map.of("action", "KEEP"))).statusCode());
+
             // Scope shrinkage pauses only dependent capability.
             providers.updateTwitchValidation("access-2", TWITCH_CLIENT_ID, "5001", "streamer_one",
                     List.of("channel:read:redemptions", "channel:manage:vips", "moderation:read"), 12000, 200);
@@ -502,15 +613,15 @@ class TwitchPrimaryLinkingHttpTest {
             assertTrue(revokedView.path("reauthorizationRequired").asBoolean());
             assertEquals("REVOKED", revokedView.path("reauthorizationReason").asText());
 
-            // Disabling Twitch pauses without deleting link.
-            var admin = loginAdmin(app);
+            // Disabling Twitch and clearing Client ID pauses without deleting link or falsely flagging CLIENT_CHANGED.
             var disabled = admin.postJson(app.adminUri("/admin/api/configuration/twitch"),
-                    Map.of("enabled", false, "clientId", TWITCH_CLIENT_ID,
+                    Map.of("enabled", false, "clientId", "",
                             "clientSecret", Map.of("action", "KEEP")));
             assertEquals(200, disabled.statusCode());
             assertInstanceOf(TwitchGrants.TokenResult.Paused.class, grants.accessToken(grantId));
-            assertEquals("5001", JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body())
-                    .path("current").path("userId").asText());
+            var pausedView = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body()).path("current");
+            assertEquals("5001", pausedView.path("userId").asText());
+            assertNotEquals("CLIENT_CHANGED", pausedView.path("reauthorizationReason").asText());
 
             // Switching twitch_client_id marks existing grant REAUTHORIZATION_REQUIRED (CLIENT_CHANGED).
             assertEquals(200, admin.postJson(app.adminUri("/admin/api/configuration/twitch"),

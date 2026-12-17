@@ -96,7 +96,7 @@ class TwitchDashboardOAuthTest {
     }
 
     @Test
-    void enforcesGlobalAttemptCapacity() {
+    void enforcesPerAccountCapGlobalCapacityAndAdminTestPoolIsolation() {
         var clock = new MutableClock(Instant.parse("2026-12-17T12:00:00Z"));
         var installation = new InstallationConfigurationService(null, null) {
             @Override
@@ -106,12 +106,31 @@ class TwitchDashboardOAuthTest {
         };
         var client = new TwitchOAuthClient("http://127.0.0.1:1", "https://id.twitch.tv", clock);
         var oauth = new TwitchDashboardOAuth(installation, client, clock);
-        UUID accountId = UUID.randomUUID();
+
+        // One account using fresh cookieless browser tokens is still bounded by MAX_ATTEMPTS_PER_ACCOUNT.
+        UUID singleAccount = UUID.randomUUID();
+        var floodStates = new ArrayList<String>();
+        for (int i = 0; i < TwitchDashboardOAuth.MAX_ATTEMPTS_PER_ACCOUNT + 2; i++) {
+            floodStates.add(parameter(oauth.begin(SETTINGS, "fresh-browser-" + i, Purpose.LINK,
+                    "session-" + i, singleAccount, null), "state"));
+        }
+        assertNull(oauth.take(floodStates.get(0), "fresh-browser-0"));
+        assertNull(oauth.take(floodStates.get(1), "fresh-browser-1"));
+        for (int i = 2; i < floodStates.size(); i++) {
+            assertNotNull(oauth.take(floodStates.get(i), "fresh-browser-" + i));
+        }
+
+        // Filling userAttempts across distinct accounts rejects further user attempts but does not starve admin tests.
         for (int i = 0; i < TwitchDashboardOAuth.MAX_ATTEMPTS; i++) {
-            oauth.begin(SETTINGS, "browser-" + i, Purpose.LINK, "session-" + i, accountId, null);
+            oauth.begin(SETTINGS, "browser-" + i, Purpose.LINK, "session-" + i, UUID.randomUUID(), null);
         }
         assertThrows(AttemptsFull.class,
-                () -> oauth.begin(SETTINGS, "overflow", Purpose.LINK, "session-overflow", accountId, null));
+                () -> oauth.begin(SETTINGS, "overflow", Purpose.LINK, "session-overflow", UUID.randomUUID(), null));
+
+        var adminTest = oauth.startTest(_ -> true);
+        var launched = oauth.launchTest(parameter(adminTest.launchUrl(), "test"), "admin-browser");
+        assertNotNull(launched);
+        assertNotNull(oauth.take(parameter(launched.authorization(), "state"), "admin-browser"));
     }
 
     private static String parameter(URI uri, String name) {

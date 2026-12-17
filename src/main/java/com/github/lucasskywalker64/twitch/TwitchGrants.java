@@ -5,7 +5,7 @@ import com.github.lucasskywalker64.installation.InstallationConfigurationService
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -14,6 +14,8 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
@@ -94,17 +96,32 @@ public class TwitchGrants {
         if (!settings.enabled() || settings.clientId() == null || settings.clientSecret() == null) {
             return;
         }
-        List<UUID> activeGrantIds = readTx.execute(_ -> db.query("""
-                SELECT id FROM twitch_grant
-                WHERE status = 'ACTIVE'
-                ORDER BY last_validated_at ASC NULLS FIRST
-                LIMIT ?
-                """, (rs, _) -> rs.getObject(1, UUID.class), BATCH_LIMIT));
-        if (activeGrantIds == null || activeGrantIds.isEmpty()) {
-            return;
-        }
-        for (UUID grantId : activeGrantIds) {
-            validateGrant(grantId, settings);
+        UUID cursor = null;
+        while (true) {
+            UUID after = cursor;
+            List<UUID> batch = readTx.execute(_ -> after == null
+                    ? db.query("""
+                            SELECT id FROM twitch_grant
+                            WHERE status = 'ACTIVE'
+                            ORDER BY id ASC
+                            LIMIT ?
+                            """, (rs, _) -> rs.getObject(1, UUID.class), BATCH_LIMIT)
+                    : db.query("""
+                            SELECT id FROM twitch_grant
+                            WHERE status = 'ACTIVE' AND id > ?
+                            ORDER BY id ASC
+                            LIMIT ?
+                            """, (rs, _) -> rs.getObject(1, UUID.class), after, BATCH_LIMIT));
+            if (batch == null || batch.isEmpty()) {
+                return;
+            }
+            for (UUID grantId : batch) {
+                validateGrant(grantId, settings);
+            }
+            if (batch.size() < BATCH_LIMIT) {
+                return;
+            }
+            cursor = batch.getLast();
         }
     }
 
@@ -159,16 +176,27 @@ public class TwitchGrants {
                 return false;
             }
         }
-        try {
-            int deleted = db.update("DELETE FROM twitch_grant WHERE id = ?", grantId);
-            if (deleted > 0) {
-                evictLockAfterCommit(grantId);
-                return true;
+        Integer deleted = db.execute((ConnectionCallback<Integer>) connection -> {
+            Savepoint savepoint = connection.setSavepoint();
+            try (var statement = connection.prepareStatement("DELETE FROM twitch_grant WHERE id = ?")) {
+                statement.setObject(1, grantId);
+                int count = statement.executeUpdate();
+                connection.releaseSavepoint(savepoint);
+                return count;
+            } catch (SQLException ex) {
+                if (ex.getSQLState() != null && ex.getSQLState().startsWith("23")) {
+                    connection.rollback(savepoint);
+                    connection.releaseSavepoint(savepoint);
+                    return 0;
+                }
+                throw ex;
             }
-            return false;
-        } catch (DataIntegrityViolationException _) {
-            return false;
+        });
+        if (deleted != null && deleted > 0) {
+            evictLockAfterCommit(grantId);
+            return true;
         }
+        return false;
     }
 
     private void validateGrant(UUID grantId, TwitchOAuthSettings settings) {

@@ -45,6 +45,7 @@ CREATE TABLE streamer_link (
     twitch_user_id VARCHAR(20) NOT NULL REFERENCES twitch_identity(twitch_user_id),
     grant_id UUID NOT NULL REFERENCES twitch_grant(id),
     state VARCHAR(24) NOT NULL CHECK (state IN ('ACTIVE', 'DEACTIVATING', 'PENDING_ACTIVATION', 'ACTIVATING')),
+    operation VARCHAR(16) NOT NULL DEFAULT 'LINK' CHECK (operation IN ('LINK', 'REPLACE')),
     deadline TIMESTAMPTZ,
     retry_at TIMESTAMPTZ,
     failures INT NOT NULL DEFAULT 0,
