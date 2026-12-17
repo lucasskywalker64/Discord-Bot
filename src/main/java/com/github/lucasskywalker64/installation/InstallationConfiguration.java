@@ -61,7 +61,7 @@ public final class InstallationConfiguration {
     }
 
     public record TwitchView(boolean enabled, String clientId, boolean clientSecretConfigured, String callbackUrl,
-                             long oauthRevision, Status status) {
+                             long oauthRevision, Instant oauthVerifiedAt, Status status) {
     }
 
     public record StorageView(boolean enabled, String endpoint, String bucket, String region,

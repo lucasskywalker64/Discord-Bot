@@ -4,6 +4,7 @@ import com.github.lucasskywalker64.installation.OAuthCallbackUrls;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.jspecify.annotations.Nullable;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -38,6 +39,8 @@ class DashboardWeb implements WebMvcConfigurer {
     static final String SESSION_COOKIE = "DISCORD_BOT_DASHBOARD";
     static final String OAUTH_COOKIE = "DISCORD_BOT_DISCORD_OAUTH";
     static final String TEST_COOKIE = "DISCORD_BOT_DISCORD_TEST";
+    static final String TWITCH_OAUTH_COOKIE = "DISCORD_BOT_TWITCH_OAUTH";
+    static final String TWITCH_TEST_COOKIE = "DISCORD_BOT_TWITCH_TEST";
 
     @Override
     public void addViewControllers(ViewControllerRegistry registry) {
@@ -56,7 +59,9 @@ class DashboardWeb implements WebMvcConfigurer {
 
     @Bean
     @Order(2)
-    SecurityFilterChain dashboard(HttpSecurity http, DashboardAccounts accounts, CookieCsrfTokenRepository csrf) {
+    SecurityFilterChain dashboard(HttpSecurity http, DashboardAccounts accounts, CookieCsrfTokenRepository csrf,
+                                  @Value("${dashboard.twitch.authorize-base:https://id.twitch.tv}") String twitchAuthorizeBase) {
+        String twitchOrigin = originOf(twitchAuthorizeBase, "https://id.twitch.tv");
         return http.securityMatcher("/dashboard", "/dashboard/**")
                 // Restoring a dashboard session from its cookie is ordinary request authentication.
                 .sessionManagement(AbstractHttpConfigurer::disable)
@@ -78,11 +83,12 @@ class DashboardWeb implements WebMvcConfigurer {
                         .referrerPolicy(policy -> policy.policy(ReferrerPolicy.NO_REFERRER))
                         .contentSecurityPolicy(csp -> csp.policyDirectives(
                                 "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
-                                        + "form-action 'self' https://discord.com")))
+                                        + "form-action 'self' https://discord.com " + twitchOrigin)))
                 .authorizeHttpRequests(requests -> requests
                         .requestMatchers(HttpMethod.GET, "/dashboard", "/dashboard/", "/dashboard/index.html",
                                 "/dashboard/assets/**", "/dashboard/api/session",
-                                "/dashboard/api/recovery", OAuthCallbackUrls.DISCORD_PATH).permitAll()
+                                "/dashboard/api/recovery", OAuthCallbackUrls.DISCORD_PATH,
+                                OAuthCallbackUrls.TWITCH_PATH).permitAll()
                         .requestMatchers(HttpMethod.POST, "/dashboard/api/sign-in", "/dashboard/api/recover",
                                 "/dashboard/api/confirm-recovery", "/dashboard/api/discard-recovery").permitAll()
                         .anyRequest().hasAuthority(DashboardAccounts.AUTHORITY))
@@ -95,13 +101,31 @@ class DashboardWeb implements WebMvcConfigurer {
     }
 
     static String oauthBrowser(HttpServletRequest request, HttpServletResponse response, String callback) {
-        String browser = cookie(request, OAUTH_COOKIE);
+        return browserCookie(request, response, OAUTH_COOKIE, DiscordDashboardOAuth.ATTEMPT_LIFETIME, callback);
+    }
+
+    static String twitchOauthBrowser(HttpServletRequest request, HttpServletResponse response, String callback) {
+        return browserCookie(request, response, TWITCH_OAUTH_COOKIE, TwitchDashboardOAuth.ATTEMPT_LIFETIME, callback);
+    }
+
+    private static String browserCookie(HttpServletRequest request, HttpServletResponse response, String cookieName,
+                                        Duration lifetime, String callback) {
+        String browser = cookie(request, cookieName);
         if (browser == null || !DashboardTokens.valid(browser)) {
             browser = DashboardTokens.create();
         }
-        setCookie(response, OAUTH_COOKIE, browser, DiscordDashboardOAuth.ATTEMPT_LIFETIME,
-                "https".equals(URI.create(callback).getScheme()));
+        setCookie(response, cookieName, browser, lifetime, "https".equals(URI.create(callback).getScheme()));
         return browser;
+    }
+
+    private static String originOf(String uriValue, String fallback) {
+        try {
+            var uri = URI.create(uriValue);
+            return uri.getScheme() != null && uri.getRawAuthority() != null
+                    ? uri.getScheme() + "://" + uri.getRawAuthority() : fallback;
+        } catch (IllegalArgumentException _) {
+            return fallback;
+        }
     }
 
     static void setCookie(HttpServletResponse response, String name, String value, Duration age, boolean secure) {

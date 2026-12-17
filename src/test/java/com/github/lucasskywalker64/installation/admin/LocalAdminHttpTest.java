@@ -940,12 +940,40 @@ class LocalAdminHttpTest {
     private static void seedAccountLinks(UUID accountId) throws Exception {
         try (var connection = DriverManager.getConnection(
                 postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-             var update = connection.prepareStatement("""
-                     WITH owner AS (UPDATE dashboard_account SET primary_twitch_id = '720' WHERE id = ? RETURNING id)
-                     INSERT INTO guild_claim (guild_id, account_id, state) SELECT '820', id, 'ACTIVE' FROM owner
+             var statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                    INSERT INTO twitch_identity (twitch_user_id, login, updated_at)
+                    VALUES ('720', 'seeded_streamer', NOW())
+                    ON CONFLICT (twitch_user_id) DO NOTHING
+                    """);
+        }
+        try (var connection = DriverManager.getConnection(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+             var grant = connection.prepareStatement("""
+                     INSERT INTO twitch_grant
+                         (id, owner_type, account_id, twitch_user_id, twitch_client_id, access_token, refresh_token,
+                          expires_at, scopes, status, last_validated_at, updated_at)
+                     VALUES (?, 'ACCOUNT', ?, '720', 'twitch-client', 'access', 'refresh',
+                             NOW() + INTERVAL '4 hours', 'channel:read:redemptions', 'ACTIVE', NOW(), NOW())
+                     """);
+             var link = connection.prepareStatement("""
+                     INSERT INTO streamer_link
+                         (binding_id, account_id, twitch_user_id, grant_id, state, created_at, updated_at)
+                     VALUES (?, ?, '720', ?, 'ACTIVE', NOW(), NOW())
+                     """);
+             var guild = connection.prepareStatement("""
+                     INSERT INTO guild_claim (guild_id, account_id, state) VALUES ('820', ?, 'ACTIVE')
                      """)) {
-            update.setObject(1, accountId);
-            assertEquals(1, update.executeUpdate());
+            UUID grantId = UUID.randomUUID();
+            grant.setObject(1, grantId);
+            grant.setObject(2, accountId);
+            assertEquals(1, grant.executeUpdate());
+            link.setObject(1, UUID.randomUUID());
+            link.setObject(2, accountId);
+            link.setObject(3, grantId);
+            assertEquals(1, link.executeUpdate());
+            guild.setObject(1, accountId);
+            assertEquals(1, guild.executeUpdate());
         }
     }
 
@@ -953,8 +981,11 @@ class LocalAdminHttpTest {
         try (var connection = DriverManager.getConnection(
                 postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
              var select = connection.prepareStatement("""
-                     SELECT primary_twitch_id, guild_id AS managed_guild_id FROM dashboard_account
-                     JOIN guild_claim ON account_id = id WHERE id = ?
+                     SELECT s.twitch_user_id AS primary_twitch_id, g.guild_id AS managed_guild_id
+                     FROM dashboard_account a
+                     JOIN streamer_link s ON s.account_id = a.id AND s.state = 'ACTIVE'
+                     JOIN guild_claim g ON g.account_id = a.id
+                     WHERE a.id = ?
                      """)) {
             select.setObject(1, accountId);
             try (var links = select.executeQuery()) {

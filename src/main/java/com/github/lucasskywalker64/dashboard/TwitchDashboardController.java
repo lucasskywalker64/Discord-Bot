@@ -1,0 +1,391 @@
+package com.github.lucasskywalker64.dashboard;
+
+import com.github.lucasskywalker64.dashboard.DashboardAccounts.Principal;
+import com.github.lucasskywalker64.dashboard.TwitchDashboardOAuth.Attempt;
+import com.github.lucasskywalker64.dashboard.TwitchDashboardOAuth.Purpose;
+import com.github.lucasskywalker64.installation.OAuthCallbackUrls;
+import com.github.lucasskywalker64.twitch.StreamerLinks;
+import com.github.lucasskywalker64.twitch.StreamerLinks.ActionOutcome;
+import com.github.lucasskywalker64.twitch.StreamerLinks.CapabilityView;
+import com.github.lucasskywalker64.twitch.StreamerLinks.CommitOutcome;
+import com.github.lucasskywalker64.twitch.StreamerLinks.IdentityView;
+import com.github.lucasskywalker64.twitch.StreamerLinks.LinkView;
+import com.github.lucasskywalker64.twitch.StreamerLinks.PairingCheck;
+import com.github.lucasskywalker64.twitch.TwitchActor;
+import com.github.lucasskywalker64.twitch.TwitchCapability;
+import com.github.lucasskywalker64.twitch.TwitchOAuthClient;
+import com.github.lucasskywalker64.twitch.VerifiedTwitchGrant;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.jspecify.annotations.Nullable;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.client.RestClientException;
+
+import java.net.URI;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+
+import static com.github.lucasskywalker64.dashboard.DashboardWeb.redirect;
+
+@RestController
+@ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
+class TwitchDashboardController {
+    private final TwitchDashboardOAuth oauth;
+    private final TwitchOAuthClient twitch;
+    private final StreamerLinks streamerLinks;
+    private final Clock clock;
+
+    TwitchDashboardController(TwitchDashboardOAuth oauth, TwitchOAuthClient twitch,
+                              StreamerLinks streamerLinks, Clock clock) {
+        this.oauth = oauth;
+        this.twitch = twitch;
+        this.streamerLinks = streamerLinks;
+        this.clock = clock;
+    }
+
+    @GetMapping("/dashboard/api/twitch")
+    TwitchView overview(@AuthenticationPrincipal Principal principal) {
+        var overview = streamerLinks.overview(actor(principal));
+        var proof = oauth.proof(principal.sessionId());
+        boolean hasPendingConfirmation = proof != null
+                && proof.accountId().equals(principal.accountId())
+                && oauth.settings(proof.revision()) != null;
+        return new TwitchView(overview.twitchAvailable(), overview.current(), overview.pending(),
+                hasPendingConfirmation);
+    }
+
+    @PostMapping("/dashboard/api/twitch/link")
+    ResponseEntity<Void> link(@AuthenticationPrincipal Principal principal,
+                              HttpServletRequest request, HttpServletResponse response) {
+        var settings = oauth.settings();
+        if (settings == null) {
+            return twitchOutcome(Outcome.UNAVAILABLE);
+        }
+        if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
+            return twitchOutcome(Outcome.DEACTIVATING);
+        }
+        if (streamerLinks.currentActiveIdentity(principal.accountId()) != null) {
+            return twitchOutcome(Outcome.ALREADY_LINKED);
+        }
+        var authorityFailure = pairingFailureOutcome(streamerLinks.checkPairingAuthority(actor(principal)));
+        if (authorityFailure != null) {
+            return twitchOutcome(authorityFailure);
+        }
+        String browser = DashboardWeb.twitchOauthBrowser(request, response, settings.callbackUrl());
+        return redirect(oauth.begin(settings, browser, Purpose.LINK, principal.sessionId(),
+                principal.accountId(), null));
+    }
+
+    @PostMapping("/dashboard/api/twitch/reauthorize")
+    ResponseEntity<Void> reauthorize(@AuthenticationPrincipal Principal principal,
+                                     HttpServletRequest request, HttpServletResponse response) {
+        var settings = oauth.settings();
+        if (settings == null) {
+            return twitchOutcome(Outcome.UNAVAILABLE);
+        }
+        var current = streamerLinks.currentActiveIdentity(principal.accountId());
+        if (current == null) {
+            return twitchOutcome(Outcome.EXPIRED);
+        }
+        String browser = DashboardWeb.twitchOauthBrowser(request, response, settings.callbackUrl());
+        return redirect(oauth.begin(settings, browser, Purpose.REAUTHORIZE, principal.sessionId(),
+                principal.accountId(), current.userId()));
+    }
+
+    @PostMapping("/dashboard/api/twitch/replace")
+    ResponseEntity<Void> replace(@AuthenticationPrincipal Principal principal,
+                                 HttpServletRequest request, HttpServletResponse response) {
+        var settings = oauth.settings();
+        if (settings == null) {
+            return twitchOutcome(Outcome.UNAVAILABLE);
+        }
+        if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
+            return twitchOutcome(Outcome.DEACTIVATING);
+        }
+        var current = streamerLinks.currentActiveIdentity(principal.accountId());
+        if (current == null) {
+            return twitchOutcome(Outcome.EXPIRED);
+        }
+        var authorityFailure = pairingFailureOutcome(streamerLinks.checkPairingAuthority(actor(principal)));
+        if (authorityFailure != null) {
+            return twitchOutcome(authorityFailure);
+        }
+        String browser = DashboardWeb.twitchOauthBrowser(request, response, settings.callbackUrl());
+        return redirect(oauth.begin(settings, browser, Purpose.REPLACE, principal.sessionId(),
+                principal.accountId(), null));
+    }
+
+    @GetMapping(path = OAuthCallbackUrls.TWITCH_PATH, params = "test")
+    ResponseEntity<?> launchTest(@RequestParam String test, HttpServletResponse response) {
+        String browser = DashboardTokens.create();
+        var launch = oauth.launchTest(test, browser);
+        if (launch == null) {
+            return expiredTest();
+        }
+        DashboardWeb.setCookie(response, DashboardWeb.TWITCH_TEST_COOKIE, browser, TwitchDashboardOAuth.ATTEMPT_LIFETIME,
+                secureCallback(launch.callbackUrl()));
+        return redirect(launch.authorization());
+    }
+
+    @GetMapping(path = OAuthCallbackUrls.TWITCH_PATH, params = "!test")
+    ResponseEntity<?> callback(@RequestParam(required = false) @Nullable String state,
+                               @RequestParam(required = false) @Nullable String code,
+                               @RequestParam(required = false) @Nullable String error,
+                               @AuthenticationPrincipal @Nullable Principal principal,
+                               HttpServletRequest request, HttpServletResponse response) {
+        String authorizationCode = error == null && code != null && !code.isBlank() ? code : null;
+        if (state != null && state.startsWith(TwitchDashboardOAuth.TEST_STATE_PREFIX)) {
+            return testCallback(state, authorizationCode, request, response);
+        }
+        var attempt = oauth.take(state, DashboardWeb.cookie(request, DashboardWeb.TWITCH_OAUTH_COOKIE));
+        if (attempt == null || principal == null
+                || !Objects.equals(attempt.intent().sessionId(), principal.sessionId())
+                || !Objects.equals(attempt.intent().accountId(), principal.accountId())) {
+            return twitchOutcome(Outcome.EXPIRED);
+        }
+        return completeAccountCallback(attempt, principal, authorizationCode);
+    }
+
+    @GetMapping("/dashboard/api/twitch/pending-confirmation")
+    ResponseEntity<PendingConfirmationView> pendingConfirmation(@AuthenticationPrincipal Principal principal) {
+        var proof = oauth.proof(principal.sessionId());
+        if (proof == null || !proof.accountId().equals(principal.accountId())
+                || oauth.settings(proof.revision()) == null) {
+            return ResponseEntity.status(HttpStatus.GONE).build();
+        }
+        var proposed = proof.proposed();
+        var capabilities = Arrays.stream(TwitchCapability.values())
+                .map(cap -> new CapabilityView(cap.name(), cap.label(), cap.isSatisfiedBy(proposed.scopes())))
+                .toList();
+        return ResponseEntity.ok(new PendingConfirmationView(proof.confirmation(), proof.purpose().name(),
+                proof.current(), new IdentityView(proposed.userId(), proposed.login()), capabilities));
+    }
+
+    @PostMapping("/dashboard/api/twitch/confirm")
+    ResponseEntity<?> confirm(@AuthenticationPrincipal Principal principal,
+                              @RequestParam String confirmation) {
+        var proof = oauth.confirm(principal.sessionId(), confirmation);
+        if (proof == null || !proof.accountId().equals(principal.accountId())
+                || oauth.settings(proof.revision()) == null) {
+            return ResponseEntity.status(HttpStatus.GONE)
+                    .body(new ErrorBody("expired", "This Twitch confirmation expired. Start again."));
+        }
+        var actor = actor(principal);
+        CommitOutcome outcome = switch (proof.purpose()) {
+            case LINK -> streamerLinks.commitFirstLink(actor, proof.proposed());
+            case REAUTHORIZE -> streamerLinks.commitReauthorize(actor, proof.proposed());
+            case REPLACE -> streamerLinks.commitReplacement(actor, proof.proposed());
+            case ADMIN_TEST -> throw new IllegalStateException("Unexpected admin test proof");
+        };
+        return switch (outcome) {
+            case CommitOutcome.Succeeded _ -> ResponseEntity.ok(overview(principal));
+            case CommitOutcome.Occupied _ -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("occupied",
+                            "That Twitch account is already linked to another dashboard account."));
+            case CommitOutcome.StaleSession _ -> ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(new ErrorBody("stale_session", "Your session expired. Sign in again."));
+            case CommitOutcome.Forbidden(var code, var message) -> ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
+            case CommitOutcome.Conflict(var code, var message) -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
+            case CommitOutcome.Unavailable(var code, var message) -> ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
+        };
+    }
+
+    @PostMapping("/dashboard/api/twitch/discard")
+    ResponseEntity<Void> discard(@AuthenticationPrincipal Principal principal,
+                                 @RequestParam String confirmation) {
+        oauth.confirm(principal.sessionId(), confirmation);
+        return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/dashboard/api/twitch/detach")
+    ResponseEntity<?> detach(@AuthenticationPrincipal Principal principal) {
+        return respondAction(principal, streamerLinks.detach(actor(principal)),
+                "No active Twitch streamer is linked.");
+    }
+
+    @PostMapping("/dashboard/api/twitch/abandon")
+    ResponseEntity<?> abandon(@AuthenticationPrincipal Principal principal) {
+        return respondAction(principal, streamerLinks.abandonPending(actor(principal)),
+                "No pending Twitch replacement was found.");
+    }
+
+    @PostMapping("/dashboard/api/twitch/retry")
+    ResponseEntity<?> retry(@AuthenticationPrincipal Principal principal) {
+        return respondAction(principal, streamerLinks.retryProgress(actor(principal)),
+                "No pending Twitch operation was found.");
+    }
+
+    @ExceptionHandler(TwitchDashboardOAuth.AttemptsFull.class)
+    ResponseEntity<ErrorBody> attemptsFull() {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(new ErrorBody("attempts_full", "Too many authorization attempts are active. Try again."));
+    }
+
+    private ResponseEntity<Void> completeAccountCallback(Attempt attempt, Principal principal,
+                                                         @Nullable String code) {
+        var settings = oauth.settings(attempt);
+        if (settings == null) {
+            return twitchOutcome(Outcome.EXPIRED);
+        }
+        if (code == null) {
+            return twitchOutcome(Outcome.REJECTED);
+        }
+        TwitchOAuthClient.TokenBundle bundle;
+        TwitchOAuthClient.ValidatedToken validated;
+        try {
+            bundle = twitch.exchange(settings, code);
+            validated = twitch.validate(bundle.accessToken());
+        } catch (RestClientException | TwitchOAuthClient.PermanentRejection | TwitchOAuthClient.TransientFailure _) {
+            return twitchOutcome(Outcome.REJECTED);
+        }
+        if (oauth.settings(attempt) == null) {
+            return twitchOutcome(Outcome.EXPIRED);
+        }
+        if (!Objects.equals(settings.clientId(), validated.clientId())) {
+            return twitchOutcome(Outcome.REJECTED);
+        }
+        if (!TwitchCapability.allSatisfiedBy(validated.scopes())) {
+            return twitchOutcome(Outcome.MISSING_SCOPES);
+        }
+        Instant validatedExpiry = clock.instant().plusSeconds(validated.expiresInSeconds());
+        Instant effectiveExpiry = validatedExpiry.isBefore(bundle.expiresAt()) ? validatedExpiry : bundle.expiresAt();
+        var verified = new VerifiedTwitchGrant(validated.clientId(), validated.userId(), validated.login(),
+                bundle.accessToken(), bundle.refreshToken(), effectiveExpiry, validated.scopes());
+
+        var actor = actor(principal);
+        return switch (attempt.intent().purpose()) {
+            case LINK -> {
+                if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
+                    yield twitchOutcome(Outcome.DEACTIVATING);
+                }
+                if (streamerLinks.currentActiveIdentity(principal.accountId()) != null) {
+                    yield twitchOutcome(Outcome.ALREADY_LINKED);
+                }
+                if (streamerLinks.isOccupiedByAnotherAccount(principal.accountId(), verified.userId())) {
+                    yield twitchOutcome(Outcome.OCCUPIED);
+                }
+                var authorityFailure = pairingFailureOutcome(streamerLinks.checkPairingAuthority(actor));
+                if (authorityFailure != null) {
+                    yield twitchOutcome(authorityFailure);
+                }
+                oauth.stage(attempt, null, verified);
+                yield twitchOutcome(Outcome.CONFIRM);
+            }
+            case REAUTHORIZE -> {
+                var current = streamerLinks.currentActiveIdentity(principal.accountId());
+                if (current == null) {
+                    yield twitchOutcome(Outcome.EXPIRED);
+                }
+                if (!current.userId().equals(verified.userId())
+                        || !Objects.equals(attempt.intent().expectedTwitchUserId(), verified.userId())) {
+                    yield twitchOutcome(Outcome.MISMATCHED_REAUTH);
+                }
+                oauth.stage(attempt, current, verified);
+                yield twitchOutcome(Outcome.CONFIRM);
+            }
+            case REPLACE -> {
+                if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
+                    yield twitchOutcome(Outcome.DEACTIVATING);
+                }
+                var current = streamerLinks.currentActiveIdentity(principal.accountId());
+                if (current == null) {
+                    yield twitchOutcome(Outcome.EXPIRED);
+                }
+                if (current.userId().equals(verified.userId())) {
+                    yield twitchOutcome(Outcome.SAME_IDENTITY);
+                }
+                if (streamerLinks.isOccupiedByAnotherAccount(principal.accountId(), verified.userId())) {
+                    yield twitchOutcome(Outcome.OCCUPIED);
+                }
+                var authorityFailure = pairingFailureOutcome(streamerLinks.checkPairingAuthority(actor));
+                if (authorityFailure != null) {
+                    yield twitchOutcome(authorityFailure);
+                }
+                oauth.stage(attempt, current, verified);
+                yield twitchOutcome(Outcome.CONFIRM);
+            }
+            case ADMIN_TEST -> throw new IllegalStateException("Unexpected admin test callback");
+        };
+    }
+
+    private ResponseEntity<?> respondAction(Principal principal, ActionOutcome outcome, String notFoundMessage) {
+        return switch (outcome) {
+            case OK -> ResponseEntity.ok(overview(principal));
+            case STALE_SESSION -> ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(new ErrorBody("stale_session", "Your session expired. Sign in again."));
+            case NOT_FOUND -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("not_found", notFoundMessage));
+        };
+    }
+
+    private ResponseEntity<String> testCallback(String state, @Nullable String code, HttpServletRequest request,
+                                                HttpServletResponse response) {
+        var callback = oauth.finishTest(state, DashboardWeb.cookie(request, DashboardWeb.TWITCH_TEST_COOKIE), code);
+        if (callback == null) {
+            return expiredTest();
+        }
+        DashboardWeb.setCookie(response, DashboardWeb.TWITCH_TEST_COOKIE, "", Duration.ZERO, secureCallback(callback));
+        return ResponseEntity.ok().contentType(MediaType.TEXT_PLAIN)
+                .body("Return to the private console to see the Twitch authorization test result.");
+    }
+
+    private static ResponseEntity<String> expiredTest() {
+        return ResponseEntity.status(HttpStatus.GONE).contentType(MediaType.TEXT_PLAIN)
+                .body("This Twitch authorization test expired. Start a new test from the private console.");
+    }
+
+    private static @Nullable Outcome pairingFailureOutcome(PairingCheck check) {
+        return switch (check) {
+            case PairingCheck.Allowed _ -> null;
+            case PairingCheck.NotGuildOwner _ -> Outcome.NOT_OWNER;
+            case PairingCheck.BotAbsent _ -> Outcome.BOT_ABSENT;
+            case PairingCheck.DiscordUnavailable _ -> Outcome.DISCORD_UNAVAILABLE;
+        };
+    }
+
+    private static ResponseEntity<Void> twitchOutcome(Outcome outcome) {
+        return redirect(URI.create("/dashboard/?section=twitch&twitch=" + outcome.name().toLowerCase(Locale.ROOT)));
+    }
+
+    private static boolean secureCallback(String callback) {
+        return "https".equals(URI.create(callback).getScheme());
+    }
+
+    private static TwitchActor actor(Principal principal) {
+        return new TwitchActor(principal.accountId(), principal.discord().id(),
+                principal.sessionId(), principal.loginVersion());
+    }
+
+    private enum Outcome {
+        CONFIRM, EXPIRED, REJECTED, UNAVAILABLE, MISSING_SCOPES, MISMATCHED_REAUTH, SAME_IDENTITY,
+        OCCUPIED, ALREADY_LINKED, DEACTIVATING, NOT_OWNER, BOT_ABSENT, DISCORD_UNAVAILABLE
+    }
+
+    record TwitchView(boolean twitchAvailable, @Nullable LinkView current,
+                      @Nullable LinkView pending, boolean hasPendingConfirmation) {
+    }
+
+    record PendingConfirmationView(String confirmation, String purpose, @Nullable IdentityView current,
+                                   IdentityView proposed, List<CapabilityView> capabilities) {
+    }
+
+    record ErrorBody(String code, String message) {
+    }
+}

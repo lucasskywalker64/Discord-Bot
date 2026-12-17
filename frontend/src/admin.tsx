@@ -193,16 +193,23 @@ type AuthorizationTest = {
   launchUrl: string | null;
 };
 
-const authorizationMessages = {
-  IDLE: "",
-  PENDING: "Waiting for Discord authorization.",
-  SUCCEEDED: "Discord returned an authorization code and the application exchanged it successfully.",
-  REJECTED: "Discord authorization did not complete. Check the saved settings and try again.",
-  EXPIRED: "The test expired. Start a new test.",
-};
-const authorizationTestPath = "discord-authorization-test";
+function authorizationMessage(provider: string, status: AuthorizationTest["status"]) {
+  switch (status) {
+    case "IDLE": return "";
+    case "PENDING": return `Waiting for ${provider} authorization.`;
+    case "SUCCEEDED": return `${provider} returned an authorization code and the application exchanged it successfully.`;
+    case "REJECTED": return `${provider} authorization did not complete. Check the saved settings and try again.`;
+    case "EXPIRED": return "The test expired. Start a new test.";
+  }
+}
 
-function DiscordAuthorizationTest({ csrf, revision }: { csrf: string; revision: number }) {
+function ProviderAuthorizationTest({ provider, path, csrf, revision, unavailableMessage }: {
+  provider: string;
+  path: string;
+  csrf: string;
+  revision: number;
+  unavailableMessage: string;
+}) {
   const [test, setTest] = useState<AuthorizationTest>();
   const [launchUrl, setLaunchUrl] = useState<string>();
   const [error, setError] = useState("");
@@ -213,7 +220,7 @@ function DiscordAuthorizationTest({ csrf, revision }: { csrf: string; revision: 
     let timer: number | undefined;
     async function refresh() {
       try {
-        const next = await adminRequest<AuthorizationTest>(authorizationTestPath);
+        const next = await adminRequest<AuthorizationTest>(path);
         if (!active) return;
         setError("");
         setTest(next);
@@ -228,18 +235,18 @@ function DiscordAuthorizationTest({ csrf, revision }: { csrf: string; revision: 
       active = false;
       window.clearTimeout(timer);
     };
-  }, [starting, revision]);
+  }, [path, starting, revision]);
 
   async function start() {
     setStarting(true);
     setError("");
     try {
-      const next = await adminRequest<AuthorizationTest>(authorizationTestPath, undefined, csrf);
+      const next = await adminRequest<AuthorizationTest>(path, undefined, csrf);
       setTest(next);
       setLaunchUrl(next.launchUrl ?? undefined);
     } catch (failure) {
       setError(failure instanceof ApiError && failure.status === 409
-        ? "Save enabled Discord OAuth settings with the dashboard callback URL before testing."
+        ? unavailableMessage
         : "The authorization test could not be started.");
     } finally {
       setStarting(false);
@@ -250,9 +257,9 @@ function DiscordAuthorizationTest({ csrf, revision }: { csrf: string; revision: 
     <div className="form-actions">
       <button type="button" disabled={starting} onClick={() => void start()}>Test authorization</button>
       {launchUrl && <a href={launchUrl} target="_blank" rel="noreferrer"
-        onClick={() => setLaunchUrl(undefined)}>Continue to Discord</a>}
+        onClick={() => setLaunchUrl(undefined)}>Continue to {provider}</a>}
     </div>
-    <p className="muted" role="status">{test && authorizationMessages[test.status]}</p>
+    <p className="muted" role="status">{test && authorizationMessage(provider, test.status)}</p>
     {error && <p className="form-error" role="alert">{error}</p>}
   </>;
 }
@@ -275,13 +282,19 @@ function Settings({ configuration, save, csrf }: {
         {errors => <DiscordFields value={configuration.discord} errors={errors} />}
       </SaveForm>
       {configuration.discord.oauthEnabled &&
-        <DiscordAuthorizationTest csrf={csrf} revision={configuration.discord.oauthRevision} />}
+        <ProviderAuthorizationTest provider="Discord" path="discord-authorization-test"
+          csrf={csrf} revision={configuration.discord.oauthRevision}
+          unavailableMessage="Save enabled Discord OAuth settings with the dashboard callback URL before testing." />}
     </Panel>
     <Panel title="Twitch" description={twitchGuide}>
       <SaveForm label="Save Twitch settings" showSaved requireChanges
         submit={form => save("configuration/twitch", twitchUpdate(form))}>
         {errors => <TwitchFields value={configuration.twitch} errors={errors} />}
       </SaveForm>
+      {configuration.twitch.enabled &&
+        <ProviderAuthorizationTest provider="Twitch" path="twitch-authorization-test"
+          csrf={csrf} revision={configuration.twitch.oauthRevision}
+          unavailableMessage="Save enabled Twitch settings with the dashboard callback URL before testing." />}
     </Panel>
     <Panel title="Attachment storage" description={storageGuide}>
       <SaveForm label="Save storage settings" showSaved requireChanges

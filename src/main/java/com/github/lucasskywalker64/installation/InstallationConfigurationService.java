@@ -83,6 +83,7 @@ public class InstallationConfigurationService {
             saved.discordOauthRevision++;
             saved.discordOauthVerifiedAt = null;
             saved.twitchOauthRevision++;
+            saved.twitchOauthVerifiedAt = null;
             events.publishEvent(new Changed(saved.discordBotRevision));
         }
         return new UpdateResult(snapshot(saved), errors);
@@ -95,9 +96,11 @@ public class InstallationConfigurationService {
         if (!errors.isEmpty()) {
             return new UpdateResult(snapshot(saved), errors);
         }
-        if (!Objects.equals(saved.twitchClientId, update.clientId())
+        if (saved.twitchEnabled != update.enabled()
+                || !Objects.equals(saved.twitchClientId, update.clientId())
                 || !Objects.equals(saved.twitchClientSecret, clientSecret)) {
             saved.twitchOauthRevision++;
+            saved.twitchOauthVerifiedAt = null;
         }
         saved.twitchEnabled = update.enabled();
         saved.twitchClientId = update.clientId();
@@ -167,11 +170,36 @@ public class InstallationConfigurationService {
         return true;
     }
 
+    @Transactional(readOnly = true, timeout = 5)
+    public TwitchOAuthSettings twitchOAuthSettings() {
+        var saved = configurations.findById(1).orElseThrow();
+        return new TwitchOAuthSettings(saved.twitchEnabled, saved.twitchClientId, saved.twitchClientSecret,
+                OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.TWITCH_PATH),
+                saved.twitchOauthRevision);
+    }
+
+    public boolean recordTwitchOAuthVerification(long revision, Instant verifiedAt) {
+        var saved = configurations.lock();
+        if (!saved.twitchEnabled || saved.twitchOauthRevision != revision) {
+            return false;
+        }
+        saved.twitchOauthVerifiedAt = verifiedAt;
+        return true;
+    }
+
     public record DiscordOAuthSettings(boolean enabled, String clientId, @JsonIgnore String clientSecret,
                                        String callbackUrl, long revision) {
         @Override
         public String toString() {
             return "DiscordOAuthSettings[enabled=" + enabled + ", revision=" + revision + "]";
+        }
+    }
+
+    public record TwitchOAuthSettings(boolean enabled, String clientId, @JsonIgnore String clientSecret,
+                                      String callbackUrl, long revision) {
+        @Override
+        public String toString() {
+            return "TwitchOAuthSettings[enabled=" + enabled + ", revision=" + revision + "]";
         }
     }
 
@@ -206,7 +234,7 @@ public class InstallationConfigurationService {
                 saved.discordOauthRevision, saved.discordOauthVerifiedAt, status),
                 new TwitchView(saved.twitchEnabled, saved.twitchClientId, present(saved.twitchClientSecret),
                         OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.TWITCH_PATH),
-                        saved.twitchOauthRevision, configuredStatus(saved.twitchEnabled)),
+                        saved.twitchOauthRevision, saved.twitchOauthVerifiedAt, configuredStatus(saved.twitchEnabled)),
                 new StorageView(saved.storageEnabled, saved.storageEndpoint, saved.storageBucket, saved.storageRegion,
                         present(saved.storageAccessKey), present(saved.storageSecretKey), saved.storageEnabled
                                 ? new Status(State.CONFIGURED, "Storage settings are saved.", null)

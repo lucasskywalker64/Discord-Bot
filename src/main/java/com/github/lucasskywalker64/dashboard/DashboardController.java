@@ -36,6 +36,7 @@ import static com.github.lucasskywalker64.dashboard.DashboardWeb.redirect;
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 class DashboardController {
     private final DiscordDashboardOAuth oauth;
+    private final TwitchDashboardOAuth twitchOAuth;
     private final DiscordOAuthClient discord;
     private final DashboardAccounts accounts;
     private final DashboardRecovery recovery;
@@ -43,12 +44,13 @@ class DashboardController {
     private final GuildEnrollments guilds;
     private final CookieCsrfTokenRepository csrfTokens;
 
-    DashboardController(DiscordDashboardOAuth oauth, DiscordOAuthClient discord, DashboardAccounts accounts,
-                        DashboardRecovery recovery, CookieCsrfTokenRepository csrfTokens, GuildReleases releases,
-                        GuildEnrollments guilds) {
+    DashboardController(DiscordDashboardOAuth oauth, TwitchDashboardOAuth twitchOAuth, DiscordOAuthClient discord,
+                        DashboardAccounts accounts, DashboardRecovery recovery, CookieCsrfTokenRepository csrfTokens,
+                        GuildReleases releases, GuildEnrollments guilds) {
         this.guilds = guilds;
         this.releases = releases;
         this.oauth = oauth;
+        this.twitchOAuth = twitchOAuth;
         this.discord = discord;
         this.accounts = accounts;
         this.recovery = recovery;
@@ -171,6 +173,7 @@ class DashboardController {
         }
         try {
             setSessionCookie(request, response, accounts.replaceDiscord(principal, proof.proposed()), settings.callbackUrl());
+            twitchOAuth.clearProof(principal.sessionId());
             guilds.refresh();
             return ResponseEntity.noContent().build();
         } catch (DataIntegrityViolationException _) {
@@ -182,6 +185,7 @@ class DashboardController {
     ResponseEntity<Void> logout(@AuthenticationPrincipal Principal principal, HttpServletRequest request,
                                 HttpServletResponse response) {
         accounts.logout(principal);
+        twitchOAuth.clearProof(principal.sessionId());
         DashboardWeb.setCookie(response, DashboardWeb.SESSION_COOKIE, "", Duration.ZERO, request.isSecure());
         csrfTokens.saveToken(null, request, response);
         return ResponseEntity.noContent().build();
