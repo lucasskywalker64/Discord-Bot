@@ -24,6 +24,7 @@ CREATE TABLE twitch_grant (
     status_reason VARCHAR(64),
     last_validated_at TIMESTAMPTZ,
     updated_at TIMESTAMPTZ NOT NULL,
+    version BIGINT NOT NULL DEFAULT 0,
     CHECK ((owner_type = 'ACCOUNT' AND account_id IS NOT NULL)
         OR (owner_type = 'INSTALLATION' AND account_id IS NULL))
 );

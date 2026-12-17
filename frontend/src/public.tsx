@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { DashboardShell, Field, Panel } from "./dashboard";
 import { GeneralSettingsPanel } from "./general";
@@ -43,7 +43,8 @@ function PublicDashboard() {
     return params.get("section") === "twitch" || params.has("twitch") ? "twitch" : "guild";
   });
   const [result] = useState(() => new URLSearchParams(location.search).get("oauth"));
-  const [twitchOutcome] = useState(() => new URLSearchParams(location.search).get("twitch"));
+  const [twitchOutcome, setTwitchOutcome] = useState(() => new URLSearchParams(location.search).get("twitch"));
+  const clearTwitchOutcome = useCallback(() => setTwitchOutcome(null), []);
   const isRecovery = result === "recovery_confirm";
   const outcome = outcomes.get(result ?? "");
 
@@ -169,7 +170,8 @@ function PublicDashboard() {
       <GeneralSettingsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
         onBusyChange={setSectionBusy} />
     ) : active === "twitch" ? (
-      <TwitchPanel csrf={session.csrfToken} initialOutcome={twitchOutcome} onBusyChange={setSectionBusy} />
+      <TwitchPanel csrf={session.csrfToken} initialOutcome={twitchOutcome}
+        onClearOutcome={clearTwitchOutcome} onBusyChange={setSectionBusy} />
     ) : <>
       <Panel title="Discord login">
         <p className="muted">{account.discordUsername} ({account.discordId})</p>

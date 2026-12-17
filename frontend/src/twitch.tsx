@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Panel } from "./dashboard";
 
 type Capability = { id: string; label: string; ready: boolean };
@@ -39,7 +39,7 @@ const outcomeMessages = new Map<string, string>([
   ["occupied", "That Twitch account is already linked to another dashboard account."],
   ["already_linked", "A Twitch streamer is already linked to this account."],
   ["deactivating", "Your previous Twitch streamer is still disconnecting. Wait for completion before starting a new link."],
-  ["not_owner", "Only the current Discord owner of your enrolled guild can change its paired Twitch streamer."],
+  ["not_owner", "Only the current Discord owner of your enrolled guild can change its linked Twitch streamer."],
   ["bot_absent", "Bot is not installed in your enrolled guild. Invite it again or detach the guild before changing its Twitch streamer."],
   ["discord_unavailable", "Discord is temporarily unavailable while verifying guild ownership. Try again."],
 ]);
@@ -94,9 +94,16 @@ async function readError(response: Response): Promise<ErrorBody> {
   }
 }
 
-export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
+function clearTwitchQuery() {
+  if (location.search.includes("twitch=") || location.search.includes("section=twitch")) {
+    history.replaceState(null, "", location.pathname);
+  }
+}
+
+export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange }: {
   csrf: string;
   initialOutcome: string | null;
+  onClearOutcome?: () => void;
   onBusyChange?: (busy: boolean) => void;
 }) {
   const [overview, setOverview] = useState<Overview>();
@@ -107,10 +114,12 @@ export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
     ? outcomeMessages.get(initialOutcome) ?? "" : ""));
   const [notice, setNotice] = useState("");
   const [reloadTick, setReloadTick] = useState(0);
+  const initialOutcomeRef = useRef(initialOutcome);
+  const clearOutcomeRef = useRef(onClearOutcome);
+  clearOutcomeRef.current = onClearOutcome;
 
   const inTransition = Boolean(
-    overview?.current?.state === "DEACTIVATING"
-    || overview?.pending !== null
+    overview && (overview.current?.state === "DEACTIVATING" || overview.pending !== null)
   );
 
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
@@ -118,6 +127,7 @@ export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
   useEffect(() => {
     let active = true;
     async function load() {
+      setConfirmingDetach(false);
       try {
         const response = await fetch("/dashboard/api/twitch");
         if (!active) return;
@@ -127,15 +137,25 @@ export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
         if (!active) return;
         setOverview(data);
 
-        if (data.hasPendingConfirmation || (initialOutcome === "confirm" && reloadTick === 0)) {
+        const outcomeOnMount = initialOutcomeRef.current;
+        if (outcomeOnMount && outcomeOnMount !== "confirm") {
+          initialOutcomeRef.current = null;
+          clearTwitchQuery();
+          clearOutcomeRef.current?.();
+        }
+
+        if (data.hasPendingConfirmation || (outcomeOnMount === "confirm" && reloadTick === 0)) {
+          initialOutcomeRef.current = null;
           const pendingResponse = await fetch("/dashboard/api/twitch/pending-confirmation");
           if (!active) return;
           if (pendingResponse.ok) {
             setConfirmation(await pendingResponse.json() as PendingConfirmation);
           } else {
             setConfirmation(undefined);
-            if (initialOutcome === "confirm" && reloadTick === 0) {
+            if (outcomeOnMount === "confirm" && reloadTick === 0) {
               setError(outcomeMessages.get("expired")!);
+              clearTwitchQuery();
+              clearOutcomeRef.current?.();
             }
           }
         } else {
@@ -147,34 +167,48 @@ export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
     }
     void load();
     return () => { active = false; };
-  }, [initialOutcome, reloadTick]);
+  }, [reloadTick]);
 
   useEffect(() => {
     if (!inTransition) return;
     let active = true;
-    const timer = window.setTimeout(async () => {
+    let timer: number | undefined;
+    async function poll() {
       try {
         const response = await fetch("/dashboard/api/twitch");
         if (!active) return;
         if (response.status === 401) return location.reload();
-        if (response.ok) setOverview(await response.json() as Overview);
+        if (response.ok) {
+          const next = await response.json() as Overview;
+          if (!active) return;
+          setOverview(next);
+          if (!(next.current?.state === "DEACTIVATING" || next.pending !== null)) {
+            return;
+          }
+        }
       } catch {
-        // Retry on next poll cycle.
+        // Keep polling on transient failures.
       }
-    }, 1500);
+      if (active) {
+        timer = window.setTimeout(() => void poll(), 1500);
+      }
+    }
+    timer = window.setTimeout(() => void poll(), 1500);
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [inTransition, overview]);
+  }, [inTransition]);
 
-  async function runAction(action: () => Promise<void>) {
+  async function runAction(action: () => Promise<void>, fallbackError: string) {
     setBusy(true);
     onBusyChange?.(true);
     setError("");
     setNotice("");
     try {
       await action();
+    } catch {
+      setError(fallbackError);
     } finally {
       setBusy(false);
       onBusyChange?.(false);
@@ -193,34 +227,44 @@ export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
       if (!response.ok) {
         const body = await readError(response);
         setConfirmation(undefined);
+        setConfirmingDetach(false);
+        clearTwitchQuery();
+        onClearOutcome?.();
         setError(body.message ?? "Could not confirm the Twitch change. Try again.");
         setReloadTick(v => v + 1);
         return;
       }
       setOverview(await response.json() as Overview);
       setConfirmation(undefined);
-      if (location.search.includes("twitch=")) {
-        history.replaceState(null, "", location.pathname);
-      }
+      setConfirmingDetach(false);
+      clearTwitchQuery();
+      onClearOutcome?.();
       setNotice(confirmation.purpose === "REAUTHORIZE"
         ? "Twitch authorization refreshed."
         : confirmation.purpose === "REPLACE"
           ? "Primary Twitch streamer replacement confirmed."
           : "Primary Twitch streamer connected.");
-    });
+    }, "Could not confirm the Twitch change. Try again.");
   }
 
   async function discardStaged() {
     if (!confirmation) return;
     await runAction(async () => {
-      await fetch("/dashboard/api/twitch/discard", {
+      const response = await fetch("/dashboard/api/twitch/discard", {
         method: "POST",
         headers: { "X-CSRF-TOKEN": csrf },
         body: new URLSearchParams({ confirmation: confirmation.confirmation }),
       });
+      if (response.status === 401) return location.reload();
+      if (!response.ok) {
+        setError("Could not discard the staged Twitch change. Try again.");
+        return;
+      }
       setConfirmation(undefined);
+      clearTwitchQuery();
+      onClearOutcome?.();
       setNotice("Staged Twitch change discarded.");
-    });
+    }, "Could not discard the staged Twitch change. Try again.");
   }
 
   async function postOverview(path: string, successNotice: string) {
@@ -232,6 +276,7 @@ export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
       if (response.status === 401) return location.reload();
       if (!response.ok) {
         const body = await readError(response);
+        setConfirmingDetach(false);
         setError(body.message ?? "The Twitch action could not be completed.");
         setReloadTick(v => v + 1);
         return;
@@ -239,7 +284,7 @@ export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
       setOverview(await response.json() as Overview);
       setConfirmingDetach(false);
       setNotice(successNotice);
-    });
+    }, "The Twitch action could not be completed. Try again.");
   }
 
   if (!overview) {
@@ -253,6 +298,7 @@ export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
 
   const current = overview.current;
   const pending = overview.pending;
+  const canManageCurrent = Boolean(current && current.state === "ACTIVE" && !pending);
 
   return <>
     {error && <p role="alert" className="form-error">{error}</p>}
@@ -323,7 +369,7 @@ export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
           ))}
         </dl>
 
-        {current.state === "ACTIVE" && !pending && <div className="form-actions">
+        {canManageCurrent && <div className="form-actions">
           {overview.twitchAvailable && <>
             <TwitchPostAction action="reauthorize" csrf={csrf} label="Reauthorize"
               primary={current.reauthorizationRequired} disabled={busy} />
@@ -344,7 +390,7 @@ export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
             </button>
           </>}
         </div>}
-        {confirmingDetach && (
+        {canManageCurrent && confirmingDetach && (
           <p className="muted">
             Local detachment removes this streamer link from the bot without revoking your authorization at Twitch.
             Any grant still used by another role stays intact.
@@ -383,8 +429,10 @@ export function TwitchPanel({ csrf, initialOutcome, onBusyChange }: {
             Retry now
           </button>
           <button className="secondary" type="button" disabled={busy}
-            onClick={() => void postOverview("abandon", "Pending Twitch replacement abandoned.")}>
-            Abandon replacement
+            onClick={() => void postOverview("abandon", current
+              ? "Pending Twitch replacement abandoned."
+              : "Pending Twitch connection cancelled.")}>
+            {current ? "Abandon replacement" : "Cancel connection"}
           </button>
         </div>
       </div>}

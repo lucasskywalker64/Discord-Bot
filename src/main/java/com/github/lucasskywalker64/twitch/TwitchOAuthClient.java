@@ -28,6 +28,7 @@ import java.util.regex.Pattern;
 public class TwitchOAuthClient {
     private static final Pattern TWITCH_USER_ID = Pattern.compile("[1-9][0-9]{0,19}");
     private static final int MAX_LOGIN_LENGTH = 64;
+    private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(5);
 
     private final RestClient api;
     private final String authorizeBase;
@@ -37,8 +38,8 @@ public class TwitchOAuthClient {
                              @Value("${dashboard.twitch.authorize-base:https://id.twitch.tv}") String authorizeBase,
                              Clock clock) {
         var transport = new JdkClientHttpRequestFactory(HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(5)).build());
-        transport.setReadTimeout(Duration.ofSeconds(5));
+                .connectTimeout(HTTP_TIMEOUT).build());
+        transport.setReadTimeout(HTTP_TIMEOUT);
         this.api = RestClient.builder().baseUrl(apiBase).requestFactory(transport).build();
         this.authorizeBase = authorizeBase.endsWith("/")
                 ? authorizeBase.substring(0, authorizeBase.length() - 1) : authorizeBase;
@@ -105,12 +106,8 @@ public class TwitchOAuthClient {
                     || validated.expiresIn() == null || validated.expiresIn() < 0) {
                 throw new TransientFailure("Twitch returned an invalid token validation payload", null);
             }
-            Set<String> scopes = validated.scopes() == null
-                    ? Set.of()
-                    : new LinkedHashSet<>(validated.scopes().stream()
-                    .filter(scope -> scope != null && !scope.isBlank()).toList());
             return new ValidatedToken(validated.clientId(), validated.userId(), validated.login(),
-                    Set.copyOf(scopes), validated.expiresIn());
+                    normalizeScopes(validated.scopes()), validated.expiresIn());
         } catch (HttpClientErrorException error) {
             if (error.getStatusCode().value() == 401) {
                 throw new PermanentRejection("Twitch rejected the access token", error);
@@ -140,12 +137,17 @@ public class TwitchOAuthClient {
                 || token.expiresIn() == null || token.expiresIn() <= 0) {
             throw new RestClientException("Twitch did not return a valid OAuth token bundle");
         }
-        Set<String> scopes = token.scope() == null
-                ? Set.of()
-                : new LinkedHashSet<>(token.scope().stream()
-                .filter(scope -> scope != null && !scope.isBlank()).toList());
+        Set<String> scopes = token.scope() == null ? null : normalizeScopes(token.scope());
         return new TokenBundle(token.accessToken(), token.refreshToken(),
-                clock.instant().plusSeconds(token.expiresIn()), Set.copyOf(scopes));
+                clock.instant().plusSeconds(token.expiresIn()), scopes);
+    }
+
+    private static Set<String> normalizeScopes(@Nullable List<String> scopes) {
+        if (scopes == null || scopes.isEmpty()) {
+            return Set.of();
+        }
+        return Set.copyOf(new LinkedHashSet<>(scopes.stream()
+                .filter(scope -> scope != null && !scope.isBlank()).toList()));
     }
 
     private static boolean isPermanentStatus(HttpStatusCode status) {
@@ -157,7 +159,8 @@ public class TwitchOAuthClient {
         return id != null && TWITCH_USER_ID.matcher(id).matches();
     }
 
-    public record TokenBundle(String accessToken, String refreshToken, Instant expiresAt, Set<String> scopes) {
+    public record TokenBundle(String accessToken, String refreshToken, Instant expiresAt,
+                              @Nullable Set<String> scopes) {
         @Override
         public String toString() {
             return "TokenBundle[expiresAt=" + expiresAt + ", scopes=" + scopes + "]";

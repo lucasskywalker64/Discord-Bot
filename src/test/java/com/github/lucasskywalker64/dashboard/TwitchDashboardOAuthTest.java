@@ -60,16 +60,18 @@ class TwitchDashboardOAuthTest {
         // Replay fails.
         assertNull(oauth.take(states.get(2), "browser-a"));
 
-        // Stage proof and test single-use confirm + expiry.
+        // Stage proof and test browser binding + single-use confirm + expiry.
         var verified = new VerifiedTwitchGrant("twitch-client", "5001", "streamer_a",
                 "access-1", "refresh-1", clock.instant().plusSeconds(3600),
                 Set.of("channel:read:redemptions"));
         oauth.stage(taken, null, verified);
-        var staged = oauth.proof("session-a");
+        assertNull(oauth.proof("session-a", "browser-b"));
+        var staged = oauth.proof("session-a", "browser-a");
         assertNotNull(staged);
-        assertNull(oauth.confirm("session-a", "wrong-token"));
-        assertNotNull(oauth.confirm("session-a", staged.confirmation()));
-        assertNull(oauth.confirm("session-a", staged.confirmation()));
+        assertNull(oauth.confirm("session-a", "browser-b", staged.confirmation()));
+        assertNull(oauth.confirm("session-a", "browser-a", "wrong-token"));
+        assertNotNull(oauth.confirm("session-a", "browser-a", staged.confirmation()));
+        assertNull(oauth.confirm("session-a", "browser-a", staged.confirmation()));
 
         // Expired attempt and proof are rejected.
         var expiring = oauth.begin(SETTINGS, "browser-c", Purpose.LINK, "session-c", accountId, null);
@@ -79,7 +81,7 @@ class TwitchDashboardOAuthTest {
         var expiringState = parameter(oauth.begin(SETTINGS, "browser-c", Purpose.LINK, "session-c", accountId, null), "state");
         clock.advance(TwitchDashboardOAuth.ATTEMPT_LIFETIME.plusSeconds(1));
         assertNull(oauth.take(expiringState, "browser-c"));
-        assertNull(oauth.proof("session-c"));
+        assertNull(oauth.proof("session-c", "browser-c"));
 
         // Admin test launches with empty scope and expires cleanly.
         var test = oauth.startTest(_ -> true);

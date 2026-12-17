@@ -123,6 +123,12 @@ class TwitchPrimaryLinkingHttpTest {
             configureInstallation(app, true);
             var userA = signIn(app, "101");
 
+            // Verify dashboard CSP form-action allows both id.twitch.tv and www.twitch.tv login redirects.
+            var dashboardPage = userA.get(app.publicUri("/dashboard/"));
+            String csp = dashboardPage.headers().firstValue("Content-Security-Policy").orElse("");
+            assertTrue(csp.contains("https://id.twitch.tv"), () -> "Missing id.twitch.tv in CSP: " + csp);
+            assertTrue(csp.contains("https://www.twitch.tv"), () -> "Missing www.twitch.tv in CSP: " + csp);
+
             // Missing scopes rejected before staging.
             String authPartial = startTwitchFlow(app, userA, "link");
             assertEquals("true", parameter(authPartial, "force_verify"));
@@ -341,6 +347,27 @@ class TwitchPrimaryLinkingHttpTest {
             var finishedDetach = userA.postForm(app.publicUri("/dashboard/api/twitch/retry"), Map.of());
             assertEquals(200, finishedDetach.statusCode());
             assertTrue(JSON.readTree(finishedDetach.body()).path("current").isNull());
+
+            // Abandoning an ACTIVATING link routes through DEACTIVATING and runs hook.deactivate to clean up partial hooks.
+            providers.registerTwitchCode("code-5005", "access-5005", "refresh-5005", 14400,
+                    TWITCH_CLIENT_ID, "5005", "streamer_five", ALL_SCOPES);
+            lifecycleHook.failActivate.set(true);
+            String auth5 = startTwitchFlow(app, userA, "link");
+            assertTrue(location(userA.get(app.publicUri(twitchCallback(auth5, "code-5005")))).contains("twitch=confirm"));
+            String confirm5 = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).body())
+                    .path("confirmation").asText();
+            var activatingResp = userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
+                    Map.of("confirmation", confirm5));
+            assertEquals(200, activatingResp.statusCode());
+            assertEquals("ACTIVATING", JSON.readTree(activatingResp.body()).path("pending").path("state").asText());
+            lifecycleHook.events.clear();
+            var abandonedActivating = userA.postForm(app.publicUri("/dashboard/api/twitch/abandon"), Map.of());
+            assertEquals(200, abandonedActivating.statusCode());
+            assertTrue(JSON.readTree(abandonedActivating.body()).path("current").isNull());
+            assertTrue(JSON.readTree(abandonedActivating.body()).path("pending").isNull());
+            assertEquals(List.of("deactivate:5005"), lifecycleHook.events);
+            assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM twitch_grant WHERE twitch_user_id = '5005'", Integer.class));
+            lifecycleHook.failActivate.set(false);
         }
     }
 
@@ -452,9 +479,20 @@ class TwitchPrimaryLinkingHttpTest {
             assertTrue(caps.get("VIP_MANAGEMENT"));
             assertFalse(caps.get("RAID_SHOUTOUTS"));
 
+            // Explicit empty scope array on refresh clears stale scopes immediately.
+            providers.registerTwitchRefresh("refresh-2", "access-3", "refresh-3", 14400,
+                    TWITCH_CLIENT_ID, "5001", "streamer_one", List.of(), 200);
+            clock.advance(Duration.ofHours(4));
+            var emptyScopeRefreshed = assertInstanceOf(TwitchGrants.TokenResult.Available.class,
+                    grants.accessToken(grantId));
+            assertTrue(emptyScopeRefreshed.scopes().isEmpty());
+            var emptyScopeView = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body()).path("current");
+            assertTrue(emptyScopeView.path("reauthorizationRequired").asBoolean());
+            emptyScopeView.path("capabilities").forEach(c -> assertFalse(c.path("ready").asBoolean()));
+
             // Provider revocation (401 validate + 400 refresh) marks grant REAUTHORIZATION_REQUIRED while keeping link.
-            providers.updateTwitchValidation("access-2", TWITCH_CLIENT_ID, "5001", "streamer_one", List.of(), 0, 401);
-            providers.registerTwitchRefresh("refresh-2", "", "", 0, TWITCH_CLIENT_ID, "5001", "streamer_one", List.of(), 400);
+            providers.updateTwitchValidation("access-3", TWITCH_CLIENT_ID, "5001", "streamer_one", List.of(), 0, 401);
+            providers.registerTwitchRefresh("refresh-3", "", "", 0, TWITCH_CLIENT_ID, "5001", "streamer_one", List.of(), 400);
             grants.validateActiveGrants();
             var revokedResult = assertInstanceOf(TwitchGrants.TokenResult.ReauthorizationRequired.class,
                     grants.accessToken(grantId));
@@ -783,11 +821,13 @@ class TwitchPrimaryLinkingHttpTest {
         final List<String> events = new CopyOnWriteArrayList<>();
         final List<StreamerBinding> deactivated = new CopyOnWriteArrayList<>();
         final AtomicBoolean failDeactivate = new AtomicBoolean(false);
+        final AtomicBoolean failActivate = new AtomicBoolean(false);
 
         void reset() {
             events.clear();
             deactivated.clear();
             failDeactivate.set(false);
+            failActivate.set(false);
         }
 
         @Override
@@ -801,6 +841,9 @@ class TwitchPrimaryLinkingHttpTest {
 
         @Override
         public void activate(StreamerBinding binding) {
+            if (failActivate.get()) {
+                throw new IllegalStateException("Simulated activation outage");
+            }
             events.add("activate:" + binding.twitchUserId());
         }
     }

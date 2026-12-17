@@ -112,7 +112,7 @@ public class StreamerLinks {
         return Boolean.TRUE.equals(active);
     }
 
-    public PairingCheck checkPairingAuthority(TwitchActor actor) {
+    public LinkAuthority checkLinkAuthority(TwitchActor actor) {
         var activeGuild = readTx.execute(_ -> {
             if (!hasActiveSession(actor)) {
                 return Optional.<ActiveGuild>empty();
@@ -120,21 +120,21 @@ public class StreamerLinks {
             return progress.findActiveGuild(actor.accountId());
         });
         if (activeGuild == null || activeGuild.isEmpty()) {
-            return new PairingCheck.Allowed(null);
+            return new LinkAuthority.Allowed(null);
         }
         var guild = activeGuild.get();
         return switch (guildDirectory.inspect(guild.guildId(), guild.applicationId())) {
-            case GuildDirectory.LookupResult.Absent _ -> new PairingCheck.BotAbsent();
-            case GuildDirectory.LookupResult.Unavailable _ -> new PairingCheck.DiscordUnavailable();
+            case GuildDirectory.LookupResult.Absent _ -> new LinkAuthority.BotAbsent();
+            case GuildDirectory.LookupResult.Unavailable _ -> new LinkAuthority.DiscordUnavailable();
             case GuildDirectory.LookupResult.Present(var view) -> view.ownerId().equals(actor.discordId())
-                    ? new PairingCheck.Allowed(guild)
-                    : new PairingCheck.NotGuildOwner();
+                    ? new LinkAuthority.Allowed(guild)
+                    : new LinkAuthority.NotGuildOwner();
         };
     }
 
     public CommitOutcome commitFirstLink(TwitchActor actor, VerifiedTwitchGrant verified) {
-        var authority = checkPairingAuthority(actor);
-        if (!(authority instanceof PairingCheck.Allowed(var checkedGuild))) {
+        var authority = checkLinkAuthority(actor);
+        if (!(authority instanceof LinkAuthority.Allowed(var checkedGuild))) {
             return mapAuthorityFailure(authority);
         }
         CommitOutcome outcome;
@@ -162,9 +162,11 @@ public class StreamerLinks {
                         INSERT INTO streamer_link
                             (binding_id, account_id, twitch_user_id, grant_id, state, deadline, retry_at, failures,
                              problem, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, 'ACTIVATING', ?, NULL, 0, NULL, ?, ?)
+                        VALUES (?, ?, ?, ?, 'PENDING_ACTIVATION', ?, NULL, 0, NULL, ?, ?)
                         """, bindingId, actor.accountId(), verified.userId(), grantId, deadline, now, now);
-                audit(actor, verified.userId(), null, bindingId, "LINK", "CONFIRMED");
+                TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                        actor.accountId(), actor.discordId(), verified.userId(), null,
+                        bindingId, "LINK", "CONFIRMED"));
                 return new CommitOutcome.Succeeded(bindingId);
             }));
         } catch (DataIntegrityViolationException _) {
@@ -181,13 +183,7 @@ public class StreamerLinks {
             if (!lockActiveSession(actor)) {
                 return new CommitOutcome.StaleSession();
             }
-            var current = db.query("""
-                    SELECT binding_id, twitch_user_id
-                    FROM streamer_link
-                    WHERE account_id = ? AND state = 'ACTIVE'
-                    FOR UPDATE
-                    """, (rs, _) -> new BindingIdentity(rs.getObject(1, UUID.class), rs.getString(2)),
-                    actor.accountId()).stream().findFirst().orElse(null);
+            var current = lockActiveLink(actor.accountId());
             if (current == null) {
                 return new CommitOutcome.Conflict("NO_ACTIVE_LINK", "No active Twitch streamer is linked to reauthorize.");
             }
@@ -196,14 +192,16 @@ public class StreamerLinks {
                         "Sign in with the same Twitch account to reauthorize your current streamer.");
             }
             grants.upsertAccountGrant(actor.accountId(), verified);
-            audit(actor, verified.userId(), verified.userId(), current.bindingId(), "REAUTHORIZE", "COMPLETE");
+            TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                    actor.accountId(), actor.discordId(), verified.userId(), verified.userId(),
+                    current.bindingId(), "REAUTHORIZE", "COMPLETE"));
             return new CommitOutcome.Succeeded(current.bindingId());
         }));
     }
 
     public CommitOutcome commitReplacement(TwitchActor actor, VerifiedTwitchGrant verified) {
-        var authority = checkPairingAuthority(actor);
-        if (!(authority instanceof PairingCheck.Allowed(var checkedGuild))) {
+        var authority = checkLinkAuthority(actor);
+        if (!(authority instanceof LinkAuthority.Allowed(var checkedGuild))) {
             return mapAuthorityFailure(authority);
         }
         CommitOutcome outcome;
@@ -216,13 +214,7 @@ public class StreamerLinks {
                     return new CommitOutcome.Conflict("GUILD_CHANGED",
                             "Your managed guild changed. Reload and try again.");
                 }
-                var current = db.query("""
-                        SELECT binding_id, twitch_user_id
-                        FROM streamer_link
-                        WHERE account_id = ? AND state = 'ACTIVE'
-                        FOR UPDATE
-                        """, (rs, _) -> new BindingIdentity(rs.getObject(1, UUID.class), rs.getString(2)),
-                        actor.accountId()).stream().findFirst().orElse(null);
+                var current = lockActiveLink(actor.accountId());
                 if (current == null) {
                     return new CommitOutcome.Conflict("NO_ACTIVE_LINK",
                             "No active Twitch streamer is linked to replace.");
@@ -256,7 +248,9 @@ public class StreamerLinks {
                              problem, created_at, updated_at)
                         VALUES (?, ?, ?, ?, 'PENDING_ACTIVATION', ?, NULL, 0, NULL, ?, ?)
                         """, newBindingId, actor.accountId(), verified.userId(), newGrantId, deadline, now, now);
-                audit(actor, verified.userId(), current.twitchUserId(), newBindingId, "REPLACE", "CONFIRMED");
+                TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                        actor.accountId(), actor.discordId(), verified.userId(), current.twitchUserId(),
+                        newBindingId, "REPLACE", "CONFIRMED"));
                 return new CommitOutcome.Succeeded(newBindingId);
             }));
         } catch (DataIntegrityViolationException _) {
@@ -273,13 +267,7 @@ public class StreamerLinks {
             if (!lockActiveSession(actor)) {
                 return ActionOutcome.STALE_SESSION;
             }
-            var current = db.query("""
-                    SELECT binding_id, twitch_user_id
-                    FROM streamer_link
-                    WHERE account_id = ? AND state = 'ACTIVE'
-                    FOR UPDATE
-                    """, (rs, _) -> new BindingIdentity(rs.getObject(1, UUID.class), rs.getString(2)),
-                    actor.accountId()).stream().findFirst().orElse(null);
+            var current = lockActiveLink(actor.accountId());
             if (current == null) {
                 return ActionOutcome.NOT_FOUND;
             }
@@ -289,7 +277,9 @@ public class StreamerLinks {
                     SET state = 'DEACTIVATING', retry_at = NULL, failures = 0, problem = NULL, updated_at = ?
                     WHERE binding_id = ? AND state = 'ACTIVE'
                     """, now, current.bindingId());
-            audit(actor, current.twitchUserId(), null, current.bindingId(), "DETACH", "STARTED");
+            TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                    actor.accountId(), actor.discordId(), current.twitchUserId(), null,
+                    current.bindingId(), "DETACH", "STARTED"));
             return ActionOutcome.OK;
         }));
         if (outcome == ActionOutcome.OK) {
@@ -299,26 +289,7 @@ public class StreamerLinks {
     }
 
     public ActionOutcome abandonPending(TwitchActor actor) {
-        return Objects.requireNonNull(writeTx.execute(_ -> {
-            if (!lockActiveSession(actor)) {
-                return ActionOutcome.STALE_SESSION;
-            }
-            var pending = db.query("""
-                    SELECT binding_id, twitch_user_id, grant_id
-                    FROM streamer_link
-                    WHERE account_id = ? AND state IN ('PENDING_ACTIVATION', 'ACTIVATING')
-                    FOR UPDATE
-                    """, (rs, _) -> new PendingIdentity(
-                    rs.getObject(1, UUID.class), rs.getString(2), rs.getObject(3, UUID.class)),
-                    actor.accountId()).stream().findFirst().orElse(null);
-            if (pending == null) {
-                return ActionOutcome.NOT_FOUND;
-            }
-            db.update("DELETE FROM streamer_link WHERE binding_id = ?", pending.bindingId());
-            grants.deleteIfUnused(pending.grantId());
-            audit(actor, pending.twitchUserId(), null, pending.bindingId(), "REPLACE", "ABANDONED");
-            return ActionOutcome.OK;
-        }));
+        return progress.abandonPending(actor);
     }
 
     public ActionOutcome retryProgress(TwitchActor actor) {
@@ -337,6 +308,16 @@ public class StreamerLinks {
             progress.tryAdvance(actor.accountId());
         }
         return outcome;
+    }
+
+    private @Nullable ActiveLinkRow lockActiveLink(UUID accountId) {
+        return db.query("""
+                SELECT binding_id, twitch_user_id
+                FROM streamer_link
+                WHERE account_id = ? AND state = 'ACTIVE'
+                FOR UPDATE
+                """, (rs, _) -> new ActiveLinkRow(rs.getObject(1, UUID.class), rs.getString(2)),
+                accountId).stream().findFirst().orElse(null);
     }
 
     private List<LinkDetailRow> loadDetails(UUID accountId) {
@@ -399,35 +380,25 @@ public class StreamerLinks {
         return hasActiveSession(actor);
     }
 
-    private void audit(TwitchActor actor, @Nullable String twitchUserId, @Nullable String previousTwitchUserId,
-                       @Nullable UUID bindingId, String action, String outcome) {
-        db.update("""
-                INSERT INTO twitch_audit
-                    (occurred_at, account_id, discord_id, twitch_user_id, previous_twitch_user_id, binding_id, action, outcome)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, Timestamp.from(clock.instant()), actor.accountId(), actor.discordId(), twitchUserId,
-                previousTwitchUserId, bindingId, action, outcome);
-    }
-
-    private static CommitOutcome mapAuthorityFailure(PairingCheck check) {
+    private static CommitOutcome mapAuthorityFailure(LinkAuthority check) {
         return switch (check) {
-            case PairingCheck.NotGuildOwner _ -> new CommitOutcome.Forbidden("NOT_GUILD_OWNER",
+            case LinkAuthority.NotGuildOwner _ -> new CommitOutcome.Forbidden("NOT_GUILD_OWNER",
                     "Only the current Discord guild owner can change the enrolled guild's Twitch streamer.");
-            case PairingCheck.BotAbsent _ -> new CommitOutcome.Conflict("BOT_ABSENT",
+            case LinkAuthority.BotAbsent _ -> new CommitOutcome.Conflict("BOT_ABSENT",
                     "Bot is not installed in your enrolled guild. Invite it again or detach the guild first.");
-            case PairingCheck.DiscordUnavailable _ -> new CommitOutcome.Unavailable("DISCORD_UNAVAILABLE",
+            case LinkAuthority.DiscordUnavailable _ -> new CommitOutcome.Unavailable("DISCORD_UNAVAILABLE",
                     "Discord is temporarily unavailable. Try again.");
-            case PairingCheck.Allowed _ -> throw new IllegalStateException("Unexpected allowed check");
+            case LinkAuthority.Allowed _ -> throw new IllegalStateException("Unexpected allowed check");
         };
     }
 
     public enum ActionOutcome { OK, NOT_FOUND, STALE_SESSION }
 
-    public sealed interface PairingCheck {
-        record Allowed(@Nullable ActiveGuild activeGuild) implements PairingCheck {}
-        record NotGuildOwner() implements PairingCheck {}
-        record BotAbsent() implements PairingCheck {}
-        record DiscordUnavailable() implements PairingCheck {}
+    public sealed interface LinkAuthority {
+        record Allowed(@Nullable ActiveGuild activeGuild) implements LinkAuthority {}
+        record NotGuildOwner() implements LinkAuthority {}
+        record BotAbsent() implements LinkAuthority {}
+        record DiscordUnavailable() implements LinkAuthority {}
     }
 
     public sealed interface CommitOutcome {
@@ -453,10 +424,7 @@ public class StreamerLinks {
     public record StreamerOverview(boolean twitchAvailable, @Nullable LinkView current, @Nullable LinkView pending) {
     }
 
-    private record BindingIdentity(UUID bindingId, String twitchUserId) {
-    }
-
-    private record PendingIdentity(UUID bindingId, String twitchUserId, UUID grantId) {
+    private record ActiveLinkRow(UUID bindingId, String twitchUserId) {
     }
 
     private record LinkDetailRow(UUID bindingId, String twitchUserId, String twitchLogin,

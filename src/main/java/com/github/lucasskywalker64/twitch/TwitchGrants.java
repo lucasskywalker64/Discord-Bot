@@ -10,6 +10,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Timestamp;
@@ -29,6 +31,7 @@ public class TwitchGrants {
     private static final Logger log = LoggerFactory.getLogger(TwitchGrants.class);
     private static final Duration REFRESH_BUFFER = Duration.ofMinutes(15);
     private static final int TRANSACTION_TIMEOUT_SECONDS = 5;
+    private static final int BATCH_LIMIT = 100;
 
     private final InstallationConfigurationService installation;
     private final TwitchOAuthClient client;
@@ -52,87 +55,6 @@ public class TwitchGrants {
         this.writeTx = new TransactionTemplate(transactionManager);
         this.writeTx.setTimeout(TRANSACTION_TIMEOUT_SECONDS);
         this.clock = clock;
-    }
-
-    public enum Status { ACTIVE, REAUTHORIZATION_REQUIRED }
-
-    public sealed interface TokenResult {
-        record Available(String accessToken, Set<String> scopes) implements TokenResult {
-            @Override
-            public String toString() {
-                return "Available[scopes=" + scopes + "]";
-            }
-        }
-
-        record Paused(String reason) implements TokenResult {}
-
-        record ReauthorizationRequired(String reason) implements TokenResult {}
-
-        record NotFound() implements TokenResult {}
-
-        record TemporarilyUnavailable() implements TokenResult {}
-    }
-
-    UUID upsertAccountGrant(UUID accountId, VerifiedTwitchGrant verified) {
-        var now = Timestamp.from(clock.instant());
-        db.update("""
-                INSERT INTO twitch_identity (twitch_user_id, login, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT (twitch_user_id) DO UPDATE
-                    SET login = EXCLUDED.login, updated_at = EXCLUDED.updated_at
-                """, verified.userId(), verified.login(), now);
-
-        UUID existing = db.query("""
-                SELECT id FROM twitch_grant
-                WHERE owner_type = 'ACCOUNT' AND account_id = ? AND twitch_user_id = ?
-                FOR UPDATE
-                """, (rs, _) -> rs.getObject(1, UUID.class), accountId, verified.userId())
-                .stream().findFirst().orElse(null);
-
-        String scopes = TwitchCapability.formatScopes(verified.scopes());
-        Timestamp expiresAt = Timestamp.from(verified.expiresAt());
-        if (existing != null) {
-            db.update("""
-                    UPDATE twitch_grant
-                    SET twitch_client_id = ?, access_token = ?, refresh_token = ?, expires_at = ?,
-                        scopes = ?, status = 'ACTIVE', status_reason = NULL, last_validated_at = ?, updated_at = ?
-                    WHERE id = ?
-                    """, verified.clientId(), verified.accessToken(), verified.refreshToken(), expiresAt,
-                    scopes, now, now, existing);
-            return existing;
-        }
-        UUID id = UUID.randomUUID();
-        db.update("""
-                INSERT INTO twitch_grant
-                    (id, owner_type, account_id, twitch_user_id, twitch_client_id, access_token, refresh_token,
-                     expires_at, scopes, status, status_reason, last_validated_at, updated_at)
-                VALUES (?, 'ACCOUNT', ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, ?, ?)
-                """, id, accountId, verified.userId(), verified.clientId(), verified.accessToken(),
-                verified.refreshToken(), expiresAt, scopes, now, now);
-        return id;
-    }
-
-    boolean deleteIfUnused(UUID grantId) {
-        Boolean inStreamerLink = db.queryForObject(
-                "SELECT EXISTS (SELECT 1 FROM streamer_link WHERE grant_id = ?)", Boolean.class, grantId);
-        if (Boolean.TRUE.equals(inStreamerLink)) {
-            return false;
-        }
-        for (var consumer : consumers) {
-            if (consumer.isGrantInUse(grantId)) {
-                return false;
-            }
-        }
-        try {
-            int deleted = db.update("DELETE FROM twitch_grant WHERE id = ?", grantId);
-            if (deleted > 0) {
-                grantLocks.remove(grantId);
-                return true;
-            }
-            return false;
-        } catch (DataIntegrityViolationException _) {
-            return false;
-        }
     }
 
     public TokenResult accessToken(UUID grantId) {
@@ -172,9 +94,12 @@ public class TwitchGrants {
         if (!settings.enabled() || settings.clientId() == null || settings.clientSecret() == null) {
             return;
         }
-        List<UUID> activeGrantIds = readTx.execute(_ -> db.query(
-                "SELECT id FROM twitch_grant WHERE status = 'ACTIVE'",
-                (rs, _) -> rs.getObject(1, UUID.class)));
+        List<UUID> activeGrantIds = readTx.execute(_ -> db.query("""
+                SELECT id FROM twitch_grant
+                WHERE status = 'ACTIVE'
+                ORDER BY last_validated_at ASC NULLS FIRST
+                LIMIT ?
+                """, (rs, _) -> rs.getObject(1, UUID.class), BATCH_LIMIT));
         if (activeGrantIds == null || activeGrantIds.isEmpty()) {
             return;
         }
@@ -183,7 +108,70 @@ public class TwitchGrants {
         }
     }
 
-    void validateGrant(UUID grantId, TwitchOAuthSettings settings) {
+    UUID upsertAccountGrant(UUID accountId, VerifiedTwitchGrant verified) {
+        var now = Timestamp.from(clock.instant());
+        db.update("""
+                INSERT INTO twitch_identity (twitch_user_id, login, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (twitch_user_id) DO UPDATE
+                    SET login = EXCLUDED.login, updated_at = EXCLUDED.updated_at
+                """, verified.userId(), verified.login(), now);
+
+        UUID existing = db.query("""
+                SELECT id FROM twitch_grant
+                WHERE owner_type = 'ACCOUNT' AND account_id = ? AND twitch_user_id = ?
+                FOR UPDATE
+                """, (rs, _) -> rs.getObject(1, UUID.class), accountId, verified.userId())
+                .stream().findFirst().orElse(null);
+
+        String scopes = TwitchCapability.formatScopes(verified.scopes());
+        Timestamp expiresAt = Timestamp.from(verified.expiresAt());
+        if (existing != null) {
+            db.update("""
+                    UPDATE twitch_grant
+                    SET twitch_client_id = ?, access_token = ?, refresh_token = ?, expires_at = ?,
+                        scopes = ?, status = 'ACTIVE', status_reason = NULL, last_validated_at = ?,
+                        updated_at = ?, version = version + 1
+                    WHERE id = ?
+                    """, verified.clientId(), verified.accessToken(), verified.refreshToken(), expiresAt,
+                    scopes, now, now, existing);
+            return existing;
+        }
+        UUID id = UUID.randomUUID();
+        db.update("""
+                INSERT INTO twitch_grant
+                    (id, owner_type, account_id, twitch_user_id, twitch_client_id, access_token, refresh_token,
+                     expires_at, scopes, status, status_reason, last_validated_at, updated_at, version)
+                VALUES (?, 'ACCOUNT', ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, ?, ?, 0)
+                """, id, accountId, verified.userId(), verified.clientId(), verified.accessToken(),
+                verified.refreshToken(), expiresAt, scopes, now, now);
+        return id;
+    }
+
+    boolean deleteIfUnused(UUID grantId) {
+        Boolean inStreamerLink = db.queryForObject(
+                "SELECT EXISTS (SELECT 1 FROM streamer_link WHERE grant_id = ?)", Boolean.class, grantId);
+        if (Boolean.TRUE.equals(inStreamerLink)) {
+            return false;
+        }
+        for (var consumer : consumers) {
+            if (consumer.isGrantInUse(grantId)) {
+                return false;
+            }
+        }
+        try {
+            int deleted = db.update("DELETE FROM twitch_grant WHERE id = ?", grantId);
+            if (deleted > 0) {
+                evictLockAfterCommit(grantId);
+                return true;
+            }
+            return false;
+        } catch (DataIntegrityViolationException _) {
+            return false;
+        }
+    }
+
+    private void validateGrant(UUID grantId, TwitchOAuthSettings settings) {
         var lock = grantLocks.computeIfAbsent(grantId, _ -> new ReentrantLock());
         lock.lock();
         try {
@@ -224,22 +212,32 @@ public class TwitchGrants {
     private TokenResult refreshLocked(TwitchOAuthSettings settings, StoredGrant grant) {
         try {
             var refreshed = client.refresh(settings, grant.refreshToken());
-            Set<String> effectiveScopes = refreshed.scopes().isEmpty() ? grant.scopes() : refreshed.scopes();
+            Set<String> effectiveScopes = refreshed.scopes() != null ? refreshed.scopes() : grant.scopes();
             boolean scopesShrank = !effectiveScopes.containsAll(grant.scopes());
             var now = Timestamp.from(clock.instant());
-            writeTx.executeWithoutResult(_ -> {
+            TokenResult outcome = writeTx.execute(_ -> {
+                String discordId = lockAccountDiscordId(grant.accountId());
                 int updated = db.update("""
                         UPDATE twitch_grant
                         SET access_token = ?, refresh_token = ?, expires_at = ?, scopes = ?,
-                            status = 'ACTIVE', status_reason = NULL, last_validated_at = ?, updated_at = ?
-                        WHERE id = ? AND twitch_client_id = ?
+                            status = 'ACTIVE', status_reason = NULL, last_validated_at = ?,
+                            updated_at = ?, version = version + 1
+                        WHERE id = ? AND twitch_client_id = ? AND version = ?
                         """, refreshed.accessToken(), refreshed.refreshToken(), Timestamp.from(refreshed.expiresAt()),
-                        TwitchCapability.formatScopes(effectiveScopes), now, now, grant.id(), settings.clientId());
-                if (updated == 1 && scopesShrank && grant.accountId() != null) {
-                    auditGrantChange(grant.accountId(), grant.twitchUserId(), "SCOPES_CHANGED", "PARTIAL");
+                        TwitchCapability.formatScopes(effectiveScopes), now, now,
+                        grant.id(), settings.clientId(), grant.version());
+                if (updated == 1) {
+                    if (scopesShrank && grant.accountId() != null && discordId != null) {
+                        auditGrantChange(grant.accountId(), discordId, grant.twitchUserId(),
+                                "SCOPES_CHANGED", "PARTIAL");
+                    }
+                    return new TokenResult.Available(refreshed.accessToken(), effectiveScopes);
                 }
+                return loadGrant(grant.id())
+                        .map(latest -> toTokenResult(latest, settings.clientId()))
+                        .orElseGet(TokenResult.NotFound::new);
             });
-            return new TokenResult.Available(refreshed.accessToken(), effectiveScopes);
+            return Objects.requireNonNull(outcome);
         } catch (TwitchOAuthClient.PermanentRejection _) {
             markReauthorizationRequired(grant, "REVOKED");
             return new TokenResult.ReauthorizationRequired("REVOKED");
@@ -254,16 +252,21 @@ public class TwitchGrants {
         var ts = Timestamp.from(now);
         boolean scopesShrank = !validated.scopes().containsAll(grant.scopes());
         writeTx.executeWithoutResult(_ -> {
-            db.update("UPDATE twitch_identity SET login = ?, updated_at = ? WHERE twitch_user_id = ?",
-                    validated.login(), ts, grant.twitchUserId());
+            String discordId = lockAccountDiscordId(grant.accountId());
             int updated = db.update("""
                     UPDATE twitch_grant
-                    SET scopes = ?, expires_at = ?, last_validated_at = ?, updated_at = ?
-                    WHERE id = ? AND status = 'ACTIVE'
+                    SET scopes = ?, expires_at = ?, last_validated_at = ?, updated_at = ?, version = version + 1
+                    WHERE id = ? AND status = 'ACTIVE' AND version = ?
                     """, TwitchCapability.formatScopes(validated.scopes()),
-                    Timestamp.from(now.plusSeconds(validated.expiresInSeconds())), ts, ts, grant.id());
-            if (updated == 1 && scopesShrank && grant.accountId() != null) {
-                auditGrantChange(grant.accountId(), grant.twitchUserId(), "SCOPES_CHANGED", "PARTIAL");
+                    Timestamp.from(now.plusSeconds(validated.expiresInSeconds())), ts, ts,
+                    grant.id(), grant.version());
+            if (updated == 1) {
+                db.update("UPDATE twitch_identity SET login = ?, updated_at = ? WHERE twitch_user_id = ?",
+                        validated.login(), ts, grant.twitchUserId());
+                if (scopesShrank && grant.accountId() != null && discordId != null) {
+                    auditGrantChange(grant.accountId(), discordId, grant.twitchUserId(),
+                            "SCOPES_CHANGED", "PARTIAL");
+                }
             }
         });
     }
@@ -271,38 +274,64 @@ public class TwitchGrants {
     private void markReauthorizationRequired(StoredGrant grant, String reason) {
         var ts = Timestamp.from(clock.instant());
         writeTx.executeWithoutResult(_ -> {
+            String discordId = lockAccountDiscordId(grant.accountId());
             int updated = db.update("""
                     UPDATE twitch_grant
-                    SET status = 'REAUTHORIZATION_REQUIRED', status_reason = ?, updated_at = ?
-                    WHERE id = ? AND status = 'ACTIVE'
-                    """, reason, ts, grant.id());
-            if (updated == 1 && grant.accountId() != null) {
-                auditGrantChange(grant.accountId(), grant.twitchUserId(), "GRANT_INVALIDATED", reason);
+                    SET status = 'REAUTHORIZATION_REQUIRED', status_reason = ?, updated_at = ?, version = version + 1
+                    WHERE id = ? AND status = 'ACTIVE' AND version = ?
+                    """, reason, ts, grant.id(), grant.version());
+            if (updated == 1 && grant.accountId() != null && discordId != null) {
+                auditGrantChange(grant.accountId(), discordId, grant.twitchUserId(), "GRANT_INVALIDATED", reason);
             }
         });
     }
 
-    private void auditGrantChange(UUID accountId, String twitchUserId, String action, String outcome) {
-        String discordId = db.query(
-                "SELECT discord_id FROM dashboard_account WHERE id = ?",
-                (rs, _) -> rs.getString(1), accountId).stream().findFirst().orElse(null);
-        if (discordId == null) {
-            return;
+    private @Nullable String lockAccountDiscordId(@Nullable UUID accountId) {
+        if (accountId == null) {
+            return null;
         }
+        return db.query(
+                "SELECT discord_id FROM dashboard_account WHERE id = ? FOR UPDATE",
+                (rs, _) -> rs.getString(1), accountId).stream().findFirst().orElse(null);
+    }
+
+    private void auditGrantChange(UUID accountId, String discordId, String twitchUserId,
+                                  String action, String outcome) {
         UUID bindingId = db.query(
                 "SELECT binding_id FROM streamer_link WHERE account_id = ? AND twitch_user_id = ?",
                 (rs, _) -> rs.getObject(1, UUID.class), accountId, twitchUserId).stream().findFirst().orElse(null);
-        db.update("""
-                INSERT INTO twitch_audit
-                    (occurred_at, account_id, discord_id, twitch_user_id, previous_twitch_user_id, binding_id, action, outcome)
-                VALUES (?, ?, ?, ?, NULL, ?, ?, ?)
-                """, Timestamp.from(clock.instant()), accountId, discordId, twitchUserId, bindingId, action, outcome);
+        TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                accountId, discordId, twitchUserId, null, bindingId, action, outcome));
+    }
+
+    private void evictLockAfterCommit(UUID grantId) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    grantLocks.remove(grantId);
+                }
+            });
+        } else {
+            grantLocks.remove(grantId);
+        }
+    }
+
+    private static TokenResult toTokenResult(StoredGrant grant, String currentClientId) {
+        if (!Objects.equals(grant.twitchClientId(), currentClientId)) {
+            return new TokenResult.ReauthorizationRequired("CLIENT_CHANGED");
+        }
+        if (grant.status() == Status.REAUTHORIZATION_REQUIRED) {
+            return new TokenResult.ReauthorizationRequired(
+                    grant.statusReason() == null ? "REVOKED" : grant.statusReason());
+        }
+        return new TokenResult.Available(grant.accessToken(), grant.scopes());
     }
 
     private Optional<StoredGrant> loadGrant(UUID grantId) {
         return db.query("""
                 SELECT id, account_id, twitch_user_id, twitch_client_id, access_token, refresh_token,
-                       expires_at, scopes, status, status_reason
+                       expires_at, scopes, status, status_reason, version
                 FROM twitch_grant
                 WHERE id = ?
                 """, (rs, _) -> new StoredGrant(
@@ -315,11 +344,31 @@ public class TwitchGrants {
                 rs.getTimestamp(7).toInstant(),
                 TwitchCapability.parseScopes(rs.getString(8)),
                 Status.valueOf(rs.getString(9)),
-                rs.getString(10)), grantId).stream().findFirst();
+                rs.getString(10),
+                rs.getLong(11)), grantId).stream().findFirst();
+    }
+
+    public enum Status { ACTIVE, REAUTHORIZATION_REQUIRED }
+
+    public sealed interface TokenResult {
+        record Available(String accessToken, Set<String> scopes) implements TokenResult {
+            @Override
+            public String toString() {
+                return "Available[scopes=" + scopes + "]";
+            }
+        }
+
+        record Paused(String reason) implements TokenResult {}
+
+        record ReauthorizationRequired(String reason) implements TokenResult {}
+
+        record NotFound() implements TokenResult {}
+
+        record TemporarilyUnavailable() implements TokenResult {}
     }
 
     private record StoredGrant(UUID id, @Nullable UUID accountId, String twitchUserId, String twitchClientId,
                                String accessToken, String refreshToken, Instant expiresAt, Set<String> scopes,
-                               Status status, @Nullable String statusReason) {
+                               Status status, @Nullable String statusReason, long version) {
     }
 }

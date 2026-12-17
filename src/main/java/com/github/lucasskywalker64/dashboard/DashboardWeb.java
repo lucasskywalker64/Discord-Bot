@@ -83,7 +83,7 @@ class DashboardWeb implements WebMvcConfigurer {
                         .referrerPolicy(policy -> policy.policy(ReferrerPolicy.NO_REFERRER))
                         .contentSecurityPolicy(csp -> csp.policyDirectives(
                                 "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
-                                        + "form-action 'self' https://discord.com " + twitchOrigin)))
+                                        + "form-action 'self' https://discord.com https://www.twitch.tv " + twitchOrigin)))
                 .authorizeHttpRequests(requests -> requests
                         .requestMatchers(HttpMethod.GET, "/dashboard", "/dashboard/", "/dashboard/index.html",
                                 "/dashboard/assets/**", "/dashboard/api/session",

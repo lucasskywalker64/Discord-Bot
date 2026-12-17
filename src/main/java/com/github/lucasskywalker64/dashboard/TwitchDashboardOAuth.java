@@ -164,24 +164,27 @@ public class TwitchDashboardOAuth {
         if (proofs.size() >= MAX_ATTEMPTS && !proofs.containsKey(key)) {
             throw new AttemptsFull();
         }
-        proofs.put(key, new Proof(DashboardTokens.create(), attempt.revision(), attempt.intent().purpose(),
-                accountId, current, proposed, now.plus(ATTEMPT_LIFETIME)));
+        proofs.put(key, new Proof(DashboardTokens.create(), attempt.browser(), attempt.revision(),
+                attempt.intent().purpose(), accountId, current, proposed, now.plus(ATTEMPT_LIFETIME)));
     }
 
-    synchronized @Nullable Proof proof(@Nullable String sessionId) {
-        if (sessionId == null) {
+    synchronized @Nullable Proof proof(@Nullable String sessionId, @Nullable String browser) {
+        if (sessionId == null || browser == null) {
             return null;
         }
         var proof = proofs.get(sessionId);
-        if (proof != null && !clock.instant().isBefore(proof.expiresAt())) {
+        if (proof == null) {
+            return null;
+        }
+        if (!clock.instant().isBefore(proof.expiresAt())) {
             proofs.remove(sessionId);
             return null;
         }
-        return proof;
+        return Objects.equals(proof.browser(), browser) ? proof : null;
     }
 
-    synchronized @Nullable Proof confirm(@Nullable String sessionId, String confirmation) {
-        var proof = proof(sessionId);
+    synchronized @Nullable Proof confirm(@Nullable String sessionId, @Nullable String browser, String confirmation) {
+        var proof = proof(sessionId, browser);
         if (proof == null || !proof.confirmation().equals(confirmation)) {
             return null;
         }
@@ -234,7 +237,7 @@ public class TwitchDashboardOAuth {
     record Attempt(String browser, long revision, Intent intent, Instant expiresAt) {
     }
 
-    record Proof(String confirmation, long revision, Purpose purpose, UUID accountId,
+    record Proof(String confirmation, String browser, long revision, Purpose purpose, UUID accountId,
                  @Nullable IdentityView current, VerifiedTwitchGrant proposed, Instant expiresAt) {
     }
 

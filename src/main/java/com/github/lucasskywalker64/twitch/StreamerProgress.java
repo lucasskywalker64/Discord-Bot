@@ -25,6 +25,9 @@ public class StreamerProgress {
     private static final Logger log = LoggerFactory.getLogger(StreamerProgress.class);
     private static final int TRANSACTION_TIMEOUT_SECONDS = 5;
     private static final int MAX_STEPS_PER_PASS = 4;
+    private static final int BATCH_LIMIT = 100;
+    private static final long MAX_BACKOFF_SECONDS = 300L;
+    private static final int MAX_BACKOFF_SHIFT = 8;
 
     private final TwitchGrants grants;
     private final GuildDirectory guildDirectory;
@@ -53,12 +56,15 @@ public class StreamerProgress {
     public void resume() {
         var now = Timestamp.from(clock.instant());
         List<UUID> accountIds = readTx.execute(_ -> db.query("""
-                SELECT DISTINCT account_id
+                SELECT account_id
                 FROM streamer_link
                 WHERE (deadline IS NOT NULL AND deadline <= ?)
                    OR (state IN ('DEACTIVATING', 'PENDING_ACTIVATION', 'ACTIVATING')
                        AND (retry_at IS NULL OR retry_at <= ?))
-                """, (rs, _) -> rs.getObject(1, UUID.class), now, now));
+                GROUP BY account_id
+                ORDER BY MIN(deadline) ASC NULLS LAST
+                LIMIT ?
+                """, (rs, _) -> rs.getObject(1, UUID.class), now, now, BATCH_LIMIT));
         if (accountIds == null || accountIds.isEmpty()) {
             return;
         }
@@ -71,13 +77,87 @@ public class StreamerProgress {
         var lock = accountLocks.computeIfAbsent(accountId, _ -> new ReentrantLock());
         lock.lock();
         try {
-            for (int step = 0; step < MAX_STEPS_PER_PASS; step++) {
-                if (!advanceOnce(accountId)) {
-                    break;
-                }
-            }
+            advanceLocked(accountId);
         } finally {
             lock.unlock();
+        }
+    }
+
+    StreamerLinks.ActionOutcome abandonPending(TwitchActor actor) {
+        var lock = accountLocks.computeIfAbsent(actor.accountId(), _ -> new ReentrantLock());
+        lock.lock();
+        try {
+            var result = Objects.requireNonNull(writeTx.execute(_ -> {
+                if (!lockActiveSession(actor)) {
+                    return AbandonResult.STALE_SESSION;
+                }
+                var pending = db.query("""
+                        SELECT binding_id, twitch_user_id, grant_id, state
+                        FROM streamer_link
+                        WHERE account_id = ? AND state IN ('PENDING_ACTIVATION', 'ACTIVATING')
+                        FOR UPDATE
+                        """, (rs, _) -> new PendingRow(
+                        rs.getObject(1, UUID.class), rs.getString(2),
+                        rs.getObject(3, UUID.class), LinkState.valueOf(rs.getString(4))),
+                        actor.accountId()).stream().findFirst().orElse(null);
+                if (pending == null) {
+                    return AbandonResult.NOT_FOUND;
+                }
+                boolean hasCurrent = Boolean.TRUE.equals(db.queryForObject("""
+                        SELECT EXISTS (
+                            SELECT 1 FROM streamer_link
+                            WHERE account_id = ? AND state IN ('ACTIVE', 'DEACTIVATING')
+                        )
+                        """, Boolean.class, actor.accountId()));
+                String action = hasCurrent ? "REPLACE" : "LINK";
+                if (pending.state() == LinkState.ACTIVATING) {
+                    var now = Timestamp.from(clock.instant());
+                    db.update("""
+                            UPDATE streamer_link
+                            SET state = 'DEACTIVATING', deadline = NULL, retry_at = NULL,
+                                failures = 0, problem = NULL, updated_at = ?
+                            WHERE binding_id = ? AND state = 'ACTIVATING'
+                            """, now, pending.bindingId());
+                    TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                            actor.accountId(), actor.discordId(), pending.twitchUserId(), null,
+                            pending.bindingId(), action, "ABANDONED"));
+                    return AbandonResult.NEEDS_TEARDOWN;
+                }
+                db.update("DELETE FROM streamer_link WHERE binding_id = ? AND state = 'PENDING_ACTIVATION'",
+                        pending.bindingId());
+                grants.deleteIfUnused(pending.grantId());
+                TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                        actor.accountId(), actor.discordId(), pending.twitchUserId(), null,
+                        pending.bindingId(), action, "ABANDONED"));
+                return AbandonResult.DONE;
+            }));
+            if (result == AbandonResult.NEEDS_TEARDOWN) {
+                advanceLocked(actor.accountId());
+            }
+            return switch (result) {
+                case DONE, NEEDS_TEARDOWN -> StreamerLinks.ActionOutcome.OK;
+                case NOT_FOUND -> StreamerLinks.ActionOutcome.NOT_FOUND;
+                case STALE_SESSION -> StreamerLinks.ActionOutcome.STALE_SESSION;
+            };
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    Optional<ActiveGuild> findActiveGuild(UUID accountId) {
+        return db.query("""
+                SELECT guild_id, application_id
+                FROM guild_claim
+                WHERE account_id = ? AND state = 'ACTIVE'
+                """, (rs, _) -> new ActiveGuild(rs.getString(1), rs.getString(2)),
+                accountId).stream().findFirst();
+    }
+
+    private void advanceLocked(UUID accountId) {
+        for (int step = 0; step < MAX_STEPS_PER_PASS; step++) {
+            if (!advanceOnce(accountId)) {
+                break;
+            }
         }
     }
 
@@ -124,14 +204,36 @@ public class StreamerProgress {
             if (account.isEmpty()) {
                 return;
             }
-            int deleted = db.update("""
-                    DELETE FROM streamer_link
-                    WHERE binding_id = ? AND state IN ('PENDING_ACTIVATION', 'ACTIVATING')
-                    """, pending.bindingId());
+            boolean hasCurrent = Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM streamer_link
+                        WHERE account_id = ? AND state IN ('ACTIVE', 'DEACTIVATING')
+                    )
+                    """, Boolean.class, pending.accountId()));
+            String action = hasCurrent ? "REPLACE" : "LINK";
+            if (pending.state() == LinkState.ACTIVATING) {
+                var now = Timestamp.from(clock.instant());
+                int updated = db.update("""
+                        UPDATE streamer_link
+                        SET state = 'DEACTIVATING', deadline = NULL, retry_at = NULL,
+                            failures = 0, problem = NULL, updated_at = ?
+                        WHERE binding_id = ? AND state = 'ACTIVATING'
+                        """, now, pending.bindingId());
+                if (updated == 1) {
+                    TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                            pending.accountId(), account.get().discordId(), pending.twitchUserId(), null,
+                            pending.bindingId(), action, "EXPIRED"));
+                }
+                return;
+            }
+            int deleted = db.update(
+                    "DELETE FROM streamer_link WHERE binding_id = ? AND state = 'PENDING_ACTIVATION'",
+                    pending.bindingId());
             if (deleted == 1) {
                 grants.deleteIfUnused(pending.grantId());
-                audit(pending.accountId(), account.get().discordId(), pending.twitchUserId(), null,
-                        pending.bindingId(), "REPLACE", "EXPIRED");
+                TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                        pending.accountId(), account.get().discordId(), pending.twitchUserId(), null,
+                        pending.bindingId(), action, "EXPIRED"));
             }
         });
     }
@@ -160,8 +262,9 @@ public class StreamerProgress {
                 return false;
             }
             grants.deleteIfUnused(deactivating.grantId());
-            audit(deactivating.accountId(), account.get().discordId(), deactivating.twitchUserId(), null,
-                    deactivating.bindingId(), "DEACTIVATE", "COMPLETE");
+            TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                    deactivating.accountId(), account.get().discordId(), deactivating.twitchUserId(), null,
+                    deactivating.bindingId(), "DEACTIVATE", "COMPLETE"));
             db.update("""
                     UPDATE streamer_link
                     SET retry_at = NULL, problem = NULL, updated_at = ?
@@ -240,8 +343,9 @@ public class StreamerProgress {
                     pending.bindingId());
             if (deleted == 1) {
                 grants.deleteIfUnused(pending.grantId());
-                audit(pending.accountId(), account.get().discordId(), pending.twitchUserId(), null,
-                        pending.bindingId(), "REPLACE", outcome);
+                TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                        pending.accountId(), account.get().discordId(), pending.twitchUserId(), null,
+                        pending.bindingId(), "REPLACE", outcome));
             }
         });
     }
@@ -268,11 +372,11 @@ public class StreamerProgress {
                     UPDATE streamer_link
                     SET state = 'ACTIVE', deadline = NULL, retry_at = NULL, failures = 0, problem = NULL, updated_at = ?
                     WHERE binding_id = ? AND state = 'ACTIVATING'
-                      AND (deadline IS NULL OR deadline > ?)
-                    """, now, activating.bindingId(), now);
+                    """, now, activating.bindingId());
             if (updated == 1) {
-                audit(activating.accountId(), account.get().discordId(), activating.twitchUserId(), null,
-                        activating.bindingId(), "ACTIVATE", "COMPLETE");
+                TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                        activating.accountId(), account.get().discordId(), activating.twitchUserId(), null,
+                        activating.bindingId(), "ACTIVATE", "COMPLETE"));
                 return true;
             }
             return false;
@@ -280,7 +384,7 @@ public class StreamerProgress {
     }
 
     private void recordFailure(LinkRow link, String reason) {
-        long delaySeconds = Math.min(300L, 2L << Math.min(link.failures(), 8));
+        long delaySeconds = Math.min(MAX_BACKOFF_SECONDS, 2L << Math.min(link.failures(), MAX_BACKOFF_SHIFT));
         var now = clock.instant();
         writeTx.executeWithoutResult(_ -> db.update("""
                 UPDATE streamer_link
@@ -316,6 +420,26 @@ public class StreamerProgress {
                 accountId).stream().findFirst();
     }
 
+    private boolean lockActiveSession(TwitchActor actor) {
+        var version = db.query(
+                "SELECT discord_login_version FROM dashboard_account WHERE id = ? FOR UPDATE",
+                (rs, _) -> rs.getLong(1), actor.accountId()).stream().findFirst().orElse(null);
+        if (version == null || version != actor.loginVersion()) {
+            return false;
+        }
+        Boolean valid = db.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM dashboard_session s
+                    JOIN dashboard_account a ON a.id = s.account_id
+                    WHERE s.id = ? AND s.account_id = ? AND s.login_version = ?
+                      AND a.discord_login_version = ? AND s.expires_at > ?
+                )
+                """, Boolean.class, actor.sessionId(), actor.accountId(), actor.loginVersion(),
+                actor.loginVersion(), Timestamp.from(clock.instant()));
+        return Boolean.TRUE.equals(valid);
+    }
+
     private @Nullable PromotionContext readPromotionContext(UUID accountId) {
         var discordId = db.query(
                 "SELECT discord_id FROM dashboard_account WHERE id = ?",
@@ -326,32 +450,17 @@ public class StreamerProgress {
         return new PromotionContext(discordId, findActiveGuild(accountId).orElse(null));
     }
 
-    Optional<ActiveGuild> findActiveGuild(UUID accountId) {
-        return db.query("""
-                SELECT guild_id, application_id
-                FROM guild_claim
-                WHERE account_id = ? AND state = 'ACTIVE'
-                """, (rs, _) -> new ActiveGuild(rs.getString(1), rs.getString(2)),
-                accountId).stream().findFirst();
-    }
-
-    private void audit(UUID accountId, String discordId, @Nullable String twitchUserId,
-                       @Nullable String previousTwitchUserId, @Nullable UUID bindingId,
-                       String action, String outcome) {
-        db.update("""
-                INSERT INTO twitch_audit
-                    (occurred_at, account_id, discord_id, twitch_user_id, previous_twitch_user_id, binding_id, action, outcome)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, Timestamp.from(clock.instant()), accountId, discordId, twitchUserId, previousTwitchUserId,
-                bindingId, action, outcome);
-    }
-
     enum LinkState { ACTIVE, DEACTIVATING, PENDING_ACTIVATION, ACTIVATING }
+
+    private enum AbandonResult { DONE, NEEDS_TEARDOWN, NOT_FOUND, STALE_SESSION }
 
     record ActiveGuild(String guildId, @Nullable String applicationId) {
     }
 
     private record AccountRow(UUID id, String discordId) {
+    }
+
+    private record PendingRow(UUID bindingId, String twitchUserId, UUID grantId, LinkState state) {
     }
 
     private record PromotionContext(String discordId, @Nullable ActiveGuild activeGuild) {
