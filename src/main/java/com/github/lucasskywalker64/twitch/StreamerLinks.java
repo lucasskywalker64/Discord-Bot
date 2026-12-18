@@ -314,8 +314,8 @@ public class StreamerLinks {
         return outcome;
     }
 
-    public ActionOutcome abandonPending(TwitchActor actor) {
-        return progress.abandonPending(actor);
+    public ActionOutcome abandonPending(TwitchActor actor, UUID expectedBindingId) {
+        return progress.abandonPending(actor, expectedBindingId);
     }
 
     public ActionOutcome retryProgress(TwitchActor actor) {

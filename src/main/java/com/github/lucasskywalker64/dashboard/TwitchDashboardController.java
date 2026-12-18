@@ -230,8 +230,9 @@ class TwitchDashboardController {
     }
 
     @PostMapping("/dashboard/api/twitch/abandon")
-    ResponseEntity<?> abandon(@AuthenticationPrincipal Principal principal, HttpServletRequest request) {
-        return respondAction(principal, request, streamerLinks.abandonPending(actor(principal)),
+    ResponseEntity<?> abandon(@AuthenticationPrincipal Principal principal,
+                              @RequestParam UUID bindingId, HttpServletRequest request) {
+        return respondAction(principal, request, streamerLinks.abandonPending(actor(principal), bindingId),
                 "No pending Twitch replacement was found.");
     }
 

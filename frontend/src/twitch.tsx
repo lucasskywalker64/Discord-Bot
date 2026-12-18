@@ -501,7 +501,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
           <button className="secondary" type="button" disabled={busy}
             onClick={() => void postOverview("abandon", current
               ? "Pending Twitch replacement abandoned."
-              : "Pending Twitch connection cancelled.")}>
+              : "Pending Twitch connection cancelled.", { bindingId: pending.bindingId })}>
             {current ? "Abandon replacement" : "Cancel connection"}
           </button>
         </div>

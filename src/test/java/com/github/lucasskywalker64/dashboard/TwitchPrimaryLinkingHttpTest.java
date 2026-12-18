@@ -22,6 +22,7 @@ import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -354,9 +355,19 @@ class TwitchPrimaryLinkingHttpTest {
             assertTrue(location(userA.get(app.publicUri(twitchCallback(auth4, "code-5004")))).contains("twitch=confirm"));
             String confirm4 = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).body())
                     .path("confirmation").asText();
-            assertEquals(200, userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
-                    Map.of("confirmation", confirm4)).statusCode());
-            var abandoned = userA.postForm(app.publicUri("/dashboard/api/twitch/abandon"), Map.of());
+            var replaceConfirmResp = userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
+                    Map.of("confirmation", confirm4));
+            assertEquals(200, replaceConfirmResp.statusCode());
+            String pending4Id = JSON.readTree(replaceConfirmResp.body()).path("pending").path("bindingId").asText();
+            // Stale bindingId on abandon returns 409 link_changed and keeps the pending reservation intact.
+            var staleAbandon = userA.postForm(app.publicUri("/dashboard/api/twitch/abandon"),
+                    Map.of("bindingId", UUID.randomUUID().toString()));
+            assertEquals(409, staleAbandon.statusCode());
+            assertEquals("link_changed", JSON.readTree(staleAbandon.body()).path("code").asText());
+            assertEquals(pending4Id, JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body())
+                    .path("pending").path("bindingId").asText());
+            var abandoned = userA.postForm(app.publicUri("/dashboard/api/twitch/abandon"),
+                    Map.of("bindingId", pending4Id));
             assertEquals(200, abandoned.statusCode());
             var afterAbandon = JSON.readTree(abandoned.body());
             assertTrue(afterAbandon.path("pending").isNull());
@@ -378,9 +389,12 @@ class TwitchPrimaryLinkingHttpTest {
             var activatingResp = userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
                     Map.of("confirmation", confirm5));
             assertEquals(200, activatingResp.statusCode());
-            assertEquals("ACTIVATING", JSON.readTree(activatingResp.body()).path("pending").path("state").asText());
+            var activatingJson = JSON.readTree(activatingResp.body());
+            assertEquals("ACTIVATING", activatingJson.path("pending").path("state").asText());
+            String pending5Id = activatingJson.path("pending").path("bindingId").asText();
             lifecycleHook.events.clear();
-            var abandonedActivating = userA.postForm(app.publicUri("/dashboard/api/twitch/abandon"), Map.of());
+            var abandonedActivating = userA.postForm(app.publicUri("/dashboard/api/twitch/abandon"),
+                    Map.of("bindingId", pending5Id));
             assertEquals(200, abandonedActivating.statusCode());
             assertTrue(JSON.readTree(abandonedActivating.body()).path("current").isNull());
             assertTrue(JSON.readTree(abandonedActivating.body()).path("pending").isNull());
@@ -510,6 +524,62 @@ class TwitchPrimaryLinkingHttpTest {
             assertEquals("OWNERSHIP_LOST", cancelledJson.path("lastCancellation").path("reason").asText());
             assertEquals(List.of("deactivate:5002"), lifecycleHook.events);
 
+            // Concurrent Discord login replacement during hook.activate invalidates stale approval and tears down hooks.
+            providers.registerTwitchCode("code-5003", "access-5003", "refresh-5003", 14400,
+                    TWITCH_CLIENT_ID, "5003", "streamer_three", ALL_SCOPES);
+            providers.guildOwners.put("111", "101");
+            var flippedToNonOwner = new AtomicBoolean();
+            lifecycleHook.events.clear();
+            lifecycleHook.onActivate = () -> {
+                if (flippedToNonOwner.compareAndSet(false, true)) {
+                    db.update("UPDATE dashboard_account SET discord_id = '202' WHERE discord_id = '101'");
+                }
+            };
+            String staleApproveAuth = startTwitchFlow(app, userA, "link");
+            assertTrue(location(userA.get(app.publicUri(twitchCallback(staleApproveAuth, "code-5003")))).contains("twitch=confirm"));
+            String staleApproveConfirm = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).body())
+                    .path("confirmation").asText();
+            var staleApproveResp = userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
+                    Map.of("confirmation", staleApproveConfirm));
+            lifecycleHook.onActivate = () -> {};
+            assertEquals(200, staleApproveResp.statusCode());
+            var staleApproveJson = JSON.readTree(staleApproveResp.body());
+            assertTrue(staleApproveJson.path("current").isNull());
+            assertTrue(staleApproveJson.path("pending").isNull());
+            assertEquals("OWNERSHIP_LOST", staleApproveJson.path("lastCancellation").path("reason").asText());
+            assertEquals(List.of("activate:5003", "deactivate:5003"), lifecycleHook.events);
+
+            // Concurrent Discord login replacement to the new owner during guild lookup prevents stale denial cancellation.
+            db.update("UPDATE dashboard_account SET discord_id = '101' WHERE discord_id = '202'");
+            providers.registerTwitchCode("code-5004", "access-5004", "refresh-5004", 14400,
+                    TWITCH_CLIENT_ID, "5004", "streamer_four", ALL_SCOPES);
+            providers.guildOwners.put("111", "101");
+            lifecycleHook.failActivate.set(true);
+            String staleDenyAuth = startTwitchFlow(app, userA, "link");
+            assertTrue(location(userA.get(app.publicUri(twitchCallback(staleDenyAuth, "code-5004")))).contains("twitch=confirm"));
+            String staleDenyConfirm = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).body())
+                    .path("confirmation").asText();
+            assertEquals(200, userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
+                    Map.of("confirmation", staleDenyConfirm)).statusCode());
+            providers.guildOwners.put("111", "303");
+            lifecycleHook.failActivate.set(false);
+            var flippedToOwner = new AtomicBoolean();
+            providers.onGuildLookup = _ -> {
+                if (flippedToOwner.compareAndSet(false, true)) {
+                    db.update("UPDATE dashboard_account SET discord_id = '303' WHERE discord_id = '101'");
+                }
+            };
+            var staleDenyRetry = userA.postForm(app.publicUri("/dashboard/api/twitch/retry"), Map.of());
+            providers.onGuildLookup = _ -> {};
+            assertEquals(200, staleDenyRetry.statusCode());
+            var staleDenyJson = JSON.readTree(staleDenyRetry.body());
+            assertEquals("ACTIVE", staleDenyJson.path("current").path("state").asText());
+            assertEquals("5004", staleDenyJson.path("current").path("userId").asText());
+            UUID active5004Binding = UUID.fromString(staleDenyJson.path("current").path("bindingId").asText());
+            assertEquals(200, userA.postForm(app.publicUri("/dashboard/api/twitch/detach"),
+                    Map.of("bindingId", active5004Binding.toString())).statusCode());
+            db.update("UPDATE dashboard_account SET discord_id = '101' WHERE discord_id = '303'");
+
             // Bot absent on active enrolled guild blocks new pairing.
             providers.guildOwners.remove("111");
             var botAbsent = userA.postForm(app.publicUri("/dashboard/api/twitch/link"), Map.of());
@@ -598,6 +668,22 @@ class TwitchPrimaryLinkingHttpTest {
             var emptyScopeView = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body()).path("current");
             assertTrue(emptyScopeView.path("reauthorizationRequired").asBoolean());
             emptyScopeView.path("capabilities").forEach(c -> assertFalse(c.path("ready").asBoolean()));
+
+            // Shared task scheduler has dedicated threads so grant sweeps do not stall progress retries.
+            assertTrue(app.context.getBean(ThreadPoolTaskScheduler.class).getPoolSize() >= 3);
+
+            // Settings revision bump during a failing refresh prevents stale invalidation of a healthy grant.
+            providers.updateTwitchValidation("access-3", TWITCH_CLIENT_ID, "5001", "streamer_one", List.of(), 0, 401);
+            providers.registerTwitchRefresh("refresh-3", "", "", 0, TWITCH_CLIENT_ID, "5001", "streamer_one", List.of(), 400);
+            var bumpedRevision = new AtomicBoolean();
+            providers.onTwitchRefresh = () -> {
+                if (bumpedRevision.compareAndSet(false, true)) {
+                    db.update("UPDATE installation_configuration SET twitch_oauth_revision = twitch_oauth_revision + 1 WHERE id = 1");
+                }
+            };
+            grants.validateActiveGrants();
+            providers.onTwitchRefresh = () -> {};
+            assertEquals("ACTIVE", db.queryForObject("SELECT status FROM twitch_grant WHERE id = ?", String.class, grantId));
 
             // Provider revocation (401 validate + 400 refresh) marks grant REAUTHORIZATION_REQUIRED while keeping link.
             providers.updateTwitchValidation("access-3", TWITCH_CLIENT_ID, "5001", "streamer_one", List.of(), 0, 401);
@@ -932,12 +1018,14 @@ class TwitchPrimaryLinkingHttpTest {
         final List<StreamerBinding> deactivated = new CopyOnWriteArrayList<>();
         final AtomicBoolean failDeactivate = new AtomicBoolean(false);
         final AtomicBoolean failActivate = new AtomicBoolean(false);
+        volatile Runnable onActivate = () -> {};
 
         void reset() {
             events.clear();
             deactivated.clear();
             failDeactivate.set(false);
             failActivate.set(false);
+            onActivate = () -> {};
         }
 
         @Override
@@ -955,6 +1043,7 @@ class TwitchPrimaryLinkingHttpTest {
                 throw new IllegalStateException("Simulated activation outage");
             }
             events.add("activate:" + binding.twitchUserId());
+            onActivate.run();
         }
     }
 

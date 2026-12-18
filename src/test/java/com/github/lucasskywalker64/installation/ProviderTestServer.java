@@ -27,6 +27,7 @@ public final class ProviderTestServer implements AutoCloseable {
             """;
     public volatile boolean failLeave;
     public volatile Consumer<String> onGuildLookup = _ -> {};
+    public volatile Runnable onTwitchRefresh = () -> {};
     public final Map<String, String> guildOwners = new ConcurrentHashMap<>();
     public final Map<String, String> guildChannels = new ConcurrentHashMap<>();
     private final Map<String, String> discordChallenges = new ConcurrentHashMap<>();
@@ -242,6 +243,7 @@ public final class ProviderTestServer implements AutoCloseable {
                 return;
             }
             if ("refresh_token".equals(grantType)) {
+                onTwitchRefresh.run();
                 String refresh = formField(received.body(), "refresh_token");
                 var fixture = twitchRefreshes.get(refresh);
                 if (fixture == null || fixture.status() != 200) {

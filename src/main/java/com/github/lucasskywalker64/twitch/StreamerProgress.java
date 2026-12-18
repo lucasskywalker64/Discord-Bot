@@ -91,7 +91,7 @@ public class StreamerProgress {
         }
     }
 
-    StreamerLinks.ActionOutcome abandonPending(TwitchActor actor) {
+    StreamerLinks.ActionOutcome abandonPending(TwitchActor actor, UUID expectedBindingId) {
         var lock = accountLocks.computeIfAbsent(actor.accountId(), _ -> new ReentrantLock());
         lock.lock();
         try {
@@ -110,6 +110,9 @@ public class StreamerProgress {
                         actor.accountId()).stream().findFirst().orElse(null);
                 if (pending == null) {
                     return AbandonResult.NOT_FOUND;
+                }
+                if (!pending.bindingId().equals(expectedBindingId)) {
+                    return AbandonResult.CONFLICT;
                 }
                 if (pending.state() == LinkState.ACTIVATING) {
                     var now = Timestamp.from(clock.instant());
@@ -141,6 +144,7 @@ public class StreamerProgress {
             }
             return switch (result) {
                 case DONE, NEEDS_TEARDOWN -> StreamerLinks.ActionOutcome.OK;
+                case CONFLICT -> StreamerLinks.ActionOutcome.CONFLICT;
                 case NOT_FOUND -> StreamerLinks.ActionOutcome.NOT_FOUND;
                 case STALE_SESSION -> StreamerLinks.ActionOutcome.STALE_SESSION;
             };
@@ -285,8 +289,7 @@ public class StreamerProgress {
                 return false;
             }
             case GuildCheck.Denied(var outcome) -> {
-                cancelPending(pending, Objects.requireNonNull(activeGuild), outcome);
-                return false;
+                return cancelPending(pending, context, outcome);
             }
             case GuildCheck.Allowed _ -> {
                 // Continue to promotion below.
@@ -294,11 +297,11 @@ public class StreamerProgress {
         }
         return Boolean.TRUE.equals(writeTx.execute(_ -> {
             var account = lockAccount(pending.accountId());
-            if (account.isEmpty() || !account.get().discordId().equals(context.discordId())) {
+            if (account.isEmpty()) {
                 return false;
             }
             var currentGuild = findActiveGuild(pending.accountId()).orElse(null);
-            if (!Objects.equals(activeGuild, currentGuild)) {
+            if (!account.get().discordId().equals(context.discordId()) || !Objects.equals(activeGuild, currentGuild)) {
                 return true;
             }
             Boolean hasBlocking = db.queryForObject("""
@@ -321,15 +324,16 @@ public class StreamerProgress {
         }));
     }
 
-    private void cancelPending(LinkRow pending, ActiveGuild checkedGuild, String outcome) {
-        writeTx.executeWithoutResult(_ -> {
+    private boolean cancelPending(LinkRow pending, PromotionContext checkedContext, String outcome) {
+        return Boolean.TRUE.equals(writeTx.execute(_ -> {
             var account = lockAccount(pending.accountId());
             if (account.isEmpty()) {
-                return;
+                return false;
             }
             var currentGuild = findActiveGuild(pending.accountId()).orElse(null);
-            if (!Objects.equals(checkedGuild, currentGuild)) {
-                return;
+            if (!account.get().discordId().equals(checkedContext.discordId())
+                    || !Objects.equals(checkedContext.activeGuild(), currentGuild)) {
+                return true;
             }
             int deleted = db.update(
                     "DELETE FROM streamer_link WHERE binding_id = ? AND state = 'PENDING_ACTIVATION'",
@@ -340,17 +344,19 @@ public class StreamerProgress {
                         pending.accountId(), account.get().discordId(), pending.twitchUserId(), null,
                         pending.bindingId(), pending.operation(), outcome));
             }
-        });
+            return false;
+        }));
     }
 
-    private boolean cancelActivating(LinkRow activating, ActiveGuild checkedGuild, String outcome) {
+    private boolean cancelActivating(LinkRow activating, PromotionContext checkedContext, String outcome) {
         return Boolean.TRUE.equals(writeTx.execute(_ -> {
             var account = lockAccount(activating.accountId());
             if (account.isEmpty()) {
                 return false;
             }
             var currentGuild = findActiveGuild(activating.accountId()).orElse(null);
-            if (!Objects.equals(checkedGuild, currentGuild)) {
+            if (!account.get().discordId().equals(checkedContext.discordId())
+                    || !Objects.equals(checkedContext.activeGuild(), currentGuild)) {
                 return true;
             }
             var now = Timestamp.from(clock.instant());
@@ -376,7 +382,6 @@ public class StreamerProgress {
         if (context == null) {
             return false;
         }
-        var activeGuild = context.activeGuild();
         var check = verifyActiveGuild(context);
         switch (check) {
             case GuildCheck.Unavailable _ -> {
@@ -384,7 +389,7 @@ public class StreamerProgress {
                 return false;
             }
             case GuildCheck.Denied(var outcome) -> {
-                return cancelActivating(activating, Objects.requireNonNull(activeGuild), outcome);
+                return cancelActivating(activating, context, outcome);
             }
             case GuildCheck.Allowed _ -> {
                 // Authority confirmed; continue to lifecycle hooks.
@@ -405,6 +410,11 @@ public class StreamerProgress {
             var account = lockAccount(activating.accountId());
             if (account.isEmpty()) {
                 return false;
+            }
+            var currentGuild = findActiveGuild(activating.accountId()).orElse(null);
+            if (!account.get().discordId().equals(context.discordId())
+                    || !Objects.equals(context.activeGuild(), currentGuild)) {
+                return true;
             }
             var now = Timestamp.from(clock.instant());
             int updated = db.update("""
@@ -506,7 +516,7 @@ public class StreamerProgress {
 
     enum LinkState { ACTIVE, DEACTIVATING, PENDING_ACTIVATION, ACTIVATING }
 
-    private enum AbandonResult { DONE, NEEDS_TEARDOWN, NOT_FOUND, STALE_SESSION }
+    private enum AbandonResult { DONE, NEEDS_TEARDOWN, CONFLICT, NOT_FOUND, STALE_SESSION }
 
     private sealed interface GuildCheck {
         record Allowed() implements GuildCheck {}
