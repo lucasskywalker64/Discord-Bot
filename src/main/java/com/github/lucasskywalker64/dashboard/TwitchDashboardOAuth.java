@@ -59,9 +59,9 @@ public class TwitchDashboardOAuth {
     }
 
     URI begin(TwitchOAuthSettings settings, String browser, Purpose purpose, String sessionId, UUID accountId,
-              @Nullable String expectedTwitchUserId) {
+              @Nullable IdentityView expectedCurrent) {
         return registerAttempt(settings, browser,
-                new Intent(purpose, sessionId, accountId, expectedTwitchUserId, null),
+                new Intent(purpose, sessionId, accountId, expectedCurrent, null),
                 clock.instant().plus(ATTEMPT_LIFETIME), TwitchCapability.primaryStreamerScopes());
     }
 
@@ -237,7 +237,7 @@ public class TwitchDashboardOAuth {
     enum Purpose { LINK, REAUTHORIZE, REPLACE, ADMIN_TEST }
 
     record Intent(Purpose purpose, @Nullable String sessionId, @Nullable UUID accountId,
-                  @Nullable String expectedTwitchUserId, @Nullable AdminTest test) {
+                  @Nullable IdentityView expectedCurrent, @Nullable AdminTest test) {
         private Intent(AdminTest test) {
             this(Purpose.ADMIN_TEST, null, null, null, test);
         }

@@ -66,64 +66,67 @@ class TwitchDashboardController {
     }
 
     @PostMapping("/dashboard/api/twitch/link")
-    ResponseEntity<Void> link(@AuthenticationPrincipal Principal principal,
-                              HttpServletRequest request, HttpServletResponse response) {
+    ResponseEntity<?> link(@AuthenticationPrincipal Principal principal,
+                           HttpServletRequest request, HttpServletResponse response) {
         var settings = oauth.settings();
         if (settings == null) {
-            return twitchOutcome(Outcome.UNAVAILABLE);
+            return startError(Outcome.UNAVAILABLE);
         }
         if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
-            return twitchOutcome(Outcome.DEACTIVATING);
+            return startError(Outcome.DEACTIVATING);
         }
         if (streamerLinks.currentActiveIdentity(principal.accountId()) != null) {
-            return twitchOutcome(Outcome.ALREADY_LINKED);
+            return startError(Outcome.ALREADY_LINKED);
         }
         var authorityFailure = authorityFailureOutcome(streamerLinks.checkLinkAuthority(actor(principal)));
         if (authorityFailure != null) {
-            return twitchOutcome(authorityFailure);
+            return startError(authorityFailure);
         }
         String browser = DashboardWeb.twitchOauthBrowser(request, response, settings.callbackUrl());
-        return redirect(oauth.begin(settings, browser, Purpose.LINK, principal.sessionId(),
-                principal.accountId(), null));
+        URI authorizeUrl = oauth.begin(settings, browser, Purpose.LINK, principal.sessionId(),
+                principal.accountId(), null);
+        return ResponseEntity.ok(new AuthorizeResponse(authorizeUrl.toString()));
     }
 
     @PostMapping("/dashboard/api/twitch/reauthorize")
-    ResponseEntity<Void> reauthorize(@AuthenticationPrincipal Principal principal,
-                                     HttpServletRequest request, HttpServletResponse response) {
+    ResponseEntity<?> reauthorize(@AuthenticationPrincipal Principal principal,
+                                  HttpServletRequest request, HttpServletResponse response) {
         var settings = oauth.settings();
         if (settings == null) {
-            return twitchOutcome(Outcome.UNAVAILABLE);
+            return startError(Outcome.UNAVAILABLE);
         }
         var current = streamerLinks.currentActiveIdentity(principal.accountId());
         if (current == null) {
-            return twitchOutcome(Outcome.EXPIRED);
+            return startError(Outcome.EXPIRED);
         }
         String browser = DashboardWeb.twitchOauthBrowser(request, response, settings.callbackUrl());
-        return redirect(oauth.begin(settings, browser, Purpose.REAUTHORIZE, principal.sessionId(),
-                principal.accountId(), current.userId()));
+        URI authorizeUrl = oauth.begin(settings, browser, Purpose.REAUTHORIZE, principal.sessionId(),
+                principal.accountId(), current);
+        return ResponseEntity.ok(new AuthorizeResponse(authorizeUrl.toString()));
     }
 
     @PostMapping("/dashboard/api/twitch/replace")
-    ResponseEntity<Void> replace(@AuthenticationPrincipal Principal principal,
-                                 HttpServletRequest request, HttpServletResponse response) {
+    ResponseEntity<?> replace(@AuthenticationPrincipal Principal principal,
+                              HttpServletRequest request, HttpServletResponse response) {
         var settings = oauth.settings();
         if (settings == null) {
-            return twitchOutcome(Outcome.UNAVAILABLE);
+            return startError(Outcome.UNAVAILABLE);
         }
         if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
-            return twitchOutcome(Outcome.DEACTIVATING);
+            return startError(Outcome.DEACTIVATING);
         }
         var current = streamerLinks.currentActiveIdentity(principal.accountId());
         if (current == null) {
-            return twitchOutcome(Outcome.EXPIRED);
+            return startError(Outcome.EXPIRED);
         }
         var authorityFailure = authorityFailureOutcome(streamerLinks.checkLinkAuthority(actor(principal)));
         if (authorityFailure != null) {
-            return twitchOutcome(authorityFailure);
+            return startError(authorityFailure);
         }
         String browser = DashboardWeb.twitchOauthBrowser(request, response, settings.callbackUrl());
-        return redirect(oauth.begin(settings, browser, Purpose.REPLACE, principal.sessionId(),
-                principal.accountId(), null));
+        URI authorizeUrl = oauth.begin(settings, browser, Purpose.REPLACE, principal.sessionId(),
+                principal.accountId(), null);
+        return ResponseEntity.ok(new AuthorizeResponse(authorizeUrl.toString()));
     }
 
     @GetMapping(path = OAuthCallbackUrls.TWITCH_PATH, params = "test")
@@ -189,10 +192,9 @@ class TwitchDashboardController {
         var actor = actor(principal);
         CommitOutcome outcome = switch (proof.purpose()) {
             case LINK -> streamerLinks.commitFirstLink(actor, proof.proposed(), proof.revision());
-            case REAUTHORIZE -> streamerLinks.commitReauthorize(actor, proof.proposed(),
-                    Objects.requireNonNull(proof.current()).bindingId(), proof.revision());
             case REPLACE -> streamerLinks.commitReplacement(actor, proof.proposed(),
                     Objects.requireNonNull(proof.current()).bindingId(), proof.revision());
+            case REAUTHORIZE -> throw new IllegalStateException("Unexpected staged reauthorize proof");
             case ADMIN_TEST -> throw new IllegalStateException("Unexpected admin test proof");
         };
         return switch (outcome) {
@@ -317,15 +319,23 @@ class TwitchDashboardController {
                 yield stageProof(attempt, null, verified, settings.callbackUrl(), response);
             }
             case REAUTHORIZE -> {
+                var expected = attempt.intent().expectedCurrent();
                 var current = streamerLinks.currentActiveIdentity(principal.accountId());
-                if (current == null) {
+                if (current == null || expected == null
+                        || !current.bindingId().equals(expected.bindingId())
+                        || !current.userId().equals(expected.userId())) {
                     yield twitchOutcome(Outcome.EXPIRED);
                 }
-                if (!current.userId().equals(verified.userId())
-                        || !Objects.equals(attempt.intent().expectedTwitchUserId(), verified.userId())) {
+                if (!current.userId().equals(verified.userId())) {
                     yield twitchOutcome(Outcome.MISMATCHED_REAUTH);
                 }
-                yield stageProof(attempt, current, verified, settings.callbackUrl(), response);
+                yield switch (streamerLinks.commitReauthorize(actor, verified, current.bindingId(), attempt.revision())) {
+                    case CommitOutcome.Succeeded _ -> twitchOutcome(Outcome.REAUTHORIZED);
+                    case CommitOutcome.Unavailable _ -> twitchOutcome(Outcome.UNAVAILABLE);
+                    case CommitOutcome.SettingsChanged _, CommitOutcome.StaleSession _,
+                         CommitOutcome.Conflict _, CommitOutcome.Forbidden _,
+                         CommitOutcome.Occupied _ -> twitchOutcome(Outcome.EXPIRED);
+                };
             }
             case REPLACE -> {
                 if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
@@ -399,6 +409,35 @@ class TwitchDashboardController {
         };
     }
 
+    private static ResponseEntity<ErrorBody> startError(Outcome outcome) {
+        return switch (outcome) {
+            case UNAVAILABLE -> ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(new ErrorBody("unavailable",
+                            "Twitch linking is currently unavailable. Contact the installation administrator."));
+            case DEACTIVATING -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("deactivating",
+                            "Wait for the current Twitch transition to finish before starting another change."));
+            case ALREADY_LINKED -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("already_linked",
+                            "A primary Twitch streamer is already linked. Use Reauthorize or Replace streamer."));
+            case EXPIRED -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("no_current_link",
+                            "No active primary Twitch streamer is linked to this account."));
+            case NOT_OWNER -> ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(new ErrorBody("not_owner",
+                            "You must own the enrolled Discord guild to link or replace the primary Twitch streamer."));
+            case BOT_ABSENT -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("bot_absent",
+                            "Reinvite the bot to your enrolled Discord guild before linking or replacing a Twitch streamer."));
+            case DISCORD_UNAVAILABLE -> ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(new ErrorBody("discord_unavailable",
+                            "Discord could not be reached to verify guild ownership. Try again shortly."));
+            default -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody(outcome.name().toLowerCase(Locale.ROOT),
+                            "Twitch authorization could not be started."));
+        };
+    }
+
     private static ResponseEntity<Void> twitchOutcome(Outcome outcome) {
         return redirect(URI.create("/dashboard/?section=twitch&twitch=" + outcome.name().toLowerCase(Locale.ROOT)));
     }
@@ -418,7 +457,7 @@ class TwitchDashboardController {
     }
 
     private enum Outcome {
-        CONFIRM, EXPIRED, REJECTED, UNAVAILABLE, MISSING_SCOPES, MISMATCHED_REAUTH, SAME_IDENTITY,
+        CONFIRM, REAUTHORIZED, EXPIRED, REJECTED, UNAVAILABLE, MISSING_SCOPES, MISMATCHED_REAUTH, SAME_IDENTITY,
         OCCUPIED, ALREADY_LINKED, DEACTIVATING, NOT_OWNER, BOT_ABSENT, DISCORD_UNAVAILABLE
     }
 
@@ -432,6 +471,9 @@ class TwitchDashboardController {
 
     record PendingConfirmationView(String confirmation, String purpose, @Nullable StagedIdentity current,
                                    StagedIdentity proposed, List<CapabilityView> capabilities) {
+    }
+
+    record AuthorizeResponse(String authorizeUrl) {
     }
 
     record ErrorBody(String code, String message) {

@@ -123,11 +123,10 @@ class TwitchPrimaryLinkingHttpTest {
             configureInstallation(app, true);
             var userA = signIn(app, "101");
 
-            // Verify dashboard CSP form-action allows both id.twitch.tv and www.twitch.tv login redirects.
+            // Verify dashboard CSP keeps form-action tight (Twitch starts via fetch + location.assign).
             var dashboardPage = userA.get(app.publicUri("/dashboard/"));
             String csp = dashboardPage.headers().firstValue("Content-Security-Policy").orElse("");
-            assertTrue(csp.contains("https://id.twitch.tv"), () -> "Missing id.twitch.tv in CSP: " + csp);
-            assertTrue(csp.contains("https://www.twitch.tv"), () -> "Missing www.twitch.tv in CSP: " + csp);
+            assertTrue(csp.contains("form-action 'self' https://discord.com"), () -> "Unexpected CSP: " + csp);
 
             // Missing scopes rejected before staging.
             String authPartial = startTwitchFlow(app, userA, "link");
@@ -182,17 +181,12 @@ class TwitchPrimaryLinkingHttpTest {
             var badReauthCb = userA.get(app.publicUri(twitchCallback(authBadReauth, "code-wrong-reauth")));
             assertTrue(location(badReauthCb).contains("twitch=mismatched_reauth"));
 
-            // Valid same-ID reauthorization stages, confirms, updates login/tokens, keeps bindingId.
+            // Valid same-ID reauthorization commits directly on callback, updates login/tokens, keeps bindingId.
             String authReauth = startTwitchFlow(app, userA, "reauthorize");
             var reauthCb = userA.get(app.publicUri(twitchCallback(authReauth, "code-reauth-5001")));
-            assertTrue(location(reauthCb).contains("twitch=confirm"));
-            String reauthConfirm = JSON.readTree(
-                    userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).body())
-                    .path("confirmation").asText();
-            var reauthed = userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
-                    Map.of("confirmation", reauthConfirm));
-            assertEquals(200, reauthed.statusCode());
-            var reauthedJson = JSON.readTree(reauthed.body());
+            assertTrue(location(reauthCb).contains("twitch=reauthorized"));
+            assertEquals(410, userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).statusCode());
+            var reauthedJson = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body());
             assertEquals(originalBindingId.toString(), reauthedJson.path("current").path("bindingId").asText());
             assertEquals("streamer_one_renamed", reauthedJson.path("current").path("login").asText());
             assertTrue(lifecycleHook.deactivated.isEmpty());
@@ -474,10 +468,13 @@ class TwitchPrimaryLinkingHttpTest {
 
             // Replacing to another streamer is blocked because userA no longer owns guild 111.
             var blockedReplace = userA.postForm(app.publicUri("/dashboard/api/twitch/replace"), Map.of());
-            assertTrue(location(blockedReplace).contains("twitch=not_owner"));
+            assertEquals(403, blockedReplace.statusCode());
+            assertEquals("not_owner", JSON.readTree(blockedReplace.body()).path("code").asText());
 
-            // Same-ID reauthorization is still allowed.
-            linkAndConfirm(app, userA, "reauthorize", "code-5001-reauth");
+            // Same-ID reauthorization is still allowed and commits directly on callback.
+            String reauthAuth = startTwitchFlow(app, userA, "reauthorize");
+            var reauthCb = userA.get(app.publicUri(twitchCallback(reauthAuth, "code-5001-reauth")));
+            assertTrue(location(reauthCb).contains("twitch=reauthorized"));
 
             // Local detach is still allowed after losing guild ownership and deletes unused local grant without Twitch revoke.
             var detached = userA.postForm(app.publicUri("/dashboard/api/twitch/detach"),
@@ -516,7 +513,8 @@ class TwitchPrimaryLinkingHttpTest {
             // Bot absent on active enrolled guild blocks new pairing.
             providers.guildOwners.remove("111");
             var botAbsent = userA.postForm(app.publicUri("/dashboard/api/twitch/link"), Map.of());
-            assertTrue(location(botAbsent).contains("twitch=bot_absent"));
+            assertEquals(409, botAbsent.statusCode());
+            assertEquals("bot_absent", JSON.readTree(botAbsent.body()).path("code").asText());
         }
     }
 
@@ -749,8 +747,9 @@ class TwitchPrimaryLinkingHttpTest {
 
     private String startTwitchFlow(RunningApp app, Client user, String action) throws Exception {
         var response = user.postForm(app.publicUri("/dashboard/api/twitch/" + action), Map.of());
-        String loc = location(response);
-        assertTrue(loc.startsWith("https://id.twitch.tv/oauth2/authorize?"), () -> "Unexpected redirect: " + loc);
+        assertEquals(200, response.statusCode(), () -> "Unexpected start response: " + response.body());
+        String loc = JSON.readTree(response.body()).path("authorizeUrl").asText();
+        assertTrue(loc.startsWith("https://id.twitch.tv/oauth2/authorize?"), () -> "Unexpected authorizeUrl: " + loc);
         return loc;
     }
 

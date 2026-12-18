@@ -4,7 +4,6 @@ import com.github.lucasskywalker64.installation.OAuthCallbackUrls;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.jspecify.annotations.Nullable;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -59,9 +58,7 @@ class DashboardWeb implements WebMvcConfigurer {
 
     @Bean
     @Order(2)
-    SecurityFilterChain dashboard(HttpSecurity http, DashboardAccounts accounts, CookieCsrfTokenRepository csrf,
-                                  @Value("${dashboard.twitch.authorize-base:https://id.twitch.tv}") String twitchAuthorizeBase) {
-        String twitchOrigin = originOf(twitchAuthorizeBase, "https://id.twitch.tv");
+    SecurityFilterChain dashboard(HttpSecurity http, DashboardAccounts accounts, CookieCsrfTokenRepository csrf) {
         return http.securityMatcher("/dashboard", "/dashboard/**")
                 // Restoring a dashboard session from its cookie is ordinary request authentication.
                 .sessionManagement(AbstractHttpConfigurer::disable)
@@ -83,7 +80,7 @@ class DashboardWeb implements WebMvcConfigurer {
                         .referrerPolicy(policy -> policy.policy(ReferrerPolicy.NO_REFERRER))
                         .contentSecurityPolicy(csp -> csp.policyDirectives(
                                 "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
-                                        + "form-action 'self' https://discord.com https://www.twitch.tv " + twitchOrigin)))
+                                        + "form-action 'self' https://discord.com")))
                 .authorizeHttpRequests(requests -> requests
                         .requestMatchers(HttpMethod.GET, "/dashboard", "/dashboard/", "/dashboard/index.html",
                                 "/dashboard/assets/**", "/dashboard/api/session",
@@ -116,16 +113,6 @@ class DashboardWeb implements WebMvcConfigurer {
         }
         setCookie(response, cookieName, browser, lifetime, "https".equals(URI.create(callback).getScheme()));
         return browser;
-    }
-
-    private static String originOf(String uriValue, String fallback) {
-        try {
-            var uri = URI.create(uriValue);
-            return uri.getScheme() != null && uri.getRawAuthority() != null
-                    ? uri.getScheme() + "://" + uri.getRawAuthority() : fallback;
-        } catch (IllegalArgumentException _) {
-            return fallback;
-        }
     }
 
     static void setCookie(HttpServletResponse response, String name, String value, Duration age, boolean secure) {

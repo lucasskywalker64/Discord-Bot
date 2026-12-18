@@ -24,7 +24,7 @@ type Overview = {
 };
 type PendingConfirmation = {
   confirmation: string;
-  purpose: "LINK" | "REAUTHORIZE" | "REPLACE";
+  purpose: "LINK" | "REPLACE";
   current: Identity | null;
   proposed: Identity;
   capabilities: Capability[];
@@ -95,11 +95,7 @@ function stateBadge(link: Link): { label: string; className: string } {
 }
 
 function confirmTitle(purpose: PendingConfirmation["purpose"]) {
-  switch (purpose) {
-    case "LINK": return "Confirm Twitch streamer";
-    case "REAUTHORIZE": return "Confirm Twitch reauthorization";
-    case "REPLACE": return "Confirm Twitch streamer replacement";
-  }
+  return purpose === "REPLACE" ? "Confirm Twitch streamer replacement" : "Confirm Twitch streamer";
 }
 
 async function readError(response: Response): Promise<ErrorBody> {
@@ -127,9 +123,10 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
   const [pendingLoadError, setPendingLoadError] = useState("");
   const [confirmingDetach, setConfirmingDetach] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(() => (initialOutcome && initialOutcome !== "confirm"
+  const [error, setError] = useState(() => (initialOutcome && initialOutcome !== "confirm" && initialOutcome !== "reauthorized"
     ? outcomeMessages.get(initialOutcome) ?? "" : ""));
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState(() => (initialOutcome === "reauthorized"
+    ? "Twitch authorization refreshed." : ""));
   const [reloadTick, setReloadTick] = useState(0);
   const initialOutcomeRef = useRef(initialOutcome);
   const clearOutcomeRef = useRef(onClearOutcome);
@@ -270,9 +267,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
       setConfirmingDetach(false);
       clearTwitchQuery();
       onClearOutcome?.();
-      if (purpose === "REAUTHORIZE") {
-        setNotice("Twitch authorization refreshed.");
-      } else if (purpose === "REPLACE") {
+      if (purpose === "REPLACE") {
         if (updated.current?.state === "ACTIVE" && !updated.pending) {
           setNotice("Primary Twitch streamer replaced.");
         } else if (updated.pending) {
@@ -304,6 +299,24 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
       onClearOutcome?.();
       setNotice("Staged Twitch change discarded.");
     }, "Could not discard the staged Twitch change. Try again.");
+  }
+
+  async function startOAuth(action: "link" | "reauthorize" | "replace") {
+    await runAction(async () => {
+      const response = await fetch(`/dashboard/api/twitch/${action}`, {
+        method: "POST",
+        headers: { "X-CSRF-TOKEN": csrf },
+      });
+      if (response.status === 401) return location.reload();
+      if (!response.ok) {
+        const body = await readError(response);
+        setError(body.message ?? "Twitch authorization could not be started.");
+        setReloadTick(v => v + 1);
+        return;
+      }
+      const body = await response.json() as { authorizeUrl: string };
+      location.assign(body.authorizeUrl);
+    }, "Twitch authorization could not be started. Try again.");
   }
 
   async function postOverview(path: string, successNotice: string, params?: Record<string, string>) {
@@ -426,10 +439,10 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
 
         {canManageCurrent && <div className="form-actions">
           {overview.twitchAvailable && <>
-            <TwitchPostAction action="reauthorize" csrf={csrf} label="Reauthorize"
-              primary={current.reauthorizationRequired} disabled={busy} />
-            <TwitchPostAction action="replace" csrf={csrf} label="Replace streamer"
-              primary={false} disabled={busy} />
+            <button className={current.reauthorizationRequired ? "primary" : "secondary"} type="button"
+              disabled={busy} onClick={() => void startOAuth("reauthorize")}>Reauthorize</button>
+            <button className="secondary" type="button"
+              disabled={busy} onClick={() => void startOAuth("replace")}>Replace streamer</button>
           </>}
           {!confirmingDetach ? (
             <button className="secondary" type="button" disabled={busy} onClick={() => setConfirmingDetach(true)}>
@@ -463,7 +476,8 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
         <p className="muted">No primary Twitch streamer is linked to this account yet.</p>
         {overview.twitchAvailable && (
           <div className="form-actions">
-            <TwitchPostAction action="link" csrf={csrf} label="Connect Twitch streamer" primary disabled={busy} />
+            <button className="primary" type="button" disabled={busy}
+              onClick={() => void startOAuth("link")}>Connect Twitch streamer</button>
           </div>
         )}
       </>}
@@ -494,17 +508,4 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
       </div>}
     </Panel>
   </>;
-}
-
-function TwitchPostAction({ action, csrf, label, primary, disabled }: {
-  action: string;
-  csrf: string;
-  label: string;
-  primary: boolean;
-  disabled: boolean;
-}) {
-  return <form method="post" action={`/dashboard/api/twitch/${action}`}>
-    <input type="hidden" name="_csrf" value={csrf} />
-    <button className={primary ? "primary" : "secondary"} type="submit" disabled={disabled}>{label}</button>
-  </form>;
 }
