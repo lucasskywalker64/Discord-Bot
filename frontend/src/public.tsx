@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { DashboardShell, Field, Panel } from "./dashboard";
 import { GeneralSettingsPanel } from "./general";
 import { GuildPanel } from "./guilds";
+import { TwitchPanel } from "./twitch";
 import "./dashboard.css";
 
 type Session = { authenticated: boolean; discordAvailable: boolean; recent: boolean; csrfToken: string };
@@ -37,8 +38,13 @@ function PublicDashboard() {
   const [saving, setSaving] = useState(false);
   const [sectionBusy, setSectionBusy] = useState(false);
   const [error, setError] = useState("");
-  const [active, setActive] = useState<"guild" | "general" | "account">("guild");
+  const [active, setActive] = useState<"guild" | "general" | "twitch" | "account">(() => {
+    const params = new URLSearchParams(location.search);
+    return params.get("section") === "twitch" || params.has("twitch") ? "twitch" : "guild";
+  });
   const [result] = useState(() => new URLSearchParams(location.search).get("oauth"));
+  const [twitchOutcome, setTwitchOutcome] = useState(() => new URLSearchParams(location.search).get("twitch"));
+  const clearTwitchOutcome = useCallback(() => setTwitchOutcome(null), []);
   const isRecovery = result === "recovery_confirm";
   const outcome = outcomes.get(result ?? "");
 
@@ -120,6 +126,7 @@ function PublicDashboard() {
   const heading = !account ? "Discord dashboard"
     : replacement ? "Your account"
     : active === "general" ? "General settings"
+    : active === "twitch" ? "Twitch"
     : active === "account" ? "Your account"
     : "Managed guild";
 
@@ -129,6 +136,8 @@ function PublicDashboard() {
         onClick={() => setActive("guild")}>Guild</button>
       <button aria-current={active === "general" ? "page" : undefined} disabled={sectionBusy}
         onClick={() => setActive("general")}>General</button>
+      <button aria-current={active === "twitch" ? "page" : undefined} disabled={sectionBusy}
+        onClick={() => setActive("twitch")}>Twitch</button>
       <button aria-current={active === "account" ? "page" : undefined} disabled={sectionBusy}
         onClick={() => setActive("account")}>Account</button>
     </> : null}
@@ -160,6 +169,9 @@ function PublicDashboard() {
     ) : active === "general" ? (
       <GeneralSettingsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
         onBusyChange={setSectionBusy} />
+    ) : active === "twitch" ? (
+      <TwitchPanel csrf={session.csrfToken} initialOutcome={twitchOutcome}
+        onClearOutcome={clearTwitchOutcome} onBusyChange={setSectionBusy} />
     ) : <>
       <Panel title="Discord login">
         <p className="muted">{account.discordUsername} ({account.discordId})</p>

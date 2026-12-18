@@ -76,3 +76,15 @@ _Avoid_: Bot account, when that would imply it must differ from the streamer.
 A chat account supplied and controlled by the bot administrator that multiple
 streamer integrations may use. Streamers control their choice to use it,
 not the account itself or its use by other integrations.
+
+**Streamer link**:
+The exclusive association between a **Dashboard account** and its single **Streamer**.
+_Avoid_: Primary Twitch pairing, streamer binding.
+
+**Twitch grant**:
+A **Bot installation**'s retained provider authorization for a **Twitch account**, held by a **Dashboard account** or **Administrator**, carrying verified capabilities that can be shared across roles without duplicating credentials.
+_Avoid_: Twitch token, OAuth session.
+
+**Local detachment**:
+Removing a **Streamer link** or chat role in the **Bot installation** without revoking the underlying authorization at Twitch.
+_Avoid_: Provider revocation.

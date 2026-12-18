@@ -59,10 +59,11 @@ public class DiscordConfiguration {
         return new ConfiguredGuilds(configurations);
     }
 
-    // Blocking Discord and storage calls must never delay the command registration timers.
+    // Blocking Discord, storage, and Twitch validation calls must not starve each other or command timers.
     @Bean
     ThreadPoolTaskScheduler taskScheduler() {
         var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(3);
         scheduler.setThreadNamePrefix("guild-progress-");
         return scheduler;
     }

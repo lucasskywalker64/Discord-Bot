@@ -27,9 +27,15 @@ public final class ProviderTestServer implements AutoCloseable {
             """;
     public volatile boolean failLeave;
     public volatile Consumer<String> onGuildLookup = _ -> {};
+    public volatile Runnable onTwitchRefresh = () -> {};
     public final Map<String, String> guildOwners = new ConcurrentHashMap<>();
     public final Map<String, String> guildChannels = new ConcurrentHashMap<>();
     private final Map<String, String> discordChallenges = new ConcurrentHashMap<>();
+    private final Map<String, TwitchCodeFixture> twitchCodes = new ConcurrentHashMap<>();
+    private final Map<String, TwitchTokenFixture> twitchTokens = new ConcurrentHashMap<>();
+    private final Map<String, TwitchRefreshFixture> twitchRefreshes = new ConcurrentHashMap<>();
+    private final List<Received> twitchTokenRequests = new CopyOnWriteArrayList<>();
+    private final List<Received> twitchRevokeRequests = new CopyOnWriteArrayList<>();
     private final List<Received> storageRequests = new CopyOnWriteArrayList<>();
     private final Map<String, String> storageObjects = new ConcurrentHashMap<>();
     private final Map<String, StorageError> storageErrors = new ConcurrentHashMap<>();
@@ -80,7 +86,9 @@ public final class ProviderTestServer implements AutoCloseable {
             }
         });
         server.createContext("/discord/oauth2/token", this::discordToken);
-        server.createContext("/twitch/oauth2/token", request -> respond(request, "{\"access_token\":\"twitch-test\"}"));
+        server.createContext("/twitch/oauth2/token", this::twitchToken);
+        server.createContext("/twitch/oauth2/validate", this::twitchValidate);
+        server.createContext("/twitch/oauth2/revoke", this::twitchRevoke);
         registerStorageBucket("attachments");
         server.start();
     }
@@ -124,6 +132,39 @@ public final class ProviderTestServer implements AutoCloseable {
         discordChallenges.put(code, challenge);
     }
 
+    public void registerTwitchCode(String code, String accessToken, String refreshToken, long expiresIn,
+                                   String clientId, String userId, String login, List<String> scopes) {
+        twitchCodes.put(code, new TwitchCodeFixture(accessToken, refreshToken, expiresIn, scopes, 200));
+        twitchTokens.put(accessToken, new TwitchTokenFixture(clientId, userId, login, scopes, expiresIn, 200));
+    }
+
+    public void rejectTwitchCode(String code, int status) {
+        twitchCodes.put(code, new TwitchCodeFixture("", "", 0, List.of(), status));
+    }
+
+    public void updateTwitchValidation(String accessToken, String clientId, String userId, String login,
+                                       List<String> scopes, long expiresIn, int status) {
+        twitchTokens.put(accessToken, new TwitchTokenFixture(clientId, userId, login, scopes, expiresIn, status));
+    }
+
+    public void registerTwitchRefresh(String oldRefreshToken, String newAccessToken, String newRefreshToken,
+                                      long expiresIn, String clientId, String userId, String login,
+                                      List<String> scopes, int status) {
+        twitchRefreshes.put(oldRefreshToken,
+                new TwitchRefreshFixture(newAccessToken, newRefreshToken, expiresIn, scopes, status));
+        if (status == 200) {
+            twitchTokens.put(newAccessToken, new TwitchTokenFixture(clientId, userId, login, scopes, expiresIn, 200));
+        }
+    }
+
+    public List<Received> twitchTokenRequests() {
+        return List.copyOf(twitchTokenRequests);
+    }
+
+    public List<Received> twitchRevokeRequests() {
+        return List.copyOf(twitchRevokeRequests);
+    }
+
     public void storageError(String method, int status, String code) {
         storageErrors.put(method, new StorageError(status, code));
     }
@@ -163,6 +204,104 @@ public final class ProviderTestServer implements AutoCloseable {
             request.getResponseHeaders().set("Content-Type", "application/json");
             send(request, json, statuses.getOrDefault(received.path(), 200));
         }
+    }
+
+    private void twitchToken(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            requests.put(received.path(), received);
+            twitchTokenRequests.add(received);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer override = statuses.get(received.path());
+            if (override != null && override != 200) {
+                send(request, "{\"status\":" + override + ",\"message\":\"override\"}", override);
+                return;
+            }
+            String grantType = formField(received.body(), "grant_type");
+            if ("client_credentials".equals(grantType) || grantType.isEmpty()) {
+                send(request, "{\"access_token\":\"twitch-test\",\"token_type\":\"bearer\"}", 200);
+                return;
+            }
+            if ("authorization_code".equals(grantType)) {
+                String code = formField(received.body(), "code");
+                var fixture = twitchCodes.get(code);
+                if (fixture == null) {
+                    if ("rejected".equals(code)) {
+                        send(request, "{\"status\":400,\"message\":\"Invalid authorization code\"}", 400);
+                    } else {
+                        send(request, "{\"access_token\":\"twitch-test-token\",\"refresh_token\":\"twitch-test-refresh\","
+                                + "\"expires_in\":14400,\"scope\":[],\"token_type\":\"bearer\"}", 200);
+                    }
+                    return;
+                }
+                if (fixture.status() != 200) {
+                    send(request, "{\"status\":" + fixture.status() + ",\"message\":\"rejected\"}", fixture.status());
+                    return;
+                }
+                send(request, twitchTokenJson(fixture.accessToken(), fixture.refreshToken(),
+                        fixture.expiresIn(), fixture.scopes()), 200);
+                return;
+            }
+            if ("refresh_token".equals(grantType)) {
+                onTwitchRefresh.run();
+                String refresh = formField(received.body(), "refresh_token");
+                var fixture = twitchRefreshes.get(refresh);
+                if (fixture == null || fixture.status() != 200) {
+                    int status = fixture == null ? 400 : fixture.status();
+                    send(request, "{\"status\":" + status + ",\"message\":\"Invalid refresh token\"}", status);
+                    return;
+                }
+                send(request, twitchTokenJson(fixture.accessToken(), fixture.refreshToken(),
+                        fixture.expiresIn(), fixture.scopes()), 200);
+                return;
+            }
+            send(request, "{\"status\":400,\"message\":\"Unsupported grant_type\"}", 400);
+        }
+    }
+
+    private void twitchValidate(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            requests.put(received.path(), received);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer override = statuses.get(received.path());
+            if (override != null && override != 200) {
+                send(request, "{\"status\":" + override + ",\"message\":\"override\"}", override);
+                return;
+            }
+            String auth = received.authorization();
+            if (auth == null || !auth.startsWith("OAuth ")) {
+                send(request, "{\"status\":401,\"message\":\"missing authorization token\"}", 401);
+                return;
+            }
+            String token = auth.substring("OAuth ".length());
+            var fixture = twitchTokens.get(token);
+            if (fixture == null || fixture.status() != 200) {
+                int status = fixture == null ? 401 : fixture.status();
+                send(request, "{\"status\":" + status + ",\"message\":\"invalid access token\"}", status);
+                return;
+            }
+            String scopesJson = fixture.scopes().stream().map(s -> "\"" + s + "\"")
+                    .reduce((a, b) -> a + "," + b).orElse("");
+            send(request, "{\"client_id\":\"" + fixture.clientId() + "\",\"login\":\"" + fixture.login()
+                    + "\",\"scopes\":[" + scopesJson + "],\"user_id\":\"" + fixture.userId()
+                    + "\",\"expires_in\":" + fixture.expiresIn() + "}", 200);
+        }
+    }
+
+    private void twitchRevoke(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            twitchRevokeRequests.add(received);
+            send(request, "", 200);
+        }
+    }
+
+    private static String twitchTokenJson(String accessToken, String refreshToken, long expiresIn, List<String> scopes) {
+        String scopesJson = scopes.stream().map(s -> "\"" + s + "\"")
+                .reduce((a, b) -> a + "," + b).orElse("");
+        return "{\"access_token\":\"" + accessToken + "\",\"refresh_token\":\"" + refreshToken
+                + "\",\"expires_in\":" + expiresIn + ",\"scope\":[" + scopesJson + "],\"token_type\":\"bearer\"}";
     }
 
     private void discordToken(HttpExchange request) throws IOException {
@@ -272,5 +411,17 @@ public final class ProviderTestServer implements AutoCloseable {
     }
 
     private record StorageError(int status, String code) {
+    }
+
+    private record TwitchCodeFixture(String accessToken, String refreshToken, long expiresIn,
+                                     List<String> scopes, int status) {
+    }
+
+    private record TwitchTokenFixture(String clientId, String userId, String login, List<String> scopes,
+                                      long expiresIn, int status) {
+    }
+
+    private record TwitchRefreshFixture(String accessToken, String refreshToken, long expiresIn,
+                                        List<String> scopes, int status) {
     }
 }

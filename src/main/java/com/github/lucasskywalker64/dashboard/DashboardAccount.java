@@ -19,7 +19,6 @@ class DashboardAccount {
     String discordUsername;
     @Column(name = "discord_login_version")
     long loginVersion;
-    String primaryTwitchId;
     String recoveryCodeHash;
     String recoveryLinkHash;
     Instant recoveryLinkExpiresAt;

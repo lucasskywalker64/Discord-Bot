@@ -66,14 +66,26 @@ export function TwitchFields({ value, errors }: { value: Configuration["twitch"]
       <SecretField name="twitch.clientSecret" label="Client secret" configured={value.clientSecretConfigured}
         required={enabled} error={errors["twitch.clientSecret"]} />
     </div>
-    <CallbackField name="twitch.callbackUrl" value={value.callbackUrl} error={errors["twitch.callbackUrl"]} />
+    <CallbackField name="twitch.callbackUrl" value={value.callbackUrl}
+      template="<public-origin>/dashboard/oauth/twitch/callback"
+      hint="The /dashboard/oauth/twitch/callback path is required. The full URL must exactly match the redirect URL registered in Twitch."
+      error={errors["twitch.callbackUrl"]} />
   </>;
 }
 
-function CallbackField({ name, value, error }: { name: string; value: string | null; error?: string }) {
-  return <Field name={name} label="OAuth callback URL" value={value ?? ""} readOnly
-    placeholder="Set the public base URL in Server settings" error={error}
-    onFocus={({ currentTarget }) => currentTarget.select()} />;
+function CallbackField({ name, value, template, hint, error }: {
+  name: string;
+  value: string | null;
+  template?: string;
+  hint?: string;
+  error?: string;
+}) {
+  return <>
+    <Field name={name} label="OAuth callback URL" value={value ?? template ?? ""} readOnly
+      placeholder="Set the public base URL in Server settings" error={error}
+      onFocus={({ currentTarget }) => currentTarget.select()} />
+    {hint && <p className="muted">{hint}</p>}
+  </>;
 }
 
 export function ServerFields({ value, errors }: { value: Configuration; errors: FieldErrors }) {
@@ -150,7 +162,8 @@ export function IntegrationStatus({ configuration, busy, retry }: {
       lastFailure: null,
     }, verification: overview.discord.oauthVerifiedAt
       ? { at: overview.discord.oauthVerifiedAt, message: "Authorization test passed on" } : undefined },
-    { title: "Twitch", status: overview.twitch.status },
+    { title: "Twitch", status: overview.twitch.status, verification: overview.twitch.oauthVerifiedAt
+      ? { at: overview.twitch.oauthVerifiedAt, message: "Authorization test passed on" } : undefined },
     { title: "Attachment storage", status: overview.storage.status, verification: overview.storage.verifiedAt
       ? { at: overview.storage.verifiedAt, message: "Upload, download, and cleanup passed on" } : undefined },
   ];

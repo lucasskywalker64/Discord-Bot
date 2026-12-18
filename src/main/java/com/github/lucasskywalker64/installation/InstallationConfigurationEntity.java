@@ -40,6 +40,7 @@ class InstallationConfigurationEntity {
     @Column(columnDefinition = "text")
     String twitchClientSecret;
     long twitchOauthRevision;
+    Instant twitchOauthVerifiedAt;
     boolean storageEnabled;
     @Column(columnDefinition = "text")
     String storageEndpoint;

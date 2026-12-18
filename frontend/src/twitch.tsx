@@ -1,0 +1,511 @@
+import { useEffect, useRef, useState } from "react";
+import { Panel } from "./dashboard";
+
+type Capability = { id: string; label: string; ready: boolean };
+type Identity = { userId: string; login: string };
+type Cancellation = { operation: string; reason: string; occurredAt: string };
+type Link = {
+  bindingId: string;
+  userId: string;
+  login: string;
+  state: "ACTIVE" | "DEACTIVATING" | "PENDING_ACTIVATION" | "ACTIVATING";
+  reauthorizationRequired: boolean;
+  reauthorizationReason: string | null;
+  problem: string | null;
+  deadline: string | null;
+  capabilities: Capability[];
+};
+type Overview = {
+  twitchAvailable: boolean;
+  current: Link | null;
+  pending: Link | null;
+  hasPendingConfirmation: boolean;
+  lastCancellation: Cancellation | null;
+};
+type PendingConfirmation = {
+  confirmation: string;
+  purpose: "LINK" | "REPLACE";
+  current: Identity | null;
+  proposed: Identity;
+  capabilities: Capability[];
+};
+type ErrorBody = { code?: string; message?: string };
+
+const outcomeMessages = new Map<string, string>([
+  ["expired", "This Twitch authorization attempt expired or was already used. Start again."],
+  ["rejected", "Twitch authorization did not complete. Try again."],
+  ["unavailable", "Twitch is currently disabled in this installation."],
+  ["missing_scopes", "Twitch did not grant all required streamer permissions. Try authorizing again."],
+  ["mismatched_reauth", "Sign in with the same Twitch account to reauthorize your current streamer."],
+  ["same_identity", "That Twitch account is already linked. Use Reauthorize to refresh it, or sign in to a different Twitch account to replace it."],
+  ["occupied", "That Twitch account is already linked to another dashboard account."],
+  ["already_linked", "A Twitch streamer is already linked to this account."],
+  ["deactivating", "Your previous Twitch streamer is still disconnecting. Wait for completion before starting a new link."],
+  ["not_owner", "Only the current Discord owner of your enrolled guild can change its linked Twitch streamer."],
+  ["bot_absent", "Bot is not installed in your enrolled guild. Invite it again or detach the guild before changing its Twitch streamer."],
+  ["discord_unavailable", "Discord is temporarily unavailable while verifying guild ownership. Try again."],
+]);
+
+function reasonText(reason: string | null) {
+  switch (reason) {
+    case "CLIENT_CHANGED":
+      return "The administrator updated the Twitch application credentials. Reauthorize to resume streamer features.";
+    case "IDENTITY_MISMATCH":
+      return "Twitch validation did not match the linked streamer. Reauthorize to resume streamer features.";
+    case "REVOKED":
+      return "Twitch access was revoked or expired permanently. Reauthorize to resume streamer features.";
+    default:
+      return "One or more streamer capabilities require reauthorization.";
+  }
+}
+
+function problemText(problem: string | null) {
+  switch (problem) {
+    case "TEARDOWN_FAILED":
+      return "Stopping previous streamer work failed temporarily. The bot will retry automatically.";
+    case "ACTIVATION_FAILED":
+      return "Activating the new streamer failed temporarily. The bot will retry automatically.";
+    case "DISCORD_UNAVAILABLE":
+      return "Discord is temporarily unavailable while verifying guild ownership. The bot will retry automatically.";
+    default:
+      return null;
+  }
+}
+
+function cancellationText(cancellation: Cancellation) {
+  const action = cancellation.operation === "REPLACE" ? "Twitch streamer replacement" : "Twitch streamer connection";
+  switch (cancellation.reason) {
+    case "OWNERSHIP_LOST":
+      return `Your ${action} was cancelled because your account no longer owns the enrolled Discord guild.`;
+    case "BOT_ABSENT":
+      return `Your ${action} was cancelled because the bot is not installed in the enrolled Discord guild.`;
+    case "EXPIRED":
+      return `Your pending ${action} expired after 24 hours without progress.`;
+    default:
+      return `Your ${action} was cancelled.`;
+  }
+}
+
+function stateBadge(link: Link): { label: string; className: string } {
+  if (link.state === "DEACTIVATING") return { label: "Disconnecting", className: "configured" };
+  if (link.state === "PENDING_ACTIVATION") return { label: "Waiting to activate", className: "configured" };
+  if (link.state === "ACTIVATING") return { label: "Activating", className: "configured" };
+  if (link.reauthorizationRequired) return { label: "Reauthorization required", className: "unavailable" };
+  return { label: "Connected", className: "connected" };
+}
+
+function confirmTitle(purpose: PendingConfirmation["purpose"]) {
+  return purpose === "REPLACE" ? "Confirm Twitch streamer replacement" : "Confirm Twitch streamer";
+}
+
+async function readError(response: Response): Promise<ErrorBody> {
+  try {
+    return await response.json() as ErrorBody;
+  } catch {
+    return {};
+  }
+}
+
+function clearTwitchQuery() {
+  if (location.search.includes("twitch=") || location.search.includes("section=twitch")) {
+    history.replaceState(null, "", location.pathname);
+  }
+}
+
+export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange }: {
+  csrf: string;
+  initialOutcome: string | null;
+  onClearOutcome?: () => void;
+  onBusyChange?: (busy: boolean) => void;
+}) {
+  const [overview, setOverview] = useState<Overview>();
+  const [confirmation, setConfirmation] = useState<PendingConfirmation>();
+  const [pendingLoadError, setPendingLoadError] = useState("");
+  const [confirmingDetach, setConfirmingDetach] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(() => (initialOutcome && initialOutcome !== "confirm" && initialOutcome !== "reauthorized"
+    ? outcomeMessages.get(initialOutcome) ?? "" : ""));
+  const [notice, setNotice] = useState(() => (initialOutcome === "reauthorized"
+    ? "Twitch authorization refreshed." : ""));
+  const [reloadTick, setReloadTick] = useState(0);
+  const initialOutcomeRef = useRef(initialOutcome);
+  const clearOutcomeRef = useRef(onClearOutcome);
+  clearOutcomeRef.current = onClearOutcome;
+
+  const inTransition = Boolean(
+    overview && (overview.current?.state === "DEACTIVATING" || overview.pending !== null)
+  );
+
+  useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
+
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      setConfirmingDetach(false);
+      setPendingLoadError("");
+      try {
+        const response = await fetch("/dashboard/api/twitch");
+        if (!active) return;
+        if (response.status === 401) return location.reload();
+        if (!response.ok) throw new Error();
+        const data = await response.json() as Overview;
+        if (!active) return;
+        setOverview(data);
+
+        const outcomeOnMount = initialOutcomeRef.current;
+        if (outcomeOnMount && outcomeOnMount !== "confirm") {
+          initialOutcomeRef.current = null;
+          clearTwitchQuery();
+          clearOutcomeRef.current?.();
+        }
+
+        if (data.hasPendingConfirmation || outcomeOnMount === "confirm") {
+          try {
+            const pendingResponse = await fetch("/dashboard/api/twitch/pending-confirmation");
+            if (!active) return;
+            if (pendingResponse.status === 401) return location.reload();
+            if (pendingResponse.ok) {
+              initialOutcomeRef.current = null;
+              setConfirmation(await pendingResponse.json() as PendingConfirmation);
+            } else if (pendingResponse.status === 410) {
+              initialOutcomeRef.current = null;
+              setConfirmation(undefined);
+              if (outcomeOnMount === "confirm") {
+                setError(outcomeMessages.get("expired")!);
+                clearTwitchQuery();
+                clearOutcomeRef.current?.();
+              }
+            } else {
+              setConfirmation(undefined);
+              setPendingLoadError("The staged Twitch confirmation could not be loaded right now. Try again.");
+            }
+          } catch {
+            if (!active) return;
+            setConfirmation(undefined);
+            setPendingLoadError("The staged Twitch confirmation could not be loaded right now. Try again.");
+          }
+        } else {
+          setConfirmation(undefined);
+        }
+      } catch {
+        if (active) setError("Twitch settings could not be loaded. Try again.");
+      }
+    }
+    void load();
+    return () => { active = false; };
+  }, [reloadTick]);
+
+  useEffect(() => {
+    if (!inTransition) return;
+    let active = true;
+    let timer: number | undefined;
+    async function poll() {
+      try {
+        const response = await fetch("/dashboard/api/twitch");
+        if (!active) return;
+        if (response.status === 401) return location.reload();
+        if (response.ok) {
+          const next = await response.json() as Overview;
+          if (!active) return;
+          setOverview(next);
+          if (!(next.current?.state === "DEACTIVATING" || next.pending !== null)) {
+            return;
+          }
+        }
+      } catch {
+        // Keep polling on transient failures.
+      }
+      if (active) {
+        timer = window.setTimeout(() => void poll(), 1500);
+      }
+    }
+    timer = window.setTimeout(() => void poll(), 1500);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [inTransition]);
+
+  async function runAction(action: () => Promise<void>, fallbackError: string) {
+    setBusy(true);
+    onBusyChange?.(true);
+    setError("");
+    setNotice("");
+    try {
+      await action();
+    } catch {
+      setError(fallbackError);
+    } finally {
+      setBusy(false);
+      onBusyChange?.(false);
+    }
+  }
+
+  async function confirmStaged() {
+    if (!confirmation) return;
+    const purpose = confirmation.purpose;
+    await runAction(async () => {
+      const response = await fetch("/dashboard/api/twitch/confirm", {
+        method: "POST",
+        headers: { "X-CSRF-TOKEN": csrf },
+        body: new URLSearchParams({ confirmation: confirmation.confirmation }),
+      });
+      if (response.status === 401) return location.reload();
+      if (!response.ok) {
+        const body = await readError(response);
+        setConfirmation(undefined);
+        setConfirmingDetach(false);
+        clearTwitchQuery();
+        onClearOutcome?.();
+        setError(body.message ?? "Could not confirm the Twitch change. Try again.");
+        setReloadTick(v => v + 1);
+        return;
+      }
+      const updated = await response.json() as Overview;
+      setOverview(updated);
+      setConfirmation(undefined);
+      setConfirmingDetach(false);
+      clearTwitchQuery();
+      onClearOutcome?.();
+      if (purpose === "REPLACE") {
+        if (updated.current?.state === "ACTIVE" && !updated.pending) {
+          setNotice("Primary Twitch streamer replaced.");
+        } else if (updated.pending) {
+          setNotice("Primary Twitch streamer replacement confirmed. Waiting to finish switching.");
+        }
+      } else if (updated.current?.state === "ACTIVE") {
+        setNotice("Primary Twitch streamer connected.");
+      } else if (updated.pending) {
+        setNotice("Primary Twitch streamer connection confirmed. Waiting to finish activation.");
+      }
+    }, "Could not confirm the Twitch change. Try again.");
+  }
+
+  async function discardStaged() {
+    if (!confirmation) return;
+    await runAction(async () => {
+      const response = await fetch("/dashboard/api/twitch/discard", {
+        method: "POST",
+        headers: { "X-CSRF-TOKEN": csrf },
+        body: new URLSearchParams({ confirmation: confirmation.confirmation }),
+      });
+      if (response.status === 401) return location.reload();
+      if (!response.ok) {
+        setError("Could not discard the staged Twitch change. Try again.");
+        return;
+      }
+      setConfirmation(undefined);
+      clearTwitchQuery();
+      onClearOutcome?.();
+      setNotice("Staged Twitch change discarded.");
+    }, "Could not discard the staged Twitch change. Try again.");
+  }
+
+  async function startOAuth(action: "link" | "reauthorize" | "replace") {
+    await runAction(async () => {
+      const response = await fetch(`/dashboard/api/twitch/${action}`, {
+        method: "POST",
+        headers: { "X-CSRF-TOKEN": csrf },
+      });
+      if (response.status === 401) return location.reload();
+      if (!response.ok) {
+        const body = await readError(response);
+        setError(body.message ?? "Twitch authorization could not be started.");
+        setReloadTick(v => v + 1);
+        return;
+      }
+      const body = await response.json() as { authorizeUrl: string };
+      location.assign(body.authorizeUrl);
+    }, "Twitch authorization could not be started. Try again.");
+  }
+
+  async function postOverview(path: string, successNotice: string, params?: Record<string, string>) {
+    await runAction(async () => {
+      const response = await fetch(`/dashboard/api/twitch/${path}`, {
+        method: "POST",
+        headers: { "X-CSRF-TOKEN": csrf },
+        body: params ? new URLSearchParams(params) : undefined,
+      });
+      if (response.status === 401) return location.reload();
+      if (!response.ok) {
+        const body = await readError(response);
+        setConfirmingDetach(false);
+        setError(body.message ?? "The Twitch action could not be completed.");
+        setReloadTick(v => v + 1);
+        return;
+      }
+      setOverview(await response.json() as Overview);
+      setConfirmingDetach(false);
+      setNotice(successNotice);
+    }, "The Twitch action could not be completed. Try again.");
+  }
+
+  if (!overview) {
+    return <Panel title="Primary Twitch streamer">
+      {error ? <>
+        <p role="alert" className="form-error">{error}</p>
+        <button className="secondary" type="button" onClick={() => {
+          setError("");
+          setReloadTick(v => v + 1);
+        }}>Try again</button>
+      </> : <p role="status">Loading Twitch connection…</p>}
+    </Panel>;
+  }
+
+  const current = overview.current;
+  const pending = overview.pending;
+  const canManageCurrent = Boolean(current && current.state === "ACTIVE" && !pending);
+
+  return <>
+    {error && <p role="alert" className="form-error">{error}</p>}
+    {pendingLoadError && <div role="alert" className="form-error">
+      <p>{pendingLoadError}</p>
+      <div className="form-actions">
+        <button className="secondary" type="button" onClick={() => {
+          setPendingLoadError("");
+          setReloadTick(v => v + 1);
+        }}>Try again</button>
+      </div>
+    </div>}
+    {overview.lastCancellation && !current && !pending && (
+      <p role="alert" className="form-error">{cancellationText(overview.lastCancellation)}</p>
+    )}
+    {notice && <p role="status" className="saved">{notice}</p>}
+
+    {confirmation && <Panel title={confirmTitle(confirmation.purpose)}
+      description="Review the verified Twitch identity and capabilities before applying this change.">
+      {confirmation.current && (
+        <p>Current streamer: <strong>{confirmation.current.login}</strong> ({confirmation.current.userId})</p>
+      )}
+      <p>Verified Twitch account: <strong>{confirmation.proposed.login}</strong> ({confirmation.proposed.userId})</p>
+      <dl className="integrations">
+        {confirmation.capabilities.map(cap => (
+          <div key={cap.id}>
+            <dt>{cap.label}<span className={`status ${cap.ready ? "connected" : "unavailable"}`}>
+              {cap.ready ? "Ready" : "Missing"}
+            </span></dt>
+          </div>
+        ))}
+      </dl>
+      {confirmation.purpose === "REPLACE" && (
+        <p className="muted">
+          Confirming stops streamer-specific work for {confirmation.current?.login ?? "your current streamer"} before
+          activating {confirmation.proposed.login}. Historical rewards, VIP records, and audits stay under the original streamer ID.
+        </p>
+      )}
+      <div className="form-actions">
+        <button className="primary" type="button" disabled={busy} onClick={() => void confirmStaged()}>
+          Confirm
+        </button>
+        <button className="secondary" type="button" disabled={busy} onClick={() => void discardStaged()}>
+          Cancel
+        </button>
+      </div>
+    </Panel>}
+
+    <Panel title="Primary Twitch streamer"
+      description="Connect one verified Twitch streamer to your dashboard account. Notification follows and chat roles are managed separately.">
+      {!overview.twitchAvailable && (
+        <p className="muted" role="status">
+          Twitch integration is currently disabled by the installation administrator.
+        </p>
+      )}
+
+      {current ? <>
+        <div className="guild-row">
+          <div>
+            <strong>{current.login}</strong>
+            <small>Twitch ID {current.userId}</small>
+          </div>
+          <span className={`status ${stateBadge(current).className}`}>{stateBadge(current).label}</span>
+        </div>
+
+        {current.state === "ACTIVE" && current.reauthorizationRequired && (
+          <p role="alert" className="form-error">{reasonText(current.reauthorizationReason)}</p>
+        )}
+        {problemText(current.problem) && (
+          <p role="alert" className="form-error">{problemText(current.problem)}</p>
+        )}
+
+        <dl className="integrations">
+          {current.capabilities.map(cap => (
+            <div key={cap.id}>
+              <dt>{cap.label}<span className={`status ${cap.ready ? "connected" : "unavailable"}`}>
+                {cap.ready ? "Ready" : "Reauthorization required"}
+              </span></dt>
+            </div>
+          ))}
+        </dl>
+
+        {canManageCurrent && <div className="form-actions">
+          {overview.twitchAvailable && <>
+            <button className={current.reauthorizationRequired ? "primary" : "secondary"} type="button"
+              disabled={busy} onClick={() => void startOAuth("reauthorize")}>Reauthorize</button>
+            <button className="secondary" type="button"
+              disabled={busy} onClick={() => void startOAuth("replace")}>Replace streamer</button>
+          </>}
+          {!confirmingDetach ? (
+            <button className="secondary" type="button" disabled={busy} onClick={() => setConfirmingDetach(true)}>
+              Detach
+            </button>
+          ) : <>
+            <button className="primary" type="button" disabled={busy}
+              onClick={() => void postOverview("detach", "Primary Twitch streamer detached locally.",
+                { bindingId: current.bindingId })}>
+              Confirm detach
+            </button>
+            <button className="secondary" type="button" disabled={busy} onClick={() => setConfirmingDetach(false)}>
+              Cancel
+            </button>
+          </>}
+        </div>}
+        {canManageCurrent && confirmingDetach && (
+          <p className="muted">
+            Local detachment removes this streamer link from the bot without revoking your authorization at Twitch.
+            Any grant still used by another role stays intact.
+          </p>
+        )}
+
+        {current.state === "DEACTIVATING" && <div className="form-actions">
+          <button className="secondary" type="button" disabled={busy}
+            onClick={() => void postOverview("retry", "Retry started.")}>
+            Retry now
+          </button>
+        </div>}
+      </> : !pending && <>
+        <p className="muted">No primary Twitch streamer is linked to this account yet.</p>
+        {overview.twitchAvailable && (
+          <div className="form-actions">
+            <button className="primary" type="button" disabled={busy}
+              onClick={() => void startOAuth("link")}>Connect Twitch streamer</button>
+          </div>
+        )}
+      </>}
+
+      {pending && <div className="guild-block">
+        <div className="guild-row">
+          <div>
+            <strong>Pending streamer: {pending.login}</strong>
+            <small>Twitch ID {pending.userId}</small>
+          </div>
+          <span className={`status ${stateBadge(pending).className}`}>{stateBadge(pending).label}</span>
+        </div>
+        {problemText(pending.problem) && (
+          <p role="alert" className="form-error">{problemText(pending.problem)}</p>
+        )}
+        <div className="form-actions">
+          <button className="secondary" type="button" disabled={busy}
+            onClick={() => void postOverview("retry", "Retry started.")}>
+            Retry now
+          </button>
+          <button className="secondary" type="button" disabled={busy}
+            onClick={() => void postOverview("abandon", current
+              ? "Pending Twitch replacement abandoned."
+              : "Pending Twitch connection cancelled.", { bindingId: pending.bindingId })}>
+            {current ? "Abandon replacement" : "Cancel connection"}
+          </button>
+        </div>
+      </div>}
+    </Panel>
+  </>;
+}

@@ -42,13 +42,18 @@ public class DashboardRecovery {
                 PageRequest.of(page, ACCOUNTS_PER_PAGE, Sort.by("discordId")));
         var now = clock.instant();
         var guilds = new HashMap<UUID, String>();
+        var streamers = new HashMap<UUID, String>();
         if (rows.hasContent()) {
+            var ids = rows.map(account -> account.id).getContent();
             jdbc.sql("SELECT account_id, guild_id FROM guild_claim WHERE state <> 'RESERVED' AND account_id IN (:ids)")
-                    .param("ids", rows.map(account -> account.id).getContent())
+                    .param("ids", ids)
                     .query(rs -> { guilds.put(rs.getObject(1, UUID.class), rs.getString(2)); });
+            jdbc.sql("SELECT account_id, twitch_user_id FROM streamer_link WHERE state IN ('ACTIVE', 'DEACTIVATING') AND account_id IN (:ids)")
+                    .param("ids", ids)
+                    .query(rs -> { streamers.put(rs.getObject(1, UUID.class), rs.getString(2)); });
         }
         return new AccountPage(rows.map(account -> new AccountSummary(account.id, account.discordId,
-                account.discordUsername, account.loginVersion, account.primaryTwitchId, guilds.get(account.id),
+                account.discordUsername, account.loginVersion, streamers.get(account.id), guilds.get(account.id),
                 account.recoveryLinkExpiresAt != null && now.isBefore(account.recoveryLinkExpiresAt)
                         ? account.recoveryLinkExpiresAt : null)).getContent(), rows.hasNext());
     }
