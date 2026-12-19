@@ -1,0 +1,87 @@
+package com.github.lucasskywalker64.twitch;
+
+import org.junit.jupiter.api.Test;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class TwitchChatRateLimiterTest {
+    @Test
+    void enforcesSlidingWindowPerTwitchIdentityWithoutCrossSenderInterference() {
+        var clock = new MutableClock(Instant.parse("2026-12-19T12:00:00Z"));
+        var limiter = new TwitchChatRateLimiter(2, 30_000, 30_000, clock);
+
+        assertTrue(limiter.tryAcquire("7001").isEmpty());
+        clock.advance(Duration.ofSeconds(5));
+        assertTrue(limiter.tryAcquire("7001").isEmpty());
+
+        // Third send within 30s is blocked for 7001, while 7002 remains unaffected.
+        var wait = limiter.tryAcquire("7001");
+        assertTrue(wait.isPresent());
+        assertEquals(Duration.ofSeconds(25), wait.get());
+        assertTrue(limiter.tryAcquire("7002").isEmpty());
+
+        // Once the first timestamp leaves the 30s window, 7001 can send again.
+        clock.advance(Duration.ofSeconds(25));
+        assertTrue(limiter.tryAcquire("7001").isEmpty());
+    }
+
+    @Test
+    void applies429CooldownPerIdentityUsingRetryAfterResetAndDefaultBackoff() {
+        var clock = new MutableClock(Instant.parse("2026-12-19T12:00:00Z"));
+        var limiter = new TwitchChatRateLimiter(20, 30_000, 30_000, clock);
+
+        // Retry-After takes precedence and affects only sender 7001.
+        assertEquals(Duration.ofSeconds(12),
+                limiter.recordRateLimited("7001", null, Duration.ofSeconds(12)));
+        assertEquals(Duration.ofSeconds(12), limiter.tryAcquire("7001").orElseThrow());
+        assertTrue(limiter.tryAcquire("7002").isEmpty());
+
+        clock.advance(Duration.ofSeconds(12));
+        assertTrue(limiter.tryAcquire("7001").isEmpty());
+
+        // Ratelimit-Reset epoch timestamp sets cooldown when Retry-After is absent.
+        Instant reset = clock.instant().plusSeconds(18);
+        assertEquals(Duration.ofSeconds(18), limiter.recordRateLimited("7001", reset, null));
+        assertEquals(Duration.ofSeconds(18), limiter.tryAcquire("7001").orElseThrow());
+        clock.advance(Duration.ofSeconds(18));
+        assertTrue(limiter.tryAcquire("7001").isEmpty());
+
+        // Missing headers fall back to default backoff.
+        assertEquals(Duration.ofSeconds(30), limiter.recordRateLimited("7001", null, null));
+        assertEquals(Duration.ofSeconds(30), limiter.tryAcquire("7001").orElseThrow());
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant current;
+
+        MutableClock(Instant initial) {
+            this.current = initial;
+        }
+
+        void advance(Duration duration) {
+            current = current.plus(duration);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return current;
+        }
+    }
+}

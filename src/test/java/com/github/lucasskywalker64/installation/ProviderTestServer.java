@@ -16,7 +16,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 public final class ProviderTestServer implements AutoCloseable {
     private final HttpServer server;
@@ -36,6 +38,9 @@ public final class ProviderTestServer implements AutoCloseable {
     private final Map<String, TwitchRefreshFixture> twitchRefreshes = new ConcurrentHashMap<>();
     private final List<Received> twitchTokenRequests = new CopyOnWriteArrayList<>();
     private final List<Received> twitchRevokeRequests = new CopyOnWriteArrayList<>();
+    private final List<ChatReceived> twitchChatRequests = new CopyOnWriteArrayList<>();
+    private final AtomicInteger chatMessageSequence = new AtomicInteger();
+    public volatile Function<ChatReceived, ChatResponse> twitchChatHandler;
     private final List<Received> storageRequests = new CopyOnWriteArrayList<>();
     private final Map<String, String> storageObjects = new ConcurrentHashMap<>();
     private final Map<String, StorageError> storageErrors = new ConcurrentHashMap<>();
@@ -89,6 +94,7 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/twitch/oauth2/token", this::twitchToken);
         server.createContext("/twitch/oauth2/validate", this::twitchValidate);
         server.createContext("/twitch/oauth2/revoke", this::twitchRevoke);
+        server.createContext("/twitch/helix/chat/messages", this::twitchChatMessages);
         registerStorageBucket("attachments");
         server.start();
     }
@@ -163,6 +169,14 @@ public final class ProviderTestServer implements AutoCloseable {
 
     public List<Received> twitchRevokeRequests() {
         return List.copyOf(twitchRevokeRequests);
+    }
+
+    public List<ChatReceived> twitchChatRequests() {
+        return List.copyOf(twitchChatRequests);
+    }
+
+    public void clearTwitchChatRequests() {
+        twitchChatRequests.clear();
     }
 
     public void storageError(String method, int status, String code) {
@@ -297,6 +311,46 @@ public final class ProviderTestServer implements AutoCloseable {
         }
     }
 
+    private void twitchChatMessages(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            String clientId = request.getRequestHeaders().getFirst("Client-Id");
+            var chatReceived = new ChatReceived(received.authorization(), clientId, received.body());
+            twitchChatRequests.add(chatReceived);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            var custom = twitchChatHandler;
+            if (custom != null) {
+                var response = custom.apply(chatReceived);
+                if (response != null) {
+                    response.headers().forEach((k, v) -> request.getResponseHeaders().set(k, v));
+                    send(request, response.body(), response.status());
+                    return;
+                }
+            }
+            String auth = received.authorization();
+            if (auth == null || !auth.startsWith("Bearer ")) {
+                send(request, "{\"status\":401,\"message\":\"Missing bearer token\"}", 401);
+                return;
+            }
+            String token = auth.substring("Bearer ".length());
+            var fixture = twitchTokens.get(token);
+            if (fixture == null || fixture.status() != 200) {
+                send(request, "{\"status\":401,\"message\":\"Invalid OAuth token\"}", 401);
+                return;
+            }
+            if (!fixture.clientId().equals(clientId)) {
+                send(request, "{\"status\":401,\"message\":\"Client-Id mismatch\"}", 401);
+                return;
+            }
+            if (!fixture.scopes().contains("user:write:chat")) {
+                send(request, "{\"status\":401,\"message\":\"Missing user:write:chat scope\"}", 401);
+                return;
+            }
+            String messageId = "msg-" + chatMessageSequence.incrementAndGet();
+            send(request, "{\"data\":[{\"message_id\":\"" + messageId + "\",\"is_sent\":true,\"drop_reason\":null}]}", 200);
+        }
+    }
+
     private static String twitchTokenJson(String accessToken, String refreshToken, long expiresIn, List<String> scopes) {
         String scopesJson = scopes.stream().map(s -> "\"" + s + "\"")
                 .reduce((a, b) -> a + "," + b).orElse("");
@@ -408,6 +462,15 @@ public final class ProviderTestServer implements AutoCloseable {
     }
 
     public record Received(String method, String authorization, String body, String path, String query) {
+    }
+
+    public record ChatReceived(String authorization, String clientId, String body) {
+    }
+
+    public record ChatResponse(int status, String body, Map<String, String> headers) {
+        public ChatResponse(int status, String body) {
+            this(status, body, Map.of());
+        }
     }
 
     private record StorageError(int status, String code) {

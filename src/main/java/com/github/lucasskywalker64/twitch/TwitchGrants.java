@@ -94,6 +94,41 @@ public class TwitchGrants {
         }
     }
 
+    public TokenResult forceRefresh(UUID grantId, String rejectedAccessToken) {
+        if (!isEnabled(installation.twitchOAuthSettings())) {
+            return new TokenResult.Paused("TWITCH_DISABLED");
+        }
+        var lock = grantLocks.computeIfAbsent(grantId, _ -> new ReentrantLock());
+        lock.lock();
+        try {
+            var settings = installation.twitchOAuthSettings();
+            if (!isEnabled(settings)) {
+                return new TokenResult.Paused("TWITCH_DISABLED");
+            }
+            var loaded = readTx.execute(_ -> loadGrant(grantId));
+            if (loaded == null || loaded.isEmpty()) {
+                return new TokenResult.NotFound();
+            }
+            var grant = loaded.get();
+            if (!Objects.equals(grant.twitchClientId(), settings.clientId())) {
+                return markReauthorizationRequired(grant, settings.revision(), "CLIENT_CHANGED")
+                        ? new TokenResult.ReauthorizationRequired("CLIENT_CHANGED")
+                        : new TokenResult.TemporarilyUnavailable();
+            }
+            if (grant.status() == Status.REAUTHORIZATION_REQUIRED) {
+                return new TokenResult.ReauthorizationRequired(
+                        grant.statusReason() == null ? "REVOKED" : grant.statusReason());
+            }
+            if (!Objects.equals(grant.accessToken(), rejectedAccessToken)
+                    && grant.expiresAt().isAfter(clock.instant().plus(REFRESH_BUFFER))) {
+                return new TokenResult.Available(grant.accessToken(), grant.scopes());
+            }
+            return refreshLocked(settings, grant);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     @Scheduled(initialDelayString = "${dashboard.twitch.validate-initial-delay-ms:60000}",
             fixedDelayString = "${dashboard.twitch.validate-interval-ms:3600000}")
     public void validateActiveGrants() {
@@ -360,6 +395,11 @@ public class TwitchGrants {
         UUID bindingId = db.query(
                 "SELECT binding_id FROM streamer_link WHERE account_id = ? AND twitch_user_id = ?",
                 (rs, _) -> rs.getObject(1, UUID.class), accountId, twitchUserId).stream().findFirst().orElse(null);
+        if (bindingId == null) {
+            bindingId = db.query(
+                    "SELECT assignment_id FROM chat_assignment WHERE account_id = ? AND twitch_user_id = ?",
+                    (rs, _) -> rs.getObject(1, UUID.class), accountId, twitchUserId).stream().findFirst().orElse(null);
+        }
         TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
                 accountId, discordId, twitchUserId, null, bindingId, action, outcome));
     }
