@@ -56,6 +56,13 @@ class TwitchChatRateLimiterTest {
         // Missing headers fall back to default backoff.
         assertEquals(Duration.ofSeconds(30), limiter.recordRateLimited("7001", null, null));
         assertEquals(Duration.ofSeconds(30), limiter.tryAcquire("7001").orElseThrow());
+
+        // Extreme retry-after or reset values are clamped to 1 hour without overflow.
+        clock.advance(Duration.ofSeconds(30));
+        assertEquals(Duration.ofHours(1),
+                limiter.recordRateLimited("7003", null, Duration.ofSeconds(Long.MAX_VALUE)));
+        assertEquals(Duration.ofHours(1),
+                limiter.recordRateLimited("7004", Instant.MAX, null));
     }
 
     private static final class MutableClock extends Clock {

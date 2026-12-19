@@ -59,7 +59,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
@@ -198,7 +197,7 @@ class TwitchChatModesHttpTest {
             var sendResult = sender.sendForBinding(accountId, streamerBindingId, chatAssignmentId, "Hello chat!");
             var sent = assertInstanceOf(SendResult.Sent.class, sendResult);
             assertEquals("5001", sent.senderUserId());
-            assertEquals("5001", sent.broadcasterUserId());
+            assertEquals("5001", sent.channelUserId());
 
             // Starting streamer chat again when already in STREAMER mode is rejected (use Reauthorize).
             var dupStart = userA.postForm(app.publicUri("/dashboard/api/twitch/chat/streamer"), Map.of());
@@ -210,6 +209,14 @@ class TwitchChatModesHttpTest {
             assertTrue(parameter(streamerReauthBad, "scope").contains("user:write:chat"));
             assertTrue(location(userA.get(app.publicUri(twitchCallback(streamerReauthBad, "code-reauth-5001-streamer-only"))))
                     .contains("twitch=missing_scopes"));
+
+            // Chat reauthorize rejects mismatched Twitch ID and missing scopes without touching the active assignment.
+            String chatReauthWrongId = startTwitchFlow(app, userA, "chat/reauthorize");
+            assertTrue(location(userA.get(app.publicUri(twitchCallback(chatReauthWrongId, "code-chat-5001-wrong-id"))))
+                    .contains("twitch=mismatched_reauth"));
+            String chatReauthMissingChat = startTwitchFlow(app, userA, "chat/reauthorize");
+            assertTrue(location(userA.get(app.publicUri(twitchCallback(chatReauthMissingChat, "code-chat-5001-missing-chat"))))
+                    .contains("twitch=chat_missing_scopes"));
 
             // Reauthorizing from the chat card commits directly on callback and updates both roles on the shared grant.
             String chatReauth = startTwitchFlow(app, userA, "chat/reauthorize");
@@ -298,11 +305,31 @@ class TwitchChatModesHttpTest {
             UUID assignmentA1 = assignChatAndConfirm(app, userA, "chat/private", "code-chat-6001-for-a");
             UUID grant6001ForA = db.queryForObject(
                     "SELECT grant_id FROM chat_assignment WHERE assignment_id = ?", UUID.class, assignmentA1);
-            assertNotNull(grant6001ForA);
+            assertEquals("6001", db.queryForObject(
+                    "SELECT twitch_user_id FROM twitch_grant WHERE id = ?", String.class, grant6001ForA));
 
             // Assigning 6001 as private chat for Account A creates NO primary streamer link: Account B can claim 6001 as primary!
             UUID bindingB = linkAndConfirm(app, userB, "link", "code-s-6001");
-            assertNotNull(bindingB);
+            assertEquals("6001", db.queryForObject(
+                    "SELECT twitch_user_id FROM streamer_link WHERE binding_id = ?", String.class, bindingB));
+
+            // Cross-account isolation: userB cannot detach userA's chat assignment, nor consume userA's OAuth state/proof.
+            var crossDetach = userB.postForm(app.publicUri("/dashboard/api/twitch/chat/detach"),
+                    Map.of("assignmentId", assignmentA1.toString()));
+            assertEquals(409, crossDetach.statusCode());
+            assertEquals("not_found", JSON.readTree(crossDetach.body()).path("code").asText());
+            String userAChatAuth = startTwitchFlow(app, userA, "chat/private");
+            assertTrue(location(userB.get(app.publicUri(twitchCallback(userAChatAuth, "code-chat-6002-for-a"))))
+                    .contains("twitch=expired"));
+            assertTrue(location(userA.get(app.publicUri(twitchCallback(userAChatAuth, "code-chat-6002-for-a"))))
+                    .contains("twitch=confirm"));
+            String userAConfirmToken = JSON.readTree(
+                    userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).body())
+                    .path("confirmation").asText();
+            assertEquals(410, userB.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
+                    Map.of("confirmation", userAConfirmToken)).statusCode());
+            assertEquals(204, userA.postForm(app.publicUri("/dashboard/api/twitch/discard"),
+                    Map.of("confirmation", userAConfirmToken)).statusCode());
 
             // Account B can independently authorize 5001 (Account A's primary streamer) as Account B's private chat account.
             UUID assignmentB = assignChatAndConfirm(app, userB, "chat/private", "code-chat-5001-for-b");
@@ -315,10 +342,10 @@ class TwitchChatModesHttpTest {
             // Both integrations send to their own channels under their own grants.
             var sentA = assertInstanceOf(SendResult.Sent.class, sender.sendForAccount(accountA, "from bot_one"));
             assertEquals("6001", sentA.senderUserId());
-            assertEquals("5001", sentA.broadcasterUserId());
+            assertEquals("5001", sentA.channelUserId());
             var sentB = assertInstanceOf(SendResult.Sent.class, sender.sendForAccount(accountB, "from streamer_a"));
             assertEquals("5001", sentB.senderUserId());
-            assertEquals("6001", sentB.broadcasterUserId());
+            assertEquals("6001", sentB.channelUserId());
 
             // Replacing private chat with the SAME private chat ID is rejected.
             String samePrivate = startTwitchFlow(app, userA, "chat/private");
@@ -373,17 +400,19 @@ class TwitchChatModesHttpTest {
             UUID privateGrantId = db.queryForObject(
                     "SELECT grant_id FROM chat_assignment WHERE assignment_id = ?", UUID.class, assignment1);
 
-            // Stage a second chat switch against binding1, then replace primary streamer 5001 -> 5002 before confirming.
-            String stagedBeforeReplace = startTwitchFlow(app, userA, "chat/streamer");
+            // Stage a chat switch in a second session against binding1, then replace primary streamer in session 1
+            // so the second session's live confirmation reaches ChatAssignments.commitAssignment -> 409 streamer_changed.
+            var userASecondSession = signIn(app, "101");
+            String stagedBeforeReplace = startTwitchFlow(app, userASecondSession, "chat/streamer");
             providers.registerTwitchCode("code-chat-5001-both", "acc-both-5001", "ref-both-5001", 14400,
                     TWITCH_CLIENT_ID, "5001", "streamer_old", COMBINED_SCOPES);
-            assertTrue(location(userA.get(app.publicUri(twitchCallback(stagedBeforeReplace, "code-chat-5001-both"))))
+            assertTrue(location(userASecondSession.get(app.publicUri(twitchCallback(stagedBeforeReplace, "code-chat-5001-both"))))
                     .contains("twitch=confirm"));
             String staleChatConfirm = JSON.readTree(
-                    userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).body())
+                    userASecondSession.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).body())
                     .path("confirmation").asText();
 
-            // Replace primary streamer 5001 -> 5002 (note: replaces session proof with REPLACE proof).
+            // Replace primary streamer 5001 -> 5002 from session 1.
             UUID binding2 = linkAndConfirm(app, userA, "replace", "code-s-5002");
             assertNotEquals(binding1, binding2);
 
@@ -395,17 +424,22 @@ class TwitchChatModesHttpTest {
                     "SELECT COUNT(*) FROM twitch_grant WHERE id = ?", Integer.class, privateGrantId));
             assertTrue(chatHook.cleared.stream().anyMatch(b -> b.assignmentId().equals(assignment1)));
 
-            // Stale binding/assignment cannot send to the old channel, and account send is paused until re-assigned.
+            // Stale binding/assignment cannot send to the old channel, and session 2's stale confirmation gets 409 streamer_changed.
             assertInstanceOf(SendResult.StaleAssignment.class,
                     sender.sendForBinding(accountA, binding1, assignment1, "stale message"));
             var paused = assertInstanceOf(SendResult.Paused.class,
                     sender.sendForAccount(accountA, "unconfigured message"));
             assertEquals("NO_CHAT_ASSIGNMENT", paused.reason());
-            assertEquals(410, userA.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
-                    Map.of("confirmation", staleChatConfirm)).statusCode());
+            var staleConfirmResp = userASecondSession.postForm(app.publicUri("/dashboard/api/twitch/confirm"),
+                    Map.of("confirmation", staleChatConfirm));
+            assertEquals(409, staleConfirmResp.statusCode(), staleConfirmResp::body);
+            assertEquals("streamer_changed", JSON.readTree(staleConfirmResp.body()).path("code").asText());
 
-            // Assign STREAMER chat on 5002, then detach primary streamer 5002: BOTH chat assignment and shared grant are cleaned up.
+            // Detaching the primary streamer in the same session clears any staged chat proof.
             UUID assignment2 = assignChatAndConfirm(app, userA, "chat/streamer", "code-chat-5002-both");
+            String stagedBeforeDetach = startTwitchFlow(app, userA, "chat/private");
+            assertTrue(location(userA.get(app.publicUri(twitchCallback(stagedBeforeDetach, "code-chat-6001"))))
+                    .contains("twitch=confirm"));
             UUID sharedGrant2 = db.queryForObject(
                     "SELECT grant_id FROM chat_assignment WHERE assignment_id = ?", UUID.class, assignment2);
             var detachRes = userA.postForm(app.publicUri("/dashboard/api/twitch/detach"),
@@ -414,6 +448,8 @@ class TwitchChatModesHttpTest {
             var afterDetach = JSON.readTree(detachRes.body());
             assertTrue(afterDetach.path("current").isNull());
             assertTrue(afterDetach.path("chat").isNull());
+            assertFalse(afterDetach.path("hasPendingConfirmation").asBoolean());
+            assertEquals(410, userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).statusCode());
             assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM chat_assignment", Integer.class));
             assertEquals(0, db.queryForObject(
                     "SELECT COUNT(*) FROM twitch_grant WHERE id = ?", Integer.class, sharedGrant2));
@@ -517,11 +553,15 @@ class TwitchChatModesHttpTest {
                     "SELECT status FROM twitch_grant WHERE account_id = ? AND twitch_user_id = '7001'",
                     String.class, accountB));
 
-            // 4. HTTP 429 records cooldown for 7001 only, leaving 5001 unaffected.
+            // 4. HTTP 429 records cooldown for 7001 only, leaving 5001 unaffected; malformed data/[null] and huge headers do not throw.
+            clock.advance(Duration.ofSeconds(31));
+            providers.twitchChatHandler = _ -> new ChatResponse(200, "{\"data\":[null]}");
+            assertInstanceOf(SendResult.TemporarilyUnavailable.class, sender.sendForAccount(accountB, "null-item"));
+
             clock.advance(Duration.ofSeconds(31));
             providers.twitchChatHandler = req -> req.body().contains("\"sender_id\":\"7001\"")
                     ? new ChatResponse(429, "{\"status\":429,\"message\":\"Too Many Requests\"}",
-                            Map.of("Retry-After", "15"))
+                            Map.of("Retry-After", "15", "Ratelimit-Reset", "99999999999999999999"))
                     : null;
             var limited = assertInstanceOf(SendResult.RateLimited.class, sender.sendForAccount(accountB, "hit-429"));
             assertEquals(Duration.ofSeconds(15), limited.retryAfter());

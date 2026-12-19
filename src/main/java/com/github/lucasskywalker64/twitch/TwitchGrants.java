@@ -61,45 +61,20 @@ public class TwitchGrants {
     }
 
     public TokenResult accessToken(UUID grantId) {
-        if (!isEnabled(installation.twitchOAuthSettings())) {
-            return new TokenResult.Paused("TWITCH_DISABLED");
-        }
-        var lock = grantLocks.computeIfAbsent(grantId, _ -> new ReentrantLock());
-        lock.lock();
-        try {
-            var settings = installation.twitchOAuthSettings();
-            if (!isEnabled(settings)) {
-                return new TokenResult.Paused("TWITCH_DISABLED");
-            }
-            var loaded = readTx.execute(_ -> loadGrant(grantId));
-            if (loaded == null || loaded.isEmpty()) {
-                return new TokenResult.NotFound();
-            }
-            var grant = loaded.get();
-            if (!Objects.equals(grant.twitchClientId(), settings.clientId())) {
-                return markReauthorizationRequired(grant, settings.revision(), "CLIENT_CHANGED")
-                        ? new TokenResult.ReauthorizationRequired("CLIENT_CHANGED")
-                        : new TokenResult.TemporarilyUnavailable();
-            }
-            if (grant.status() == Status.REAUTHORIZATION_REQUIRED) {
-                return new TokenResult.ReauthorizationRequired(
-                        grant.statusReason() == null ? "REVOKED" : grant.statusReason());
-            }
-            if (grant.expiresAt().isAfter(clock.instant().plus(REFRESH_BUFFER))) {
-                return new TokenResult.Available(grant.accessToken(), grant.scopes());
-            }
-            return refreshLocked(settings, grant);
-        } finally {
-            lock.unlock();
-        }
+        return resolveAccessToken(grantId, null);
     }
 
     public TokenResult forceRefresh(UUID grantId, String rejectedAccessToken) {
+        return resolveAccessToken(grantId, Objects.requireNonNull(rejectedAccessToken));
+    }
+
+    private TokenResult resolveAccessToken(UUID grantId, @Nullable String rejectedAccessToken) {
         if (!isEnabled(installation.twitchOAuthSettings())) {
             return new TokenResult.Paused("TWITCH_DISABLED");
         }
         var lock = grantLocks.computeIfAbsent(grantId, _ -> new ReentrantLock());
         lock.lock();
+        boolean missing = false;
         try {
             var settings = installation.twitchOAuthSettings();
             if (!isEnabled(settings)) {
@@ -107,24 +82,28 @@ public class TwitchGrants {
             }
             var loaded = readTx.execute(_ -> loadGrant(grantId));
             if (loaded == null || loaded.isEmpty()) {
+                missing = true;
                 return new TokenResult.NotFound();
             }
             var grant = loaded.get();
             if (!Objects.equals(grant.twitchClientId(), settings.clientId())) {
-                return markReauthorizationRequired(grant, settings.revision(), "CLIENT_CHANGED")
-                        ? new TokenResult.ReauthorizationRequired("CLIENT_CHANGED")
-                        : new TokenResult.TemporarilyUnavailable();
+                return markReauthorizationRequired(grant, settings, "CLIENT_CHANGED");
             }
             if (grant.status() == Status.REAUTHORIZATION_REQUIRED) {
                 return new TokenResult.ReauthorizationRequired(
                         grant.statusReason() == null ? "REVOKED" : grant.statusReason());
             }
-            if (!Objects.equals(grant.accessToken(), rejectedAccessToken)
-                    && grant.expiresAt().isAfter(clock.instant().plus(REFRESH_BUFFER))) {
-                return new TokenResult.Available(grant.accessToken(), grant.scopes());
+            boolean canReuseCached = (rejectedAccessToken == null
+                    || !Objects.equals(grant.accessToken(), rejectedAccessToken))
+                    && grant.expiresAt().isAfter(clock.instant().plus(REFRESH_BUFFER));
+            if (canReuseCached) {
+                return new TokenResult.Available(grant.twitchClientId(), grant.accessToken(), grant.scopes());
             }
             return refreshLocked(settings, grant);
         } finally {
+            if (missing && !lock.hasQueuedThreads()) {
+                grantLocks.remove(grantId, lock);
+            }
             lock.unlock();
         }
     }
@@ -244,6 +223,7 @@ public class TwitchGrants {
     private boolean validateGrant(UUID grantId) {
         var lock = grantLocks.computeIfAbsent(grantId, _ -> new ReentrantLock());
         lock.lock();
+        boolean missing = false;
         try {
             var settings = installation.twitchOAuthSettings();
             if (!isEnabled(settings)) {
@@ -251,6 +231,7 @@ public class TwitchGrants {
             }
             var loaded = readTx.execute(_ -> loadGrant(grantId));
             if (loaded == null || loaded.isEmpty()) {
+                missing = true;
                 return true;
             }
             var grant = loaded.get();
@@ -258,7 +239,7 @@ public class TwitchGrants {
                 return true;
             }
             if (!Objects.equals(grant.twitchClientId(), settings.clientId())) {
-                markReauthorizationRequired(grant, settings.revision(), "CLIENT_CHANGED");
+                markReauthorizationRequired(grant, settings, "CLIENT_CHANGED");
                 return true;
             }
             if (!grant.expiresAt().isAfter(clock.instant().plus(REFRESH_BUFFER))) {
@@ -269,7 +250,7 @@ public class TwitchGrants {
                 var validated = client.validate(grant.accessToken());
                 if (!Objects.equals(validated.clientId(), settings.clientId())
                         || !Objects.equals(validated.userId(), grant.twitchUserId())) {
-                    markReauthorizationRequired(grant, settings.revision(), "IDENTITY_MISMATCH");
+                    markReauthorizationRequired(grant, settings, "IDENTITY_MISMATCH");
                     return true;
                 }
                 persistValidation(grant, validated);
@@ -280,6 +261,9 @@ public class TwitchGrants {
             }
             return true;
         } finally {
+            if (missing && !lock.hasQueuedThreads()) {
+                grantLocks.remove(grantId, lock);
+            }
             lock.unlock();
         }
     }
@@ -306,7 +290,7 @@ public class TwitchGrants {
                         auditGrantChange(grant.accountId(), discordId, grant.twitchUserId(),
                                 "SCOPES_CHANGED", "PARTIAL");
                     }
-                    return new TokenResult.Available(refreshed.accessToken(), effectiveScopes);
+                    return new TokenResult.Available(settings.clientId(), refreshed.accessToken(), effectiveScopes);
                 }
                 return loadGrant(grant.id())
                         .map(latest -> toTokenResult(latest, settings.clientId()))
@@ -314,9 +298,7 @@ public class TwitchGrants {
             });
             return Objects.requireNonNull(outcome);
         } catch (TwitchOAuthClient.PermanentRejection _) {
-            return markReauthorizationRequired(grant, settings.revision(), "REVOKED")
-                    ? new TokenResult.ReauthorizationRequired("REVOKED")
-                    : new TokenResult.TemporarilyUnavailable();
+            return markReauthorizationRequired(grant, settings, "REVOKED");
         } catch (TwitchOAuthClient.TransientFailure failure) {
             log.warn("twitch_grant_refresh_transient_failure grantId={}", grant.id(), failure);
             return new TokenResult.TemporarilyUnavailable();
@@ -347,22 +329,27 @@ public class TwitchGrants {
         });
     }
 
-    private boolean markReauthorizationRequired(StoredGrant grant, long expectedRevision, String reason) {
+    private TokenResult markReauthorizationRequired(StoredGrant grant, TwitchOAuthSettings settings, String reason) {
         var ts = Timestamp.from(clock.instant());
-        return Boolean.TRUE.equals(writeTx.execute(_ -> {
+        return Objects.requireNonNull(writeTx.execute(_ -> {
             String discordId = lockAccountDiscordId(grant.accountId());
-            if (!matchesTwitchRevision(expectedRevision)) {
-                return false;
+            if (!matchesTwitchRevision(settings.revision())) {
+                return new TokenResult.TemporarilyUnavailable();
             }
             int updated = db.update("""
                     UPDATE twitch_grant
                     SET status = 'REAUTHORIZATION_REQUIRED', status_reason = ?, updated_at = ?, version = version + 1
                     WHERE id = ? AND status = 'ACTIVE' AND version = ?
                     """, reason, ts, grant.id(), grant.version());
-            if (updated == 1 && grant.accountId() != null && discordId != null) {
-                auditGrantChange(grant.accountId(), discordId, grant.twitchUserId(), "GRANT_INVALIDATED", reason);
+            if (updated == 1) {
+                if (grant.accountId() != null && discordId != null) {
+                    auditGrantChange(grant.accountId(), discordId, grant.twitchUserId(), "GRANT_INVALIDATED", reason);
+                }
+                return new TokenResult.ReauthorizationRequired(reason);
             }
-            return true;
+            return loadGrant(grant.id())
+                    .map(latest -> toTokenResult(latest, settings.clientId()))
+                    .orElseGet(TokenResult.NotFound::new);
         }));
     }
 
@@ -425,7 +412,7 @@ public class TwitchGrants {
             return new TokenResult.ReauthorizationRequired(
                     grant.statusReason() == null ? "REVOKED" : grant.statusReason());
         }
-        return new TokenResult.Available(grant.accessToken(), grant.scopes());
+        return new TokenResult.Available(grant.twitchClientId(), grant.accessToken(), grant.scopes());
     }
 
     private Optional<StoredGrant> loadGrant(UUID grantId) {
@@ -451,10 +438,10 @@ public class TwitchGrants {
     public enum Status { ACTIVE, REAUTHORIZATION_REQUIRED }
 
     public sealed interface TokenResult {
-        record Available(String accessToken, Set<String> scopes) implements TokenResult {
+        record Available(String clientId, String accessToken, Set<String> scopes) implements TokenResult {
             @Override
             public String toString() {
-                return "Available[scopes=" + scopes + "]";
+                return "Available[clientId=" + clientId + ", scopes=" + scopes + "]";
             }
         }
 

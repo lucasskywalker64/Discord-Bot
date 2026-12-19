@@ -218,7 +218,11 @@ class TwitchDashboardController {
     @PostMapping("/dashboard/api/twitch/chat/detach")
     ResponseEntity<?> detachChat(@AuthenticationPrincipal Principal principal,
                                  @RequestParam UUID assignmentId, HttpServletRequest request) {
-        return respondAction(principal, request, chatAssignments.detach(actor(principal), assignmentId),
+        var outcome = chatAssignments.detach(actor(principal), assignmentId);
+        if (outcome == ActionOutcome.OK) {
+            oauth.clearProof(principal.sessionId());
+        }
+        return respondAction(principal, request, outcome,
                 "No Twitch chat assignment is configured.",
                 "Your Twitch chat assignment changed. Reload and try again.");
     }
@@ -340,7 +344,11 @@ class TwitchDashboardController {
     @PostMapping("/dashboard/api/twitch/detach")
     ResponseEntity<?> detach(@AuthenticationPrincipal Principal principal,
                              @RequestParam UUID bindingId, HttpServletRequest request) {
-        return respondAction(principal, request, streamerLinks.detach(actor(principal), bindingId),
+        var outcome = streamerLinks.detach(actor(principal), bindingId);
+        if (outcome == ActionOutcome.OK) {
+            oauth.clearProof(principal.sessionId());
+        }
+        return respondAction(principal, request, outcome,
                 "No active Twitch streamer is linked.",
                 "Your Twitch streamer link changed. Reload and try again.");
     }
@@ -348,7 +356,11 @@ class TwitchDashboardController {
     @PostMapping("/dashboard/api/twitch/abandon")
     ResponseEntity<?> abandon(@AuthenticationPrincipal Principal principal,
                               @RequestParam UUID bindingId, HttpServletRequest request) {
-        return respondAction(principal, request, streamerLinks.abandonPending(actor(principal), bindingId),
+        var outcome = streamerLinks.abandonPending(actor(principal), bindingId);
+        if (outcome == ActionOutcome.OK) {
+            oauth.clearProof(principal.sessionId());
+        }
+        return respondAction(principal, request, outcome,
                 "No pending Twitch replacement was found.",
                 "Your Twitch streamer link changed. Reload and try again.");
     }
@@ -479,7 +491,10 @@ class TwitchDashboardController {
                     yield twitchOutcome(Outcome.MISMATCHED_REAUTH);
                 }
                 yield switch (streamerLinks.commitReauthorize(actor, verified, current.bindingId(), attempt.revision())) {
-                    case CommitOutcome.Succeeded _ -> twitchOutcome(Outcome.REAUTHORIZED);
+                    case CommitOutcome.Succeeded _ -> {
+                        oauth.clearProof(principal.sessionId());
+                        yield twitchOutcome(Outcome.REAUTHORIZED);
+                    }
                     case CommitOutcome.Unavailable _ -> twitchOutcome(Outcome.UNAVAILABLE);
                     case CommitOutcome.Conflict(var code, _) when "MISSING_SCOPES".equals(code) ->
                             twitchOutcome(Outcome.MISSING_SCOPES);
@@ -572,7 +587,10 @@ class TwitchDashboardController {
                 }
                 yield switch (chatAssignments.commitReauthorize(actor, currentChat.assignmentId(),
                         verified, attempt.revision())) {
-                    case CommitOutcome.Succeeded _ -> twitchOutcome(Outcome.CHAT_REAUTHORIZED);
+                    case CommitOutcome.Succeeded _ -> {
+                        oauth.clearProof(principal.sessionId());
+                        yield twitchOutcome(Outcome.CHAT_REAUTHORIZED);
+                    }
                     case CommitOutcome.Unavailable _ -> twitchOutcome(Outcome.UNAVAILABLE);
                     case CommitOutcome.Conflict(var code, _) when "CHAT_MISSING_SCOPES".equals(code) ->
                             twitchOutcome(Outcome.CHAT_MISSING_SCOPES);

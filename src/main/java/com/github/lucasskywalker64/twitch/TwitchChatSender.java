@@ -68,7 +68,7 @@ public class TwitchChatSender {
         }
 
         var token = grants.accessToken(target.grantId());
-        if (!(token instanceof TokenResult.Available(var accessToken, var scopes))) {
+        if (!(token instanceof TokenResult.Available(var clientId, var accessToken, var scopes))) {
             return mapTokenFailure(token);
         }
         if (!TwitchCapability.CHAT_SEND.isSatisfiedBy(scopes)) {
@@ -80,22 +80,22 @@ public class TwitchChatSender {
             return new SendResult.RateLimited(limitWait.get());
         }
 
-        var firstAttempt = client.sendMessage(settings.clientId(), accessToken,
-                target.broadcasterUserId(), target.senderUserId(), message);
+        var firstAttempt = client.sendMessage(clientId, accessToken,
+                target.channelUserId(), target.senderUserId(), message);
         if (!(firstAttempt instanceof SendHttpResult.Unauthorized)) {
             return mapHttpOutcome(target, firstAttempt);
         }
 
         var refreshed = grants.forceRefresh(target.grantId(), accessToken);
-        if (!(refreshed instanceof TokenResult.Available(var refreshedToken, var refreshedScopes))) {
+        if (!(refreshed instanceof TokenResult.Available(var refreshedClientId, var refreshedToken, var refreshedScopes))) {
             return mapTokenFailure(refreshed);
         }
         if (!TwitchCapability.CHAT_SEND.isSatisfiedBy(refreshedScopes)) {
             return new SendResult.ReauthorizationRequired("MISSING_SCOPES");
         }
 
-        var retryAttempt = client.sendMessage(settings.clientId(), refreshedToken,
-                target.broadcasterUserId(), target.senderUserId(), message);
+        var retryAttempt = client.sendMessage(refreshedClientId, refreshedToken,
+                target.channelUserId(), target.senderUserId(), message);
         if (retryAttempt instanceof SendHttpResult.Unauthorized) {
             log.warn("twitch_chat_send_unauthorized_after_refresh accountId={} senderUserId={}",
                     accountId, target.senderUserId());
@@ -157,7 +157,7 @@ public class TwitchChatSender {
     private SendResult mapHttpOutcome(SendTarget target, SendHttpResult result) {
         return switch (result) {
             case SendHttpResult.Delivered(var messageId) ->
-                    new SendResult.Sent(messageId, target.senderUserId(), target.broadcasterUserId());
+                    new SendResult.Sent(messageId, target.senderUserId(), target.channelUserId());
             case SendHttpResult.Dropped(var code, var message) ->
                     new SendResult.Rejected(code, message);
             case SendHttpResult.Forbidden(var message) ->
@@ -169,8 +169,8 @@ public class TwitchChatSender {
                 yield new SendResult.RateLimited(wait);
             }
             case SendHttpResult.TransientFailure(var message) -> {
-                log.warn("twitch_chat_send_transient_failure senderUserId={} broadcasterUserId={} detail={}",
-                        target.senderUserId(), target.broadcasterUserId(), message);
+                log.warn("twitch_chat_send_transient_failure senderUserId={} channelUserId={} detail={}",
+                        target.senderUserId(), target.channelUserId(), message);
                 yield new SendResult.TemporarilyUnavailable();
             }
             case SendHttpResult.Unauthorized _ ->
@@ -179,7 +179,7 @@ public class TwitchChatSender {
     }
 
     public sealed interface SendResult {
-        record Sent(String messageId, String senderUserId, String broadcasterUserId) implements SendResult {}
+        record Sent(String messageId, String senderUserId, String channelUserId) implements SendResult {}
         record RateLimited(Duration retryAfter) implements SendResult {}
         record ReauthorizationRequired(String reason) implements SendResult {}
         record Paused(String reason) implements SendResult {}
@@ -194,7 +194,7 @@ public class TwitchChatSender {
     private record ActiveChat(UUID assignmentId, UUID streamerBindingId, String senderUserId, UUID grantId) {
     }
 
-    private record SendTarget(String broadcasterUserId, String senderUserId, UUID grantId) {
+    private record SendTarget(String channelUserId, String senderUserId, UUID grantId) {
     }
 
     private sealed interface TargetResolution {

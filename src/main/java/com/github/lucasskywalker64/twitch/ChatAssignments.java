@@ -17,6 +17,7 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -302,7 +303,7 @@ public class ChatAssignments implements StreamerLifecycleHook {
         }
     }
 
-    private java.util.Optional<DetailRow> loadDetail(UUID accountId) {
+    private Optional<DetailRow> loadDetail(UUID accountId) {
         return db.query("""
                 SELECT c.assignment_id, c.streamer_binding_id, c.mode,
                        c.twitch_user_id, sender.login,

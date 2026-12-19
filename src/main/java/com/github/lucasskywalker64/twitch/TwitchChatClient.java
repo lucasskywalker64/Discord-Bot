@@ -12,22 +12,30 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
 import java.net.http.HttpClient;
+import java.time.Clock;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 
 @Component
 public class TwitchChatClient {
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(5);
+    private static final long MAX_RETRY_AFTER_SECONDS = 3600L;
 
     private final RestClient api;
+    private final Clock clock;
 
-    public TwitchChatClient(@Value("${dashboard.twitch.helix-base:https://api.twitch.tv/helix}") String helixBase) {
+    public TwitchChatClient(@Value("${dashboard.twitch.helix-base:https://api.twitch.tv/helix}") String helixBase,
+                            Clock clock) {
         var transport = new JdkClientHttpRequestFactory(HttpClient.newBuilder()
                 .connectTimeout(HTTP_TIMEOUT).build());
         transport.setReadTimeout(HTTP_TIMEOUT);
         String base = helixBase.endsWith("/") ? helixBase.substring(0, helixBase.length() - 1) : helixBase;
         this.api = RestClient.builder().baseUrl(base).requestFactory(transport).build();
+        this.clock = clock;
     }
 
     public SendHttpResult sendMessage(String clientId, String accessToken, String broadcasterId,
@@ -41,7 +49,8 @@ public class TwitchChatClient {
                     .body(new SendChatMessageRequest(broadcasterId, senderId, message))
                     .retrieve()
                     .body(SendChatMessageResponse.class);
-            if (response == null || response.data() == null || response.data().isEmpty()) {
+            if (response == null || response.data() == null || response.data().isEmpty()
+                    || response.data().getFirst() == null) {
                 return new SendHttpResult.TransientFailure("Twitch returned an empty chat send response");
             }
             var item = response.data().getFirst();
@@ -61,14 +70,14 @@ public class TwitchChatClient {
             }
             if (status == 429) {
                 HttpHeaders headers = error.getResponseHeaders();
-                return new SendHttpResult.RateLimited(parseReset(headers), parseRetryAfter(headers));
+                return new SendHttpResult.RateLimited(parseReset(headers), parseRetryAfter(headers, clock));
             }
             String detail = extractErrorMessage(error);
             if (status == 403) {
                 return new SendHttpResult.Forbidden(detail);
             }
             return new SendHttpResult.Rejected(status, detail);
-        } catch (RestClientException error) {
+        } catch (RestClientException _) {
             return new SendHttpResult.TransientFailure("Twitch chat send failed");
         }
     }
@@ -83,12 +92,12 @@ public class TwitchChatClient {
         }
         try {
             return Instant.ofEpochSecond(Long.parseLong(value.trim()));
-        } catch (NumberFormatException _) {
+        } catch (NumberFormatException | DateTimeException _) {
             return null;
         }
     }
 
-    private static @Nullable Duration parseRetryAfter(@Nullable HttpHeaders headers) {
+    private static @Nullable Duration parseRetryAfter(@Nullable HttpHeaders headers, Clock clock) {
         if (headers == null) {
             return null;
         }
@@ -96,11 +105,22 @@ public class TwitchChatClient {
         if (value == null || value.isBlank()) {
             return null;
         }
+        String trimmed = value.trim();
         try {
-            long seconds = Long.parseLong(value.trim());
-            return seconds > 0 ? Duration.ofSeconds(seconds) : null;
+            long seconds = Long.parseLong(trimmed);
+            return seconds > 0 ? Duration.ofSeconds(Math.min(seconds, MAX_RETRY_AFTER_SECONDS)) : null;
         } catch (NumberFormatException _) {
-            return null;
+            try {
+                Instant until = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+                Duration wait = Duration.between(clock.instant(), until);
+                if (!wait.isPositive()) {
+                    return null;
+                }
+                Duration max = Duration.ofSeconds(MAX_RETRY_AFTER_SECONDS);
+                return wait.compareTo(max) > 0 ? max : wait;
+            } catch (DateTimeException _) {
+                return null;
+            }
         }
     }
 

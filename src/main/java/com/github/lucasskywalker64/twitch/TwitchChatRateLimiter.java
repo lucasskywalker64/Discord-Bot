@@ -13,6 +13,9 @@ import java.util.concurrent.ConcurrentHashMap;
 
 @Component
 public class TwitchChatRateLimiter {
+    private static final Duration MAX_BACKOFF = Duration.ofHours(1);
+    private static final int PRUNE_THRESHOLD = 1024;
+
     private final int maxMessages;
     private final Duration window;
     private final Duration defaultBackoff;
@@ -35,24 +38,44 @@ public class TwitchChatRateLimiter {
         }
         this.maxMessages = maxMessages;
         this.window = Duration.ofMillis(windowMs);
-        this.defaultBackoff = Duration.ofMillis(defaultBackoffMs);
+        this.defaultBackoff = clampDuration(Duration.ofMillis(defaultBackoffMs));
         this.clock = clock;
     }
 
     public Optional<Duration> tryAcquire(String senderTwitchUserId) {
+        Instant now = clock.instant();
+        pruneIdleWindowsIfNeeded(now);
         var bucket = windows.computeIfAbsent(senderTwitchUserId, _ -> new SenderWindow());
-        return bucket.tryAcquire(clock.instant(), maxMessages, window);
+        return bucket.tryAcquire(now, maxMessages, window);
     }
 
     public Duration recordRateLimited(String senderTwitchUserId, @Nullable Instant resetAt,
                                       @Nullable Duration retryAfter) {
+        Instant now = clock.instant();
+        pruneIdleWindowsIfNeeded(now);
         var bucket = windows.computeIfAbsent(senderTwitchUserId, _ -> new SenderWindow());
-        return bucket.recordRateLimited(clock.instant(), resetAt, retryAfter, defaultBackoff);
+        return bucket.recordRateLimited(now, resetAt, retryAfter, defaultBackoff);
+    }
+
+    private void pruneIdleWindowsIfNeeded(Instant now) {
+        if (windows.size() <= PRUNE_THRESHOLD) {
+            return;
+        }
+        windows.entrySet().removeIf(entry -> entry.getValue().isIdle(now, window));
+    }
+
+    private static Duration clampDuration(Duration candidate) {
+        return candidate.compareTo(MAX_BACKOFF) > 0 ? MAX_BACKOFF : candidate;
     }
 
     private static final class SenderWindow {
         private final ArrayDeque<Instant> timestamps = new ArrayDeque<>();
         private @Nullable Instant cooldownUntil;
+
+        synchronized boolean isIdle(Instant now, Duration window) {
+            prune(now, window);
+            return timestamps.isEmpty() && (cooldownUntil == null || !cooldownUntil.isAfter(now));
+        }
 
         synchronized Optional<Duration> tryAcquire(Instant now, int limit, Duration window) {
             prune(now, window);
@@ -71,14 +94,15 @@ public class TwitchChatRateLimiter {
 
         synchronized Duration recordRateLimited(Instant now, @Nullable Instant resetAt,
                                                 @Nullable Duration retryAfter, Duration defaultBackoff) {
-            Instant candidate;
+            Duration boundedWait;
             if (retryAfter != null && retryAfter.isPositive()) {
-                candidate = now.plus(retryAfter);
+                boundedWait = clampDuration(retryAfter);
             } else if (resetAt != null && resetAt.isAfter(now)) {
-                candidate = resetAt;
+                boundedWait = clampDuration(Duration.between(now, resetAt));
             } else {
-                candidate = now.plus(defaultBackoff);
+                boundedWait = defaultBackoff;
             }
+            Instant candidate = now.plus(boundedWait);
             if (cooldownUntil == null || candidate.isAfter(cooldownUntil)) {
                 cooldownUntil = candidate;
             }

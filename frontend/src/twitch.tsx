@@ -389,7 +389,13 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
         setReloadTick(v => v + 1);
         return;
       }
-      setOverview(await response.json() as Overview);
+      const updated = await response.json() as Overview;
+      setOverview(updated);
+      if (!updated.hasPendingConfirmation) {
+        setConfirmation(undefined);
+        clearTwitchQuery();
+        onClearOutcome?.();
+      }
       setConfirmingDetach(false);
       setConfirmingChatDetach(false);
       setNotice(successNotice);
