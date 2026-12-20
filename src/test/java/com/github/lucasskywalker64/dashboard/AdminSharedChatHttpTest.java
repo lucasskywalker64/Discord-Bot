@@ -627,6 +627,8 @@ class AdminSharedChatHttpTest {
                 TWITCH_CLIENT_ID, "6001", "private_bot", CHAT_SCOPES);
         providers.registerTwitchCode("code-shared-9001", "access-shared-9001", "refresh-shared-9001", 14400,
                 TWITCH_CLIENT_ID, "9001", "shared_bot", CHAT_SCOPES);
+        providers.registerTwitchCode("code-shared-9001-b", "access-shared-9001-b", "refresh-shared-9001-b", 14400,
+                TWITCH_CLIENT_ID, "9001", "shared_bot", CHAT_SCOPES);
         providers.registerTwitchCode("code-shared-9002", "access-shared-9002", "refresh-shared-9002", 14400,
                 TWITCH_CLIENT_ID, "9002", "shared_bot_two", CHAT_SCOPES);
 
@@ -647,18 +649,34 @@ class AdminSharedChatHttpTest {
             assertEquals(410, admin1.postJson(app.adminUri("/admin/api/twitch/shared-chat/confirm"),
                     Map.of("confirmation", expiredToken)).statusCode());
 
-            // 2. Concurrent PROVISION confirmations from two admin sessions yield one 200 and one 409 (never 500).
+            // 2. Truly concurrent PROVISION confirmations for the SAME Twitch user ID yield one 200 and one 409 (never 500).
             var staged1 = completeAdminSharedOAuth(app, admin1, "provision", "code-shared-9001");
-            var staged2 = completeAdminSharedOAuth(app, admin2, "provision", "code-shared-9002");
+            var staged2 = completeAdminSharedOAuth(app, admin2, "provision", "code-shared-9001-b");
             assertEquals("STAGED", staged1.path("flow").path("status").asText());
             assertEquals("STAGED", staged2.path("flow").path("status").asText());
-            var c1 = admin1.postJson(app.adminUri("/admin/api/twitch/shared-chat/confirm"),
-                    Map.of("confirmation", staged1.path("flow").path("confirmation").asText()));
-            var c2 = admin2.postJson(app.adminUri("/admin/api/twitch/shared-chat/confirm"),
-                    Map.of("confirmation", staged2.path("flow").path("confirmation").asText()));
-            assertEquals(200, c1.statusCode(), c1::body);
-            assertEquals(409, c2.statusCode(), c2::body);
-            assertEquals("already_configured", JSON.readTree(c2.body()).path("code").asText());
+            String conf1 = staged1.path("flow").path("confirmation").asText();
+            String conf2 = staged2.path("flow").path("confirmation").asText();
+            var startLatch = new CountDownLatch(1);
+            List<HttpResponse<String>> confirmResponses;
+            try (var pool = Executors.newFixedThreadPool(2)) {
+                var f1 = pool.submit(() -> {
+                    startLatch.await();
+                    return admin1.postJson(app.adminUri("/admin/api/twitch/shared-chat/confirm"),
+                            Map.of("confirmation", conf1));
+                });
+                var f2 = pool.submit(() -> {
+                    startLatch.await();
+                    return admin2.postJson(app.adminUri("/admin/api/twitch/shared-chat/confirm"),
+                            Map.of("confirmation", conf2));
+                });
+                startLatch.countDown();
+                confirmResponses = List.of(f1.get(), f2.get());
+            }
+            assertEquals(1, confirmResponses.stream().filter(r -> r.statusCode() == 200).count(),
+                    () -> confirmResponses.stream().map(r -> r.statusCode() + ":" + r.body()).toList().toString());
+            var conflict = confirmResponses.stream().filter(r -> r.statusCode() != 200).findFirst().orElseThrow();
+            assertEquals(409, conflict.statusCode(), conflict::body);
+            assertEquals("already_configured", JSON.readTree(conflict.body()).path("code").asText());
             assertEquals(1, db.queryForObject(
                     "SELECT COUNT(*) FROM twitch_grant WHERE owner_type = 'INSTALLATION'", Integer.class));
 
@@ -680,9 +698,15 @@ class AdminSharedChatHttpTest {
             // 4. Scheduled validation continues checking a disabled shared chat grant and audits SYSTEM invalidation.
             assertEquals(200, admin1.postJson(app.adminUri("/admin/api/twitch/shared-chat/disable"),
                     Map.of("expectedUserId", "9001")).statusCode());
-            providers.updateTwitchValidation("access-shared-9001", TWITCH_CLIENT_ID, "9001", "shared_bot",
+            String activeAccess = db.queryForObject(
+                    "SELECT access_token FROM twitch_grant WHERE owner_type = 'INSTALLATION' AND twitch_user_id = '9001'",
+                    String.class);
+            String activeRefresh = db.queryForObject(
+                    "SELECT refresh_token FROM twitch_grant WHERE owner_type = 'INSTALLATION' AND twitch_user_id = '9001'",
+                    String.class);
+            providers.updateTwitchValidation(activeAccess, TWITCH_CLIENT_ID, "9001", "shared_bot",
                     CHAT_SCOPES, 0, 401);
-            providers.registerTwitchRefresh("refresh-shared-9001", "", "", 0,
+            providers.registerTwitchRefresh(activeRefresh, "", "", 0,
                     TWITCH_CLIENT_ID, "9001", "shared_bot", CHAT_SCOPES, 400);
             grants.validateActiveGrants();
 
@@ -692,15 +716,23 @@ class AdminSharedChatHttpTest {
                     "SELECT COUNT(*) FROM shared_chat_audit WHERE actor_type = 'SYSTEM' AND action = 'GRANT_INVALIDATED'",
                     Integer.class));
 
-            // 5. Updating Twitch OAuth settings invalidates any pending admin shared-chat flow.
+            // 5. GET status restores an unconsumed launchUrl and hides it once consumed; settings rotation invalidates flow.
             var pendingReplace = admin1.postJson(app.adminUri("/admin/api/twitch/shared-chat/replace"), Map.of());
             assertEquals(200, pendingReplace.statusCode(), pendingReplace::body);
             String launchUrl = JSON.readTree(pendingReplace.body()).path("launchUrl").asText();
+            assertEquals(launchUrl, JSON.readTree(admin1.get(app.adminUri("/admin/api/twitch/shared-chat")).body())
+                    .path("launchUrl").asText());
+            var launchedBrowser = new Client();
+            String authorizeRedirect = location(launchedBrowser.get(URI.create(launchUrl)));
+            assertTrue(JSON.readTree(admin1.get(app.adminUri("/admin/api/twitch/shared-chat")).body())
+                    .path("launchUrl").isNull());
+
+            // Rotating Twitch settings before callback expires the in-flight attempt even if Twitch rejects the code.
             assertEquals(200, admin1.postJson(app.adminUri("/admin/api/configuration/twitch"), Map.of(
                     "enabled", true,
                     "clientId", TWITCH_CLIENT_ID,
                     "clientSecret", Map.of("action", "REPLACE", "value", "rotated-twitch-secret"))).statusCode());
-            assertEquals(410, new Client().get(URI.create(launchUrl)).statusCode());
+            assertEquals(410, launchedBrowser.get(app.publicUri(twitchCallback(authorizeRedirect, "invalid-code"))).statusCode());
             assertEquals("EXPIRED", JSON.readTree(admin1.get(app.adminUri("/admin/api/twitch/shared-chat")).body())
                     .path("flow").path("status").asText());
 

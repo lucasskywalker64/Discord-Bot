@@ -209,26 +209,35 @@ public class TwitchGrants {
 
     private UUID upsertGrant(@Nullable UUID accountId, VerifiedTwitchGrant verified) {
         var now = Timestamp.from(clock.instant());
-        db.update("""
-                INSERT INTO twitch_identity (twitch_user_id, login, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT (twitch_user_id) DO UPDATE
-                    SET login = EXCLUDED.login, updated_at = EXCLUDED.updated_at
-                """, verified.userId(), verified.login(), now);
-
-        UUID existing = accountId != null
-                ? db.query("""
-                        SELECT id FROM twitch_grant
-                        WHERE owner_type = 'ACCOUNT' AND account_id = ? AND twitch_user_id = ?
-                        FOR UPDATE
-                        """, (rs, _) -> rs.getObject(1, UUID.class), accountId, verified.userId())
-                        .stream().findFirst().orElse(null)
-                : db.query("""
-                        SELECT id FROM twitch_grant
-                        WHERE owner_type = 'INSTALLATION' AND twitch_user_id = ?
-                        FOR UPDATE
-                        """, (rs, _) -> rs.getObject(1, UUID.class), verified.userId())
-                        .stream().findFirst().orElse(null);
+        UUID existing;
+        if (accountId == null) {
+            // Lock any existing installation grant before upserting twitch_identity to match persistValidation's order.
+            existing = db.query("""
+                    SELECT id FROM twitch_grant
+                    WHERE owner_type = 'INSTALLATION' AND twitch_user_id = ?
+                    FOR UPDATE
+                    """, (rs, _) -> rs.getObject(1, UUID.class), verified.userId())
+                    .stream().findFirst().orElse(null);
+            db.update("""
+                    INSERT INTO twitch_identity (twitch_user_id, login, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT (twitch_user_id) DO UPDATE
+                        SET login = EXCLUDED.login, updated_at = EXCLUDED.updated_at
+                    """, verified.userId(), verified.login(), now);
+        } else {
+            db.update("""
+                    INSERT INTO twitch_identity (twitch_user_id, login, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT (twitch_user_id) DO UPDATE
+                        SET login = EXCLUDED.login, updated_at = EXCLUDED.updated_at
+                    """, verified.userId(), verified.login(), now);
+            existing = db.query("""
+                    SELECT id FROM twitch_grant
+                    WHERE owner_type = 'ACCOUNT' AND account_id = ? AND twitch_user_id = ?
+                    FOR UPDATE
+                    """, (rs, _) -> rs.getObject(1, UUID.class), accountId, verified.userId())
+                    .stream().findFirst().orElse(null);
+        }
 
         String scopes = TwitchCapability.formatScopes(verified.scopes());
         Timestamp expiresAt = Timestamp.from(verified.expiresAt());

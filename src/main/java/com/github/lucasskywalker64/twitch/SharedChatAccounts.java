@@ -95,6 +95,7 @@ public class SharedChatAccounts {
             if (!matchesTwitchRevision(expectedRevision)) {
                 return new AdminOutcome.SettingsChanged();
             }
+            db.query("SELECT pg_advisory_xact_lock(hashtext('shared_chat_account'))", _ -> {});
             if (lockCurrent() != null) {
                 return new AdminOutcome.Conflict("ALREADY_CONFIGURED",
                         "An administrator-provided chat account is already configured. Use Replace or Reauthorize.");
@@ -180,9 +181,9 @@ public class SharedChatAccounts {
                         "Twitch did not grant the required chat sending permission."), List.of());
             }
 
+            List<ConsumerRow> consumers = lockSharedConsumers();
             UUID newGrantId = grants.upsertInstallationGrant(verified);
             var now = Timestamp.from(clock.instant());
-            List<ConsumerRow> consumers = lockSharedConsumers();
 
             db.update("""
                     UPDATE shared_chat_account

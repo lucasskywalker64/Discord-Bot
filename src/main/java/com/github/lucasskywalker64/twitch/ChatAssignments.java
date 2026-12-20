@@ -373,7 +373,7 @@ public class ChatAssignments implements StreamerLifecycleHook {
     public void deactivate(StreamerBinding binding) {
         var cleared = writeTx.execute(_ -> {
             String discordId = db.query(
-                    "SELECT discord_id FROM dashboard_account WHERE id = ? FOR UPDATE",
+                    "SELECT discord_id FROM dashboard_account WHERE id = ? FOR NO KEY UPDATE",
                     (rs, _) -> rs.getString(1), binding.accountId()).stream().findFirst().orElse(null);
             // Lock single table first before joining twitch_identity to avoid READ COMMITTED EPQ join-drop
             // if SharedChatAccounts.replace updates twitch_user_id in place concurrently.
@@ -557,7 +557,7 @@ public class ChatAssignments implements StreamerLifecycleHook {
 
     private boolean lockActiveSession(TwitchActor actor) {
         var version = db.query(
-                "SELECT discord_login_version FROM dashboard_account WHERE id = ? FOR UPDATE",
+                "SELECT discord_login_version FROM dashboard_account WHERE id = ? FOR NO KEY UPDATE",
                 (rs, _) -> rs.getLong(1), actor.accountId()).stream().findFirst().orElse(null);
         if (version == null || version != actor.loginVersion()) {
             return false;

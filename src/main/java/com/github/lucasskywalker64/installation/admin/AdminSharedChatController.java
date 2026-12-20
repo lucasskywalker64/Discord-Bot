@@ -44,7 +44,8 @@ class AdminSharedChatController {
     SharedChatResponse status(HttpServletRequest request) {
         var session = request.getSession(false);
         var flow = session == null ? null : (AdminSharedFlow) session.getAttribute(FLOW_ATTRIBUTE);
-        return new SharedChatResponse(sharedChatAccounts.adminOverview(), oauth.sharedChatFlowView(flow), null);
+        return new SharedChatResponse(sharedChatAccounts.adminOverview(), oauth.sharedChatFlowView(flow),
+                oauth.pendingLaunchUrl(flow));
     }
 
     @PostMapping("/provision")

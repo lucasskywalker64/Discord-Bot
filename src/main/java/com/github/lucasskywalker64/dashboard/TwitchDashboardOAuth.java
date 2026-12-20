@@ -11,6 +11,8 @@ import com.github.lucasskywalker64.twitch.TwitchCapability;
 import com.github.lucasskywalker64.twitch.TwitchOAuthClient;
 import com.github.lucasskywalker64.twitch.VerifiedTwitchGrant;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClientException;
 
@@ -28,6 +30,7 @@ import java.util.function.Predicate;
 
 @Service
 public class TwitchDashboardOAuth {
+    private static final Logger log = LoggerFactory.getLogger(TwitchDashboardOAuth.class);
     static final String TEST_STATE_PREFIX = "admin.";
     static final String SHARED_STATE_PREFIX = "admin-shared.";
     static final Duration ATTEMPT_LIFETIME = Duration.ofMinutes(5);
@@ -242,28 +245,31 @@ public class TwitchDashboardOAuth {
             markSharedRejected(flow, "REJECTED");
             return settings.callbackUrl();
         }
-        VerifiedTwitchGrant verified;
+        VerifiedTwitchGrant verified = null;
+        String failureCode = null;
         try {
             var exchanged = twitch.exchange(settings, code);
             var validated = twitch.validate(exchanged.accessToken());
             if (!Objects.equals(validated.clientId(), settings.clientId())) {
-                markSharedRejected(flow, "REJECTED");
-                return settings.callbackUrl();
+                failureCode = "REJECTED";
+            } else {
+                Instant expiresAt = clock.instant().plusSeconds(validated.expiresInSeconds());
+                verified = new VerifiedTwitchGrant(settings.clientId(), validated.userId(), validated.login(),
+                        exchanged.accessToken(), exchanged.refreshToken(), expiresAt, validated.scopes());
             }
-            Instant expiresAt = clock.instant().plusSeconds(validated.expiresInSeconds());
-            verified = new VerifiedTwitchGrant(settings.clientId(), validated.userId(), validated.login(),
-                    exchanged.accessToken(), exchanged.refreshToken(), expiresAt, validated.scopes());
         } catch (TwitchOAuthClient.PermanentRejection _) {
-            markSharedRejected(flow, "REJECTED");
-            return settings.callbackUrl();
+            failureCode = "REJECTED";
         } catch (TwitchOAuthClient.TransientFailure | RestClientException _) {
-            markSharedRejected(flow, "UNAVAILABLE");
-            return settings.callbackUrl();
+            failureCode = "UNAVAILABLE";
         }
 
         var completedAt = clock.instant();
         if (!isSharedPendingActive(flow, completedAt) || settings(flow.revision) == null) {
             return null;
+        }
+        if (failureCode != null || verified == null) {
+            markSharedRejected(flow, failureCode == null ? "REJECTED" : failureCode);
+            return settings.callbackUrl();
         }
         if (!TwitchCapability.allSatisfiedBy(TwitchCapability.chatCapabilities(), verified.scopes())) {
             markSharedRejected(flow, "CHAT_MISSING_SCOPES");
@@ -277,16 +283,24 @@ public class TwitchDashboardOAuth {
                 }
                 var outcome = sharedChatAccounts.reauthorize(flow.adminUsername,
                         Objects.requireNonNull(flow.expectedCurrentUserId), verified, flow.revision);
-                if (!isSharedPendingActive(flow, clock.instant())) {
-                    return null;
-                }
                 switch (outcome) {
-                    case SharedChatAccounts.AdminOutcome.Succeeded _ -> markSharedSucceeded(flow);
+                    case SharedChatAccounts.AdminOutcome.Succeeded _ -> {
+                        if (isSharedPendingActive(flow, clock.instant())) {
+                            markSharedSucceeded(flow);
+                        } else {
+                            log.warn("twitch_shared_reauthorize_committed_after_flow_ended userId={}",
+                                    verified.userId());
+                        }
+                    }
                     case SharedChatAccounts.AdminOutcome.SettingsChanged _ -> {
                         return null;
                     }
-                    case SharedChatAccounts.AdminOutcome.Conflict(var errCode, _) ->
-                            markSharedRejected(flow, errCode);
+                    case SharedChatAccounts.AdminOutcome.Conflict(var errCode, _) -> {
+                        if (!isSharedPendingActive(flow, clock.instant())) {
+                            return null;
+                        }
+                        markSharedRejected(flow, errCode);
+                    }
                 }
             }
             case REPLACE -> {
@@ -305,6 +319,13 @@ public class TwitchDashboardOAuth {
             }
         }
         return settings.callbackUrl();
+    }
+
+    public synchronized @Nullable URI pendingLaunchUrl(@Nullable AdminSharedFlow flow) {
+        if (flow == null || !isSharedPendingActive(flow, clock.instant()) || settings(flow.revision) == null) {
+            return null;
+        }
+        return sharedLaunches.containsValue(flow) ? flow.launchUrl() : null;
     }
 
     public synchronized SharedFlowView sharedChatFlowView(@Nullable AdminSharedFlow flow) {

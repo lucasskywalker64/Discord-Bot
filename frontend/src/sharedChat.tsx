@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { adminRequest, ApiError } from "./api";
 
 type Capability = { id: string; label: string; ready: boolean };
@@ -83,6 +83,8 @@ export function SharedChatSection({ csrf, revision, twitchEnabled }: {
   const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [pollError, setPollError] = useState("");
+  const pendingRef = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -92,14 +94,20 @@ export function SharedChatSection({ csrf, revision, twitchEnabled }: {
       try {
         const next = await adminRequest<SharedChatResponse>("twitch/shared-chat");
         if (!active) return;
+        setPollError("");
         setData(next);
-        if (next.flow.status === "PENDING") {
+        const isPending = next.flow.status === "PENDING";
+        pendingRef.current = isPending;
+        setLaunchUrl(isPending ? (next.launchUrl ?? undefined) : undefined);
+        if (isPending) {
           timer = window.setTimeout(() => void refresh(), 1500);
-        } else {
-          setLaunchUrl(undefined);
         }
       } catch {
-        if (active) setError("Administrator-provided chat account status could not be loaded.");
+        if (!active) return;
+        setPollError("Administrator-provided chat account status could not be loaded.");
+        if (pendingRef.current) {
+          timer = window.setTimeout(() => void refresh(), 1500);
+        }
       }
     }
 
@@ -113,11 +121,13 @@ export function SharedChatSection({ csrf, revision, twitchEnabled }: {
   async function startFlow(action: "provision" | "replace" | "reauthorize") {
     setBusy(true);
     setError("");
+    setPollError("");
     setNotice("");
     setConfirmingRemove(false);
     try {
       const next = await adminRequest<SharedChatResponse>(`twitch/shared-chat/${action}`, undefined, csrf);
       setData(next);
+      pendingRef.current = next.flow.status === "PENDING";
       setLaunchUrl(next.launchUrl ?? undefined);
     } catch (failure) {
       setError(failure instanceof ApiError && failure.detail
@@ -201,7 +211,7 @@ export function SharedChatSection({ csrf, revision, twitchEnabled }: {
     if (!twitchEnabled) return null;
     return <div className="guild-block">
       <h3>Administrator-provided chat account</h3>
-      {error ? <p role="alert" className="form-error">{error}</p>
+      {pollError ? <p role="alert" className="form-error">{pollError}</p>
         : <p className="muted" role="status">Loading administrator-provided chat account…</p>}
     </div>;
   }
@@ -224,6 +234,7 @@ export function SharedChatSection({ csrf, revision, twitchEnabled }: {
     </p>
 
     {error && <p role="alert" className="form-error">{error}</p>}
+    {pollError && <p role="alert" className="form-error">{pollError}</p>}
     {notice && <p role="status" className="saved">{notice}</p>}
     {flow.status === "SUCCEEDED" && !notice && (
       <p role="status" className="saved">Administrator-provided chat account authorization refreshed.</p>
