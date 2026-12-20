@@ -8,16 +8,23 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 public enum TwitchCapability {
-    CHANNEL_POINT_REDEMPTIONS("Channel point redemptions", List.of("channel:read:redemptions")),
-    VIP_MANAGEMENT("VIP management", List.of("channel:manage:vips", "moderation:read")),
-    RAID_SHOUTOUTS("Raid shoutouts", List.of("moderator:manage:shoutouts"));
+    CHANNEL_POINT_REDEMPTIONS(Role.STREAMER, "Channel point redemptions", List.of("channel:read:redemptions")),
+    VIP_MANAGEMENT(Role.STREAMER, "VIP management", List.of("channel:manage:vips", "moderation:read")),
+    RAID_SHOUTOUTS(Role.STREAMER, "Raid shoutouts", List.of("moderator:manage:shoutouts")),
+    CHAT_SEND(Role.CHAT, "Chat sending", List.of("user:write:chat"));
 
+    private final Role role;
     private final String label;
     private final List<String> requiredScopes;
 
-    TwitchCapability(String label, List<String> requiredScopes) {
+    TwitchCapability(Role role, String label, List<String> requiredScopes) {
+        this.role = role;
         this.label = label;
         this.requiredScopes = List.copyOf(requiredScopes);
+    }
+
+    public Role role() {
+        return role;
     }
 
     public String label() {
@@ -32,16 +39,36 @@ public enum TwitchCapability {
         return grantedScopes.containsAll(requiredScopes);
     }
 
+    public static List<TwitchCapability> streamerCapabilities() {
+        return Arrays.stream(values()).filter(cap -> cap.role == Role.STREAMER).toList();
+    }
+
+    public static List<TwitchCapability> chatCapabilities() {
+        return Arrays.stream(values()).filter(cap -> cap.role == Role.CHAT).toList();
+    }
+
+    public static List<TwitchCapability> streamerAndChatCapabilities() {
+        return List.of(values());
+    }
+
     public static List<String> primaryStreamerScopes() {
-        var scopes = new LinkedHashSet<String>();
-        for (var capability : values()) {
-            scopes.addAll(capability.requiredScopes);
-        }
-        return List.copyOf(scopes);
+        return scopesFor(streamerCapabilities());
+    }
+
+    public static List<String> chatScopes() {
+        return scopesFor(chatCapabilities());
+    }
+
+    public static List<String> combinedStreamerAndChatScopes() {
+        return scopesFor(streamerAndChatCapabilities());
     }
 
     public static boolean allSatisfiedBy(Set<String> grantedScopes) {
-        for (var capability : values()) {
+        return allSatisfiedBy(streamerCapabilities(), grantedScopes);
+    }
+
+    public static boolean allSatisfiedBy(Collection<TwitchCapability> capabilities, Set<String> grantedScopes) {
+        for (var capability : capabilities) {
             if (!capability.isSatisfiedBy(grantedScopes)) {
                 return false;
             }
@@ -65,4 +92,14 @@ public enum TwitchCapability {
                 .sorted()
                 .collect(Collectors.joining(" "));
     }
+
+    private static List<String> scopesFor(Collection<TwitchCapability> capabilities) {
+        var scopes = new LinkedHashSet<String>();
+        for (var capability : capabilities) {
+            scopes.addAll(capability.requiredScopes);
+        }
+        return List.copyOf(scopes);
+    }
+
+    public enum Role { STREAMER, CHAT }
 }

@@ -2,6 +2,8 @@ package com.github.lucasskywalker64.dashboard;
 
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService.TwitchOAuthSettings;
+import com.github.lucasskywalker64.twitch.ChatAssignments.ChatIdentityView;
+import com.github.lucasskywalker64.twitch.ChatAssignments.ChatMode;
 import com.github.lucasskywalker64.twitch.StreamerLinks.IdentityView;
 import com.github.lucasskywalker64.twitch.TwitchCapability;
 import com.github.lucasskywalker64.twitch.TwitchOAuthClient;
@@ -60,9 +62,22 @@ public class TwitchDashboardOAuth {
 
     URI begin(TwitchOAuthSettings settings, String browser, Purpose purpose, String sessionId, UUID accountId,
               @Nullable IdentityView expectedCurrent) {
+        return begin(settings, browser, purpose, sessionId, accountId, expectedCurrent,
+                TwitchCapability.primaryStreamerScopes(), false);
+    }
+
+    URI begin(TwitchOAuthSettings settings, String browser, Purpose purpose, String sessionId, UUID accountId,
+              @Nullable IdentityView expectedCurrent, List<String> scopes, boolean includesChatScopes) {
         return registerAttempt(settings, browser,
-                new Intent(purpose, sessionId, accountId, expectedCurrent, null),
-                clock.instant().plus(ATTEMPT_LIFETIME), TwitchCapability.primaryStreamerScopes());
+                new Intent(purpose, sessionId, accountId, expectedCurrent, includesChatScopes, null, null),
+                clock.instant().plus(ATTEMPT_LIFETIME), scopes);
+    }
+
+    URI beginChat(TwitchOAuthSettings settings, String browser, Purpose purpose, String sessionId, UUID accountId,
+                  ChatIntent chat, List<String> scopes) {
+        return registerAttempt(settings, browser,
+                new Intent(purpose, sessionId, accountId, null, true, chat, null),
+                clock.instant().plus(ATTEMPT_LIFETIME), scopes);
     }
 
     synchronized @Nullable Attempt take(@Nullable String state, @Nullable String browser) {
@@ -168,7 +183,8 @@ public class TwitchDashboardOAuth {
             throw new AttemptsFull();
         }
         proofs.put(key, new Proof(DashboardTokens.create(), attempt.browser(), attempt.revision(),
-                attempt.intent().purpose(), accountId, current, proposed, now.plus(ATTEMPT_LIFETIME)));
+                attempt.intent().purpose(), accountId, current, attempt.intent().chat(),
+                proposed, now.plus(ATTEMPT_LIFETIME)));
     }
 
     synchronized @Nullable Proof proof(@Nullable String sessionId, @Nullable String browser) {
@@ -197,6 +213,16 @@ public class TwitchDashboardOAuth {
 
     synchronized void clearProof(@Nullable String sessionId) {
         if (sessionId != null) {
+            proofs.remove(sessionId);
+        }
+    }
+
+    synchronized void clearProofIf(@Nullable String sessionId, Predicate<Proof> predicate) {
+        if (sessionId == null) {
+            return;
+        }
+        var existing = proofs.get(sessionId);
+        if (existing != null && predicate.test(existing)) {
             proofs.remove(sessionId);
         }
     }
@@ -234,12 +260,17 @@ public class TwitchDashboardOAuth {
         }
     }
 
-    enum Purpose { LINK, REAUTHORIZE, REPLACE, ADMIN_TEST }
+    enum Purpose { LINK, REAUTHORIZE, REPLACE, CHAT_STREAMER, CHAT_PRIVATE, CHAT_REAUTHORIZE, ADMIN_TEST }
+
+    record ChatIntent(ChatMode mode, IdentityView streamer, @Nullable ChatIdentityView currentChat,
+                      boolean includesStreamerScopes) {
+    }
 
     record Intent(Purpose purpose, @Nullable String sessionId, @Nullable UUID accountId,
-                  @Nullable IdentityView expectedCurrent, @Nullable AdminTest test) {
+                  @Nullable IdentityView expectedCurrent, boolean includesChatScopes,
+                  @Nullable ChatIntent chat, @Nullable AdminTest test) {
         private Intent(AdminTest test) {
-            this(Purpose.ADMIN_TEST, null, null, null, test);
+            this(Purpose.ADMIN_TEST, null, null, null, false, null, test);
         }
     }
 
@@ -247,7 +278,8 @@ public class TwitchDashboardOAuth {
     }
 
     record Proof(String confirmation, String browser, long revision, Purpose purpose, UUID accountId,
-                 @Nullable IdentityView current, VerifiedTwitchGrant proposed, Instant expiresAt) {
+                 @Nullable IdentityView current, @Nullable ChatIntent chat,
+                 VerifiedTwitchGrant proposed, Instant expiresAt) {
     }
 
     record TestLaunch(URI authorization, String callbackUrl) {

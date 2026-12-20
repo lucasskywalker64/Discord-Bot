@@ -14,7 +14,6 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -206,6 +205,15 @@ public class StreamerLinks {
                 return new CommitOutcome.Conflict("MISMATCHED_REAUTH",
                         "Sign in with the same Twitch account to reauthorize your current streamer.");
             }
+            Boolean sharedWithChat = db.queryForObject(
+                    "SELECT EXISTS (SELECT 1 FROM chat_assignment WHERE account_id = ? AND grant_id = ?)",
+                    Boolean.class, actor.accountId(), current.grantId());
+            if (Boolean.TRUE.equals(sharedWithChat)
+                    && !TwitchCapability.allSatisfiedBy(TwitchCapability.streamerAndChatCapabilities(),
+                            verified.scopes())) {
+                return new CommitOutcome.Conflict("MISSING_SCOPES",
+                        "Reauthorizing a Twitch account used for both streamer and chat requires streamer and chat permissions.");
+            }
             grants.upsertAccountGrant(actor.accountId(), verified);
             TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
                     actor.accountId(), actor.discordId(), verified.userId(), verified.userId(),
@@ -349,11 +357,12 @@ public class StreamerLinks {
 
     private @Nullable ActiveLinkRow lockActiveLink(UUID accountId) {
         return db.query("""
-                SELECT binding_id, twitch_user_id
+                SELECT binding_id, twitch_user_id, grant_id
                 FROM streamer_link
                 WHERE account_id = ? AND state = 'ACTIVE'
                 FOR UPDATE
-                """, (rs, _) -> new ActiveLinkRow(rs.getObject(1, UUID.class), rs.getString(2)),
+                """, (rs, _) -> new ActiveLinkRow(
+                        rs.getObject(1, UUID.class), rs.getString(2), rs.getObject(3, UUID.class)),
                 accountId).stream().findFirst().orElse(null);
     }
 
@@ -402,7 +411,7 @@ public class StreamerLinks {
                 ? TwitchGrants.Status.REAUTHORIZATION_REQUIRED : row.grantStatus();
         String effectiveReason = clientMismatch ? "CLIENT_CHANGED" : row.grantStatusReason();
         boolean grantHealthy = effectiveGrantStatus == TwitchGrants.Status.ACTIVE;
-        List<CapabilityView> capabilities = Arrays.stream(TwitchCapability.values())
+        List<CapabilityView> capabilities = TwitchCapability.streamerCapabilities().stream()
                 .map(cap -> new CapabilityView(cap.name(), cap.label(),
                         grantHealthy && cap.isSatisfiedBy(row.scopes())))
                 .toList();
@@ -484,7 +493,7 @@ public class StreamerLinks {
                                    @Nullable CancellationView lastCancellation) {
     }
 
-    private record ActiveLinkRow(UUID bindingId, String twitchUserId) {
+    private record ActiveLinkRow(UUID bindingId, String twitchUserId, UUID grantId) {
     }
 
     private record LinkDetailRow(UUID bindingId, String twitchUserId, String twitchLogin,

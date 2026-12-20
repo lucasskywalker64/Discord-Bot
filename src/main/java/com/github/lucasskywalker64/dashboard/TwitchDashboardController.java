@@ -2,9 +2,14 @@ package com.github.lucasskywalker64.dashboard;
 
 import com.github.lucasskywalker64.dashboard.DashboardAccounts.Principal;
 import com.github.lucasskywalker64.dashboard.TwitchDashboardOAuth.Attempt;
+import com.github.lucasskywalker64.dashboard.TwitchDashboardOAuth.ChatIntent;
 import com.github.lucasskywalker64.dashboard.TwitchDashboardOAuth.Purpose;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService.TwitchOAuthSettings;
 import com.github.lucasskywalker64.installation.OAuthCallbackUrls;
+import com.github.lucasskywalker64.twitch.ChatAssignments;
+import com.github.lucasskywalker64.twitch.ChatAssignments.ChatAssignmentView;
+import com.github.lucasskywalker64.twitch.ChatAssignments.ChatIdentityView;
+import com.github.lucasskywalker64.twitch.ChatAssignments.ChatMode;
 import com.github.lucasskywalker64.twitch.StreamerLinks;
 import com.github.lucasskywalker64.twitch.StreamerLinks.ActionOutcome;
 import com.github.lucasskywalker64.twitch.StreamerLinks.CancellationView;
@@ -36,7 +41,6 @@ import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -50,13 +54,15 @@ class TwitchDashboardController {
     private final TwitchDashboardOAuth oauth;
     private final TwitchOAuthClient twitch;
     private final StreamerLinks streamerLinks;
+    private final ChatAssignments chatAssignments;
     private final Clock clock;
 
     TwitchDashboardController(TwitchDashboardOAuth oauth, TwitchOAuthClient twitch,
-                              StreamerLinks streamerLinks, Clock clock) {
+                              StreamerLinks streamerLinks, ChatAssignments chatAssignments, Clock clock) {
         this.oauth = oauth;
         this.twitch = twitch;
         this.streamerLinks = streamerLinks;
+        this.chatAssignments = chatAssignments;
         this.clock = clock;
     }
 
@@ -99,9 +105,13 @@ class TwitchDashboardController {
         if (current == null) {
             return startError(Outcome.EXPIRED);
         }
+        boolean sharedWithChat = chatAssignments.usesSharedGrantWithStreamer(principal.accountId());
+        List<String> scopes = sharedWithChat
+                ? TwitchCapability.combinedStreamerAndChatScopes()
+                : TwitchCapability.primaryStreamerScopes();
         String browser = DashboardWeb.twitchOauthBrowser(request, response, settings.callbackUrl());
         URI authorizeUrl = oauth.begin(settings, browser, Purpose.REAUTHORIZE, principal.sessionId(),
-                principal.accountId(), current);
+                principal.accountId(), current, scopes, sharedWithChat);
         return ResponseEntity.ok(new AuthorizeResponse(authorizeUrl.toString()));
     }
 
@@ -127,6 +137,94 @@ class TwitchDashboardController {
         URI authorizeUrl = oauth.begin(settings, browser, Purpose.REPLACE, principal.sessionId(),
                 principal.accountId(), null);
         return ResponseEntity.ok(new AuthorizeResponse(authorizeUrl.toString()));
+    }
+
+    @PostMapping("/dashboard/api/twitch/chat/streamer")
+    ResponseEntity<?> selectStreamerChat(@AuthenticationPrincipal Principal principal,
+                                         HttpServletRequest request, HttpServletResponse response) {
+        var settings = oauth.settings();
+        if (settings == null) {
+            return startError(Outcome.UNAVAILABLE);
+        }
+        if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
+            return startError(Outcome.DEACTIVATING);
+        }
+        var activeStreamer = streamerLinks.currentActiveIdentity(principal.accountId());
+        if (activeStreamer == null) {
+            return startError(Outcome.NO_ACTIVE_STREAMER);
+        }
+        var currentChat = chatAssignments.currentAssignment(principal.accountId());
+        if (currentChat != null && currentChat.mode() == ChatMode.STREAMER) {
+            return startError(Outcome.ALREADY_STREAMER_CHAT);
+        }
+        String browser = DashboardWeb.twitchOauthBrowser(request, response, settings.callbackUrl());
+        var chatIntent = new ChatIntent(ChatMode.STREAMER, activeStreamer, currentChat, true);
+        URI authorizeUrl = oauth.beginChat(settings, browser, Purpose.CHAT_STREAMER, principal.sessionId(),
+                principal.accountId(), chatIntent, TwitchCapability.combinedStreamerAndChatScopes());
+        return ResponseEntity.ok(new AuthorizeResponse(authorizeUrl.toString()));
+    }
+
+    @PostMapping("/dashboard/api/twitch/chat/private")
+    ResponseEntity<?> selectPrivateChat(@AuthenticationPrincipal Principal principal,
+                                        HttpServletRequest request, HttpServletResponse response) {
+        var settings = oauth.settings();
+        if (settings == null) {
+            return startError(Outcome.UNAVAILABLE);
+        }
+        if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
+            return startError(Outcome.DEACTIVATING);
+        }
+        var activeStreamer = streamerLinks.currentActiveIdentity(principal.accountId());
+        if (activeStreamer == null) {
+            return startError(Outcome.NO_ACTIVE_STREAMER);
+        }
+        var currentChat = chatAssignments.currentAssignment(principal.accountId());
+        String browser = DashboardWeb.twitchOauthBrowser(request, response, settings.callbackUrl());
+        var chatIntent = new ChatIntent(ChatMode.PRIVATE, activeStreamer, currentChat, false);
+        URI authorizeUrl = oauth.beginChat(settings, browser, Purpose.CHAT_PRIVATE, principal.sessionId(),
+                principal.accountId(), chatIntent, TwitchCapability.chatScopes());
+        return ResponseEntity.ok(new AuthorizeResponse(authorizeUrl.toString()));
+    }
+
+    @PostMapping("/dashboard/api/twitch/chat/reauthorize")
+    ResponseEntity<?> reauthorizeChat(@AuthenticationPrincipal Principal principal,
+                                      HttpServletRequest request, HttpServletResponse response) {
+        var settings = oauth.settings();
+        if (settings == null) {
+            return startError(Outcome.UNAVAILABLE);
+        }
+        if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
+            return startError(Outcome.DEACTIVATING);
+        }
+        var activeStreamer = streamerLinks.currentActiveIdentity(principal.accountId());
+        if (activeStreamer == null) {
+            return startError(Outcome.NO_ACTIVE_STREAMER);
+        }
+        var currentChat = chatAssignments.currentAssignment(principal.accountId());
+        if (currentChat == null) {
+            return startError(Outcome.NO_CHAT_ASSIGNMENT);
+        }
+        boolean includeStreamer = currentChat.mode() == ChatMode.STREAMER;
+        List<String> scopes = includeStreamer
+                ? TwitchCapability.combinedStreamerAndChatScopes()
+                : TwitchCapability.chatScopes();
+        String browser = DashboardWeb.twitchOauthBrowser(request, response, settings.callbackUrl());
+        var chatIntent = new ChatIntent(currentChat.mode(), activeStreamer, currentChat, includeStreamer);
+        URI authorizeUrl = oauth.beginChat(settings, browser, Purpose.CHAT_REAUTHORIZE, principal.sessionId(),
+                principal.accountId(), chatIntent, scopes);
+        return ResponseEntity.ok(new AuthorizeResponse(authorizeUrl.toString()));
+    }
+
+    @PostMapping("/dashboard/api/twitch/chat/detach")
+    ResponseEntity<?> detachChat(@AuthenticationPrincipal Principal principal,
+                                 @RequestParam UUID assignmentId, HttpServletRequest request) {
+        var outcome = chatAssignments.detach(actor(principal), assignmentId);
+        if (outcome == ActionOutcome.OK) {
+            oauth.clearProofIf(principal.sessionId(), proof -> proof.chat() != null);
+        }
+        return respondAction(principal, request, outcome,
+                "No Twitch chat assignment is configured.",
+                "Your Twitch chat assignment changed. Reload and try again.");
     }
 
     @GetMapping(path = OAuthCallbackUrls.TWITCH_PATH, params = "test")
@@ -170,13 +268,28 @@ class TwitchDashboardController {
             return ResponseEntity.status(HttpStatus.GONE).build();
         }
         var proposed = proof.proposed();
-        var capabilities = Arrays.stream(TwitchCapability.values())
+        if (proof.chat() != null) {
+            var chat = proof.chat();
+            var requiredCapabilities = chat.includesStreamerScopes()
+                    ? TwitchCapability.streamerAndChatCapabilities()
+                    : TwitchCapability.chatCapabilities();
+            var capabilities = requiredCapabilities.stream()
+                    .map(cap -> new CapabilityView(cap.name(), cap.label(), cap.isSatisfiedBy(proposed.scopes())))
+                    .toList();
+            var current = chat.currentChat() == null ? null
+                    : new StagedIdentity(chat.currentChat().userId(), chat.currentChat().login());
+            var channel = new StagedIdentity(chat.streamer().userId(), chat.streamer().login());
+            return ResponseEntity.ok(new PendingConfirmationView(proof.confirmation(), proof.purpose().name(),
+                    chat.mode().name(), current, channel,
+                    new StagedIdentity(proposed.userId(), proposed.login()), capabilities));
+        }
+        var capabilities = TwitchCapability.streamerCapabilities().stream()
                 .map(cap -> new CapabilityView(cap.name(), cap.label(), cap.isSatisfiedBy(proposed.scopes())))
                 .toList();
         var current = proof.current() == null ? null
                 : new StagedIdentity(proof.current().userId(), proof.current().login());
         return ResponseEntity.ok(new PendingConfirmationView(proof.confirmation(), proof.purpose().name(),
-                current, new StagedIdentity(proposed.userId(), proposed.login()), capabilities));
+                null, current, null, new StagedIdentity(proposed.userId(), proposed.login()), capabilities));
     }
 
     @PostMapping("/dashboard/api/twitch/confirm")
@@ -194,7 +307,13 @@ class TwitchDashboardController {
             case LINK -> streamerLinks.commitFirstLink(actor, proof.proposed(), proof.revision());
             case REPLACE -> streamerLinks.commitReplacement(actor, proof.proposed(),
                     Objects.requireNonNull(proof.current()).bindingId(), proof.revision());
-            case REAUTHORIZE -> throw new IllegalStateException("Unexpected staged reauthorize proof");
+            case CHAT_STREAMER, CHAT_PRIVATE -> {
+                var chat = Objects.requireNonNull(proof.chat());
+                UUID previousAssignmentId = chat.currentChat() == null ? null : chat.currentChat().assignmentId();
+                yield chatAssignments.commitAssignment(actor, chat.mode(), chat.streamer().bindingId(),
+                        previousAssignmentId, proof.proposed(), proof.revision());
+            }
+            case REAUTHORIZE, CHAT_REAUTHORIZE -> throw new IllegalStateException("Unexpected staged reauthorize proof");
             case ADMIN_TEST -> throw new IllegalStateException("Unexpected admin test proof");
         };
         return switch (outcome) {
@@ -225,21 +344,32 @@ class TwitchDashboardController {
     @PostMapping("/dashboard/api/twitch/detach")
     ResponseEntity<?> detach(@AuthenticationPrincipal Principal principal,
                              @RequestParam UUID bindingId, HttpServletRequest request) {
-        return respondAction(principal, request, streamerLinks.detach(actor(principal), bindingId),
-                "No active Twitch streamer is linked.");
+        var outcome = streamerLinks.detach(actor(principal), bindingId);
+        if (outcome == ActionOutcome.OK) {
+            oauth.clearProof(principal.sessionId());
+        }
+        return respondAction(principal, request, outcome,
+                "No active Twitch streamer is linked.",
+                "Your Twitch streamer link changed. Reload and try again.");
     }
 
     @PostMapping("/dashboard/api/twitch/abandon")
     ResponseEntity<?> abandon(@AuthenticationPrincipal Principal principal,
                               @RequestParam UUID bindingId, HttpServletRequest request) {
-        return respondAction(principal, request, streamerLinks.abandonPending(actor(principal), bindingId),
-                "No pending Twitch replacement was found.");
+        var outcome = streamerLinks.abandonPending(actor(principal), bindingId);
+        if (outcome == ActionOutcome.OK) {
+            oauth.clearProof(principal.sessionId());
+        }
+        return respondAction(principal, request, outcome,
+                "No pending Twitch replacement was found.",
+                "Your Twitch streamer link changed. Reload and try again.");
     }
 
     @PostMapping("/dashboard/api/twitch/retry")
     ResponseEntity<?> retry(@AuthenticationPrincipal Principal principal, HttpServletRequest request) {
         return respondAction(principal, request, streamerLinks.retryProgress(actor(principal)),
-                "No pending Twitch operation was found.");
+                "No pending Twitch operation was found.",
+                "Your Twitch streamer link changed. Reload and try again.");
     }
 
     @ExceptionHandler(TwitchDashboardOAuth.AttemptsFull.class)
@@ -250,12 +380,13 @@ class TwitchDashboardController {
 
     private TwitchView buildOverview(Principal principal, @Nullable String browser) {
         var overview = streamerLinks.overview(actor(principal));
+        var chat = chatAssignments.overview(principal.accountId());
         var proof = oauth.proof(principal.sessionId(), browser);
         boolean hasPendingConfirmation = proof != null
                 && proof.accountId().equals(principal.accountId())
                 && oauth.settings(proof.revision()) != null;
         return new TwitchView(overview.twitchAvailable(), overview.current(), overview.pending(),
-                hasPendingConfirmation, overview.lastCancellation());
+                chat, hasPendingConfirmation, overview.lastCancellation());
     }
 
     private ResponseEntity<Void> completeAccountCallback(Attempt attempt, Principal principal,
@@ -267,7 +398,10 @@ class TwitchDashboardController {
         if (code == null) {
             return twitchOutcome(Outcome.REJECTED);
         }
-        var verified = exchangeAndValidate(settings, code);
+        var required = requiredCapabilitiesForCallback(attempt, principal.accountId());
+        var missingOutcome = isChatPurpose(attempt.intent().purpose())
+                ? Outcome.CHAT_MISSING_SCOPES : Outcome.MISSING_SCOPES;
+        var verified = exchangeAndValidate(settings, code, required, missingOutcome);
         if (verified instanceof VerificationResult.Failed(var outcome)) {
             return twitchOutcome(outcome);
         }
@@ -278,7 +412,33 @@ class TwitchDashboardController {
         return stageForPurpose(attempt, principal, settings, grant, response);
     }
 
-    private VerificationResult exchangeAndValidate(TwitchOAuthSettings settings, String code) {
+    private List<TwitchCapability> requiredCapabilitiesForCallback(Attempt attempt, UUID accountId) {
+        return switch (attempt.intent().purpose()) {
+            case LINK, REPLACE -> TwitchCapability.streamerCapabilities();
+            case REAUTHORIZE -> (attempt.intent().includesChatScopes()
+                    || chatAssignments.usesSharedGrantWithStreamer(accountId))
+                    ? TwitchCapability.streamerAndChatCapabilities()
+                    : TwitchCapability.streamerCapabilities();
+            case CHAT_STREAMER -> TwitchCapability.streamerAndChatCapabilities();
+            case CHAT_PRIVATE -> TwitchCapability.chatCapabilities();
+            case CHAT_REAUTHORIZE -> {
+                var chat = Objects.requireNonNull(attempt.intent().chat());
+                yield chat.includesStreamerScopes()
+                        ? TwitchCapability.streamerAndChatCapabilities()
+                        : TwitchCapability.chatCapabilities();
+            }
+            case ADMIN_TEST -> List.of();
+        };
+    }
+
+    private static boolean isChatPurpose(Purpose purpose) {
+        return purpose == Purpose.CHAT_STREAMER || purpose == Purpose.CHAT_PRIVATE
+                || purpose == Purpose.CHAT_REAUTHORIZE;
+    }
+
+    private VerificationResult exchangeAndValidate(TwitchOAuthSettings settings, String code,
+                                                   List<TwitchCapability> requiredCapabilities,
+                                                   Outcome missingScopeOutcome) {
         TwitchOAuthClient.TokenBundle bundle;
         TwitchOAuthClient.ValidatedToken validated;
         try {
@@ -290,8 +450,8 @@ class TwitchDashboardController {
         if (!Objects.equals(settings.clientId(), validated.clientId())) {
             return new VerificationResult.Failed(Outcome.REJECTED);
         }
-        if (!TwitchCapability.allSatisfiedBy(validated.scopes())) {
-            return new VerificationResult.Failed(Outcome.MISSING_SCOPES);
+        if (!TwitchCapability.allSatisfiedBy(requiredCapabilities, validated.scopes())) {
+            return new VerificationResult.Failed(missingScopeOutcome);
         }
         Instant validatedExpiry = clock.instant().plusSeconds(validated.expiresInSeconds());
         Instant effectiveExpiry = validatedExpiry.isBefore(bundle.expiresAt()) ? validatedExpiry : bundle.expiresAt();
@@ -333,6 +493,8 @@ class TwitchDashboardController {
                 yield switch (streamerLinks.commitReauthorize(actor, verified, current.bindingId(), attempt.revision())) {
                     case CommitOutcome.Succeeded _ -> twitchOutcome(Outcome.REAUTHORIZED);
                     case CommitOutcome.Unavailable _ -> twitchOutcome(Outcome.UNAVAILABLE);
+                    case CommitOutcome.Conflict(var code, _) when "MISSING_SCOPES".equals(code) ->
+                            twitchOutcome(Outcome.MISSING_SCOPES);
                     case CommitOutcome.SettingsChanged _, CommitOutcome.StaleSession _,
                          CommitOutcome.Conflict _, CommitOutcome.Forbidden _,
                          CommitOutcome.Occupied _ -> twitchOutcome(Outcome.EXPIRED);
@@ -358,8 +520,88 @@ class TwitchDashboardController {
                 }
                 yield stageProof(attempt, current, verified, settings.callbackUrl(), response);
             }
+            case CHAT_STREAMER -> {
+                if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
+                    yield twitchOutcome(Outcome.DEACTIVATING);
+                }
+                var chat = Objects.requireNonNull(attempt.intent().chat());
+                var activeStreamer = streamerLinks.currentActiveIdentity(principal.accountId());
+                if (activeStreamer == null || !activeStreamer.bindingId().equals(chat.streamer().bindingId())
+                        || !activeStreamer.userId().equals(chat.streamer().userId())) {
+                    yield twitchOutcome(Outcome.STREAMER_CHANGED);
+                }
+                if (!activeStreamer.userId().equals(verified.userId())) {
+                    yield twitchOutcome(Outcome.CHAT_STREAMER_MISMATCH);
+                }
+                var currentChat = chatAssignments.currentAssignment(principal.accountId());
+                if (currentChat != null && currentChat.mode() == ChatMode.STREAMER) {
+                    yield twitchOutcome(Outcome.ALREADY_STREAMER_CHAT);
+                }
+                if (!sameChatAssignment(chat.currentChat(), currentChat)) {
+                    yield twitchOutcome(Outcome.EXPIRED);
+                }
+                yield stageProof(attempt, null, verified, settings.callbackUrl(), response);
+            }
+            case CHAT_PRIVATE -> {
+                if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
+                    yield twitchOutcome(Outcome.DEACTIVATING);
+                }
+                var chat = Objects.requireNonNull(attempt.intent().chat());
+                var activeStreamer = streamerLinks.currentActiveIdentity(principal.accountId());
+                if (activeStreamer == null || !activeStreamer.bindingId().equals(chat.streamer().bindingId())
+                        || !activeStreamer.userId().equals(chat.streamer().userId())) {
+                    yield twitchOutcome(Outcome.STREAMER_CHANGED);
+                }
+                if (activeStreamer.userId().equals(verified.userId())) {
+                    yield twitchOutcome(Outcome.CHAT_SAME_AS_STREAMER);
+                }
+                var currentChat = chatAssignments.currentAssignment(principal.accountId());
+                if (!sameChatAssignment(chat.currentChat(), currentChat)) {
+                    yield twitchOutcome(Outcome.EXPIRED);
+                }
+                if (currentChat != null && currentChat.mode() == ChatMode.PRIVATE
+                        && currentChat.userId().equals(verified.userId())) {
+                    yield twitchOutcome(Outcome.CHAT_SAME_IDENTITY);
+                }
+                yield stageProof(attempt, null, verified, settings.callbackUrl(), response);
+            }
+            case CHAT_REAUTHORIZE -> {
+                if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
+                    yield twitchOutcome(Outcome.DEACTIVATING);
+                }
+                var chat = Objects.requireNonNull(attempt.intent().chat());
+                var expectedChat = chat.currentChat();
+                var activeStreamer = streamerLinks.currentActiveIdentity(principal.accountId());
+                var currentChat = chatAssignments.currentAssignment(principal.accountId());
+                if (expectedChat == null || activeStreamer == null || currentChat == null
+                        || !activeStreamer.bindingId().equals(chat.streamer().bindingId())
+                        || !currentChat.assignmentId().equals(expectedChat.assignmentId())
+                        || !currentChat.userId().equals(expectedChat.userId())) {
+                    yield twitchOutcome(Outcome.EXPIRED);
+                }
+                if (!currentChat.userId().equals(verified.userId())) {
+                    yield twitchOutcome(Outcome.MISMATCHED_REAUTH);
+                }
+                yield switch (chatAssignments.commitReauthorize(actor, currentChat.assignmentId(),
+                        verified, attempt.revision())) {
+                    case CommitOutcome.Succeeded _ -> twitchOutcome(Outcome.CHAT_REAUTHORIZED);
+                    case CommitOutcome.Unavailable _ -> twitchOutcome(Outcome.UNAVAILABLE);
+                    case CommitOutcome.Conflict(var code, _) when "CHAT_MISSING_SCOPES".equals(code) ->
+                            twitchOutcome(Outcome.CHAT_MISSING_SCOPES);
+                    case CommitOutcome.SettingsChanged _, CommitOutcome.StaleSession _,
+                         CommitOutcome.Conflict _, CommitOutcome.Forbidden _,
+                         CommitOutcome.Occupied _ -> twitchOutcome(Outcome.EXPIRED);
+                };
+            }
             case ADMIN_TEST -> throw new IllegalStateException("Unexpected admin test callback");
         };
+    }
+
+    private static boolean sameChatAssignment(@Nullable ChatIdentityView expected, @Nullable ChatIdentityView current) {
+        if (expected == null) {
+            return current == null;
+        }
+        return current != null && expected.assignmentId().equals(current.assignmentId());
     }
 
     private ResponseEntity<Void> stageProof(Attempt attempt, @Nullable IdentityView current,
@@ -372,14 +614,14 @@ class TwitchDashboardController {
     }
 
     private ResponseEntity<?> respondAction(Principal principal, HttpServletRequest request,
-                                            ActionOutcome outcome, String notFoundMessage) {
+                                            ActionOutcome outcome, String notFoundMessage, String conflictMessage) {
         return switch (outcome) {
             case OK -> ResponseEntity.ok(buildOverview(
                     principal, DashboardWeb.cookie(request, DashboardWeb.TWITCH_OAUTH_COOKIE)));
             case STALE_SESSION -> ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(new ErrorBody("stale_session", "Your session expired. Sign in again."));
             case CONFLICT -> ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(new ErrorBody("link_changed", "Your Twitch streamer link changed. Reload and try again."));
+                    .body(new ErrorBody("link_changed", conflictMessage));
             case NOT_FOUND -> ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(new ErrorBody("not_found", notFoundMessage));
         };
@@ -424,6 +666,15 @@ class TwitchDashboardController {
             case EXPIRED -> ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(new ErrorBody("no_current_link",
                             "No active primary Twitch streamer is linked to this account."));
+            case NO_ACTIVE_STREAMER -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("no_active_streamer",
+                            "Connect an active primary Twitch streamer before configuring a chat account."));
+            case NO_CHAT_ASSIGNMENT -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("no_chat_assignment",
+                            "No Twitch chat account is assigned to this account."));
+            case ALREADY_STREAMER_CHAT -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("already_streamer_chat",
+                            "Your connected streamer is already assigned for chat. Use Reauthorize to refresh it."));
             case NOT_OWNER -> ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(new ErrorBody("not_owner",
                             "You must own the enrolled Discord guild to link or replace the primary Twitch streamer."));
@@ -458,19 +709,22 @@ class TwitchDashboardController {
     }
 
     private enum Outcome {
-        CONFIRM, REAUTHORIZED, EXPIRED, REJECTED, UNAVAILABLE, MISSING_SCOPES, MISMATCHED_REAUTH, SAME_IDENTITY,
-        OCCUPIED, ALREADY_LINKED, DEACTIVATING, NOT_OWNER, BOT_ABSENT, DISCORD_UNAVAILABLE
+        CONFIRM, REAUTHORIZED, CHAT_REAUTHORIZED, EXPIRED, REJECTED, UNAVAILABLE, MISSING_SCOPES,
+        CHAT_MISSING_SCOPES, MISMATCHED_REAUTH, SAME_IDENTITY, OCCUPIED, ALREADY_LINKED, DEACTIVATING,
+        NOT_OWNER, BOT_ABSENT, DISCORD_UNAVAILABLE, NO_ACTIVE_STREAMER, NO_CHAT_ASSIGNMENT,
+        ALREADY_STREAMER_CHAT, STREAMER_CHANGED, CHAT_STREAMER_MISMATCH, CHAT_SAME_AS_STREAMER, CHAT_SAME_IDENTITY
     }
 
     record StagedIdentity(String userId, String login) {
     }
 
     record TwitchView(boolean twitchAvailable, @Nullable LinkView current,
-                      @Nullable LinkView pending, boolean hasPendingConfirmation,
-                      @Nullable CancellationView lastCancellation) {
+                      @Nullable LinkView pending, @Nullable ChatAssignmentView chat,
+                      boolean hasPendingConfirmation, @Nullable CancellationView lastCancellation) {
     }
 
-    record PendingConfirmationView(String confirmation, String purpose, @Nullable StagedIdentity current,
+    record PendingConfirmationView(String confirmation, String purpose, @Nullable String chatMode,
+                                   @Nullable StagedIdentity current, @Nullable StagedIdentity channel,
                                    StagedIdentity proposed, List<CapabilityView> capabilities) {
     }
 

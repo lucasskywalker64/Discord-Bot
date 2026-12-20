@@ -81,10 +81,14 @@ not the account itself or its use by other integrations.
 The exclusive association between a **Dashboard account** and its single **Streamer**.
 _Avoid_: Primary Twitch pairing, streamer binding.
 
+**Chat assignment**:
+The non-exclusive binding of a **Chat account** to a **Dashboard account**'s active **Streamer link** in a chosen mode (streamer, private, or administrator-provided). Detaching or replacing the **Streamer link** clears it.
+_Avoid_: Chat link, chat pairing.
+
 **Twitch grant**:
 A **Bot installation**'s retained provider authorization for a **Twitch account**, held by a **Dashboard account** or **Administrator**, carrying verified capabilities that can be shared across roles without duplicating credentials.
 _Avoid_: Twitch token, OAuth session.
 
 **Local detachment**:
-Removing a **Streamer link** or chat role in the **Bot installation** without revoking the underlying authorization at Twitch.
+Removing a **Streamer link** or **Chat assignment** in the **Bot installation** without revoking the underlying authorization at Twitch.
 _Avoid_: Provider revocation.
