@@ -220,7 +220,7 @@ class TwitchDashboardController {
                                  @RequestParam UUID assignmentId, HttpServletRequest request) {
         var outcome = chatAssignments.detach(actor(principal), assignmentId);
         if (outcome == ActionOutcome.OK) {
-            oauth.clearProof(principal.sessionId());
+            oauth.clearProofIf(principal.sessionId(), proof -> proof.chat() != null);
         }
         return respondAction(principal, request, outcome,
                 "No Twitch chat assignment is configured.",
@@ -491,10 +491,7 @@ class TwitchDashboardController {
                     yield twitchOutcome(Outcome.MISMATCHED_REAUTH);
                 }
                 yield switch (streamerLinks.commitReauthorize(actor, verified, current.bindingId(), attempt.revision())) {
-                    case CommitOutcome.Succeeded _ -> {
-                        oauth.clearProof(principal.sessionId());
-                        yield twitchOutcome(Outcome.REAUTHORIZED);
-                    }
+                    case CommitOutcome.Succeeded _ -> twitchOutcome(Outcome.REAUTHORIZED);
                     case CommitOutcome.Unavailable _ -> twitchOutcome(Outcome.UNAVAILABLE);
                     case CommitOutcome.Conflict(var code, _) when "MISSING_SCOPES".equals(code) ->
                             twitchOutcome(Outcome.MISSING_SCOPES);
@@ -587,10 +584,7 @@ class TwitchDashboardController {
                 }
                 yield switch (chatAssignments.commitReauthorize(actor, currentChat.assignmentId(),
                         verified, attempt.revision())) {
-                    case CommitOutcome.Succeeded _ -> {
-                        oauth.clearProof(principal.sessionId());
-                        yield twitchOutcome(Outcome.CHAT_REAUTHORIZED);
-                    }
+                    case CommitOutcome.Succeeded _ -> twitchOutcome(Outcome.CHAT_REAUTHORIZED);
                     case CommitOutcome.Unavailable _ -> twitchOutcome(Outcome.UNAVAILABLE);
                     case CommitOutcome.Conflict(var code, _) when "CHAT_MISSING_SCOPES".equals(code) ->
                             twitchOutcome(Outcome.CHAT_MISSING_SCOPES);

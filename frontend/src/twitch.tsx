@@ -176,6 +176,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
   const [reloadTick, setReloadTick] = useState(0);
   const initialOutcomeRef = useRef(initialOutcome);
   const clearOutcomeRef = useRef(onClearOutcome);
+  const confirmationEpochRef = useRef(0);
   clearOutcomeRef.current = onClearOutcome;
 
   const inTransition = Boolean(
@@ -207,13 +208,16 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
         }
 
         if (data.hasPendingConfirmation || outcomeOnMount === "confirm") {
+          const loadEpoch = confirmationEpochRef.current;
           try {
             const pendingResponse = await fetch("/dashboard/api/twitch/pending-confirmation");
-            if (!active) return;
+            if (!active || confirmationEpochRef.current !== loadEpoch) return;
             if (pendingResponse.status === 401) return location.reload();
             if (pendingResponse.ok) {
+              const staged = await pendingResponse.json() as PendingConfirmation;
+              if (!active || confirmationEpochRef.current !== loadEpoch) return;
               initialOutcomeRef.current = null;
-              setConfirmation(await pendingResponse.json() as PendingConfirmation);
+              setConfirmation(staged);
             } else if (pendingResponse.status === 410) {
               initialOutcomeRef.current = null;
               setConfirmation(undefined);
@@ -227,7 +231,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
               setPendingLoadError("The staged Twitch confirmation could not be loaded right now. Try again.");
             }
           } catch {
-            if (!active) return;
+            if (!active || confirmationEpochRef.current !== loadEpoch) return;
             setConfirmation(undefined);
             setPendingLoadError("The staged Twitch confirmation could not be loaded right now. Try again.");
           }
@@ -310,6 +314,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
         setReloadTick(v => v + 1);
         return;
       }
+      confirmationEpochRef.current += 1;
       const updated = await response.json() as Overview;
       setOverview(updated);
       setConfirmation(undefined);
@@ -348,6 +353,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
         setError("Could not discard the staged Twitch change. Try again.");
         return;
       }
+      confirmationEpochRef.current += 1;
       setConfirmation(undefined);
       clearTwitchQuery();
       onClearOutcome?.();
@@ -392,6 +398,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
       const updated = await response.json() as Overview;
       setOverview(updated);
       if (!updated.hasPendingConfirmation) {
+        confirmationEpochRef.current += 1;
         setConfirmation(undefined);
         clearTwitchQuery();
         onClearOutcome?.();

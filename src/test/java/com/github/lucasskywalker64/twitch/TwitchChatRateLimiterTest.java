@@ -65,6 +65,37 @@ class TwitchChatRateLimiterTest {
                 limiter.recordRateLimited("7004", Instant.MAX, null));
     }
 
+    @Test
+    void returnsLaterOfCooldownAndLocalSlotDeadlineAndChecksCooldownWithoutConsumingSlot() {
+        var clock = new MutableClock(Instant.parse("2026-12-19T12:00:00Z"));
+        var limiter = new TwitchChatRateLimiter(1, 30_000, 30_000, clock);
+
+        // Window of size 1 fills at t=0; a shorter 15s provider Retry-After still reports the 30s local slot deadline.
+        assertTrue(limiter.tryAcquire("8001").isEmpty());
+        assertEquals(Duration.ofSeconds(30), limiter.recordRateLimited("8001", null, Duration.ofSeconds(15)));
+        assertEquals(Duration.ofSeconds(30), limiter.tryAcquire("8001").orElseThrow());
+        assertEquals(Duration.ofSeconds(15), limiter.activeCooldown("8001").orElseThrow());
+
+        // activeCooldown does not consume a sliding-window slot for an otherwise idle sender.
+        assertTrue(limiter.activeCooldown("8002").isEmpty());
+        assertTrue(limiter.tryAcquire("8002").isEmpty());
+    }
+
+    @Test
+    void prunesIdleSendersPeriodicallyWithoutDroppingActiveCooldowns() {
+        var clock = new MutableClock(Instant.parse("2026-12-19T12:00:00Z"));
+        var limiter = new TwitchChatRateLimiter(2, 30_000, 30_000, clock);
+
+        for (int i = 0; i < 1100; i++) {
+            assertTrue(limiter.tryAcquire("sender-" + i).isEmpty());
+        }
+        clock.advance(Duration.ofSeconds(31));
+
+        // Trigger periodic sweep above threshold and confirm a fresh cooldown is retained cleanly.
+        assertEquals(Duration.ofSeconds(20), limiter.recordRateLimited("active-sender", null, Duration.ofSeconds(20)));
+        assertEquals(Duration.ofSeconds(20), limiter.tryAcquire("active-sender").orElseThrow());
+    }
+
     private static final class MutableClock extends Clock {
         private Instant current;
 

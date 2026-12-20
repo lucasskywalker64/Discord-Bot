@@ -217,6 +217,16 @@ public class TwitchDashboardOAuth {
         }
     }
 
+    synchronized void clearProofIf(@Nullable String sessionId, Predicate<Proof> predicate) {
+        if (sessionId == null) {
+            return;
+        }
+        var existing = proofs.get(sessionId);
+        if (existing != null && predicate.test(existing)) {
+            proofs.remove(sessionId);
+        }
+    }
+
     private synchronized URI registerAttempt(TwitchOAuthSettings settings, String browser, Intent intent,
                                              Instant expiresAt, List<String> scopes) {
         var now = clock.instant();

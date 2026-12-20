@@ -56,8 +56,7 @@ public class TwitchChatSender {
             return new SendResult.Rejected("INVALID_MESSAGE",
                     "Twitch chat messages must be between 1 and " + MAX_MESSAGE_LENGTH + " characters.");
         }
-        TwitchOAuthSettings settings = installation.twitchOAuthSettings();
-        if (!settings.enabled() || settings.clientId() == null || settings.clientSecret() == null) {
+        if (!isTwitchEnabled(installation.twitchOAuthSettings())) {
             return new SendResult.Paused("TWITCH_DISABLED");
         }
 
@@ -73,6 +72,11 @@ public class TwitchChatSender {
         }
         if (!TwitchCapability.CHAT_SEND.isSatisfiedBy(scopes)) {
             return new SendResult.ReauthorizationRequired("MISSING_SCOPES");
+        }
+
+        var preDispatchFailure = recheckBeforeDispatch(accountId, target);
+        if (preDispatchFailure != null) {
+            return preDispatchFailure;
         }
 
         var limitWait = rateLimiter.tryAcquire(target.senderUserId());
@@ -94,14 +98,51 @@ public class TwitchChatSender {
             return new SendResult.ReauthorizationRequired("MISSING_SCOPES");
         }
 
+        var preRetryFailure = recheckBeforeDispatch(accountId, target);
+        if (preRetryFailure != null) {
+            return preRetryFailure;
+        }
+
+        var cooldownWait = rateLimiter.activeCooldown(target.senderUserId());
+        if (cooldownWait.isPresent()) {
+            return new SendResult.RateLimited(cooldownWait.get());
+        }
+
         var retryAttempt = client.sendMessage(refreshedClientId, refreshedToken,
                 target.channelUserId(), target.senderUserId(), message);
         if (retryAttempt instanceof SendHttpResult.Unauthorized) {
             log.warn("twitch_chat_send_unauthorized_after_refresh accountId={} senderUserId={}",
                     accountId, target.senderUserId());
-            return new SendResult.ReauthorizationRequired("UNAUTHORIZED");
+            return reconcileRejectedRetryToken(target, refreshedToken);
         }
         return mapHttpOutcome(target, retryAttempt);
+    }
+
+    private SendResult reconcileRejectedRetryToken(SendTarget target, String rejectedToken) {
+        var verified = grants.verifyRejectedToken(target.grantId(), rejectedToken);
+        if (verified instanceof TokenResult.Available(_, _, var scopes)) {
+            if (!TwitchCapability.CHAT_SEND.isSatisfiedBy(scopes)) {
+                return new SendResult.ReauthorizationRequired("MISSING_SCOPES");
+            }
+            return new SendResult.TemporarilyUnavailable();
+        }
+        return mapTokenFailure(verified);
+    }
+
+    private @Nullable SendResult recheckBeforeDispatch(UUID accountId, SendTarget target) {
+        if (!isTwitchEnabled(installation.twitchOAuthSettings())) {
+            return new SendResult.Paused("TWITCH_DISABLED");
+        }
+        var current = readTx.execute(_ -> resolveTarget(accountId, target.streamerBindingId(), target.assignmentId()));
+        if (current instanceof TargetResolution.Ready) {
+            return null;
+        }
+        return current instanceof TargetResolution.Failed(var failure)
+                ? failure : new SendResult.TemporarilyUnavailable();
+    }
+
+    private static boolean isTwitchEnabled(TwitchOAuthSettings settings) {
+        return settings.enabled() && settings.clientId() != null && settings.clientSecret() != null;
     }
 
     private TargetResolution resolveTarget(UUID accountId, @Nullable UUID expectedStreamerBindingId,
@@ -141,6 +182,7 @@ public class TwitchChatSender {
             return new TargetResolution.Failed(new SendResult.StaleAssignment("CHAT_ASSIGNMENT_CHANGED"));
         }
         return new TargetResolution.Ready(new SendTarget(
+                streamer.bindingId(), assignment.assignmentId(),
                 streamer.twitchUserId(), assignment.senderUserId(), assignment.grantId()));
     }
 
@@ -174,7 +216,7 @@ public class TwitchChatSender {
                 yield new SendResult.TemporarilyUnavailable();
             }
             case SendHttpResult.Unauthorized _ ->
-                    new SendResult.ReauthorizationRequired("UNAUTHORIZED");
+                    new SendResult.TemporarilyUnavailable();
         };
     }
 
@@ -194,7 +236,8 @@ public class TwitchChatSender {
     private record ActiveChat(UUID assignmentId, UUID streamerBindingId, String senderUserId, UUID grantId) {
     }
 
-    private record SendTarget(String channelUserId, String senderUserId, UUID grantId) {
+    private record SendTarget(UUID streamerBindingId, UUID assignmentId,
+                              String channelUserId, String senderUserId, UUID grantId) {
     }
 
     private sealed interface TargetResolution {

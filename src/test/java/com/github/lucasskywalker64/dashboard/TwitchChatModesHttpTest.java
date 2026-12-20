@@ -339,13 +339,27 @@ class TwitchChatModesHttpTest {
                     "SELECT grant_id FROM chat_assignment WHERE assignment_id = ?", UUID.class, assignmentB);
             assertNotEquals(grant5001ForA, grant5001ForB);
 
-            // Both integrations send to their own channels under their own grants.
+            // Both integrations send to their own channels under their own grants, verified on transmitted Helix JSON + bearer token.
+            providers.clearTwitchChatRequests();
             var sentA = assertInstanceOf(SendResult.Sent.class, sender.sendForAccount(accountA, "from bot_one"));
             assertEquals("6001", sentA.senderUserId());
             assertEquals("5001", sentA.channelUserId());
             var sentB = assertInstanceOf(SendResult.Sent.class, sender.sendForAccount(accountB, "from streamer_a"));
             assertEquals("5001", sentB.senderUserId());
             assertEquals("6001", sentB.channelUserId());
+
+            var sentRequests = providers.twitchChatRequests();
+            assertEquals(2, sentRequests.size());
+            assertEquals("Bearer acc-c-6001-a", sentRequests.get(0).authorization());
+            var reqA = JSON.readTree(sentRequests.get(0).body());
+            assertEquals("5001", reqA.path("broadcaster_id").asText());
+            assertEquals("6001", reqA.path("sender_id").asText());
+            assertEquals("from bot_one", reqA.path("message").asText());
+            assertEquals("Bearer acc-c-5001-b", sentRequests.get(1).authorization());
+            var reqB = JSON.readTree(sentRequests.get(1).body());
+            assertEquals("6001", reqB.path("broadcaster_id").asText());
+            assertEquals("5001", reqB.path("sender_id").asText());
+            assertEquals("from streamer_a", reqB.path("message").asText());
 
             // Replacing private chat with the SAME private chat ID is rejected.
             String samePrivate = startTwitchFlow(app, userA, "chat/private");
@@ -435,13 +449,31 @@ class TwitchChatModesHttpTest {
             assertEquals(409, staleConfirmResp.statusCode(), staleConfirmResp::body);
             assertEquals("streamer_changed", JSON.readTree(staleConfirmResp.body()).path("code").asText());
 
-            // Detaching the primary streamer in the same session clears any staged chat proof.
+            // Detaching chat preserves an unrelated staged primary streamer REPLACE confirmation.
             UUID assignment2 = assignChatAndConfirm(app, userA, "chat/streamer", "code-chat-5002-both");
+            providers.registerTwitchCode("code-s-5003", "acc-s-5003", "ref-s-5003", 14400,
+                    TWITCH_CLIENT_ID, "5003", "streamer_third", STREAMER_SCOPES);
+            String stagedStreamerReplace = startTwitchFlow(app, userA, "replace");
+            assertTrue(location(userA.get(app.publicUri(twitchCallback(stagedStreamerReplace, "code-s-5003"))))
+                    .contains("twitch=confirm"));
+            var detachChatPreservesStreamerProof = userA.postForm(app.publicUri("/dashboard/api/twitch/chat/detach"),
+                    Map.of("assignmentId", assignment2.toString()));
+            assertEquals(200, detachChatPreservesStreamerProof.statusCode(), detachChatPreservesStreamerProof::body);
+            assertTrue(JSON.readTree(detachChatPreservesStreamerProof.body()).path("hasPendingConfirmation").asBoolean());
+            var preservedProof = userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation"));
+            assertEquals(200, preservedProof.statusCode());
+            assertEquals("REPLACE", JSON.readTree(preservedProof.body()).path("purpose").asText());
+            assertEquals(204, userA.postForm(app.publicUri("/dashboard/api/twitch/discard"),
+                    Map.of("confirmation", JSON.readTree(preservedProof.body()).path("confirmation").asText())).statusCode());
+
+            // Re-assign STREAMER chat on 5002, stage a chat switch, then detach primary streamer 5002:
+            // streamer detach MUST clear staged chat proof, chat assignment, and shared grant.
+            UUID assignment3 = assignChatAndConfirm(app, userA, "chat/streamer", "code-chat-5002-both");
             String stagedBeforeDetach = startTwitchFlow(app, userA, "chat/private");
             assertTrue(location(userA.get(app.publicUri(twitchCallback(stagedBeforeDetach, "code-chat-6001"))))
                     .contains("twitch=confirm"));
             UUID sharedGrant2 = db.queryForObject(
-                    "SELECT grant_id FROM chat_assignment WHERE assignment_id = ?", UUID.class, assignment2);
+                    "SELECT grant_id FROM chat_assignment WHERE assignment_id = ?", UUID.class, assignment3);
             var detachRes = userA.postForm(app.publicUri("/dashboard/api/twitch/detach"),
                     Map.of("bindingId", binding2.toString()));
             assertEquals(200, detachRes.statusCode(), detachRes::body);
@@ -581,20 +613,75 @@ class TwitchChatModesHttpTest {
             assertEquals("ref-5001-v3", db.queryForObject(
                     "SELECT refresh_token FROM twitch_grant WHERE id = ?", String.class, grantA));
 
-            // 6. HTTP 401 + permanent refresh failure marks ONLY Account A's grant REAUTHORIZATION_REQUIRED;
-            // Account B remains completely unaffected.
+            // 6. Second HTTP 401 after refresh reconciles via /oauth2/validate:
+            // (a) validate=200 with chat scope -> grant stays ACTIVE, returns TemporarilyUnavailable.
+            clock.advance(Duration.ofSeconds(31));
             providers.updateTwitchValidation("acc-5001-v3", TWITCH_CLIENT_ID, "5001", "streamer_one",
                     COMBINED_SCOPES, 14400, 401);
-            providers.registerTwitchRefresh("ref-5001-v3", "", "", 0,
-                    TWITCH_CLIENT_ID, "5001", "streamer_one", List.of(), 400);
-            var revoked = assertInstanceOf(SendResult.ReauthorizationRequired.class,
-                    sender.sendForAccount(accountA, "revoked"));
-            assertEquals("REVOKED", revoked.reason());
+            providers.registerTwitchRefresh("ref-5001-v3", "acc-5001-v4", "ref-5001-v4", 600,
+                    TWITCH_CLIENT_ID, "5001", "streamer_one", COMBINED_SCOPES, 200);
+            providers.twitchChatHandler = req -> req.body().contains("\"sender_id\":\"5001\"")
+                    ? new ChatResponse(401, "{\"status\":401,\"message\":\"transient helix 401\"}")
+                    : null;
+            assertInstanceOf(SendResult.TemporarilyUnavailable.class, sender.sendForAccount(accountA, "transient-401"));
+            assertEquals("ACTIVE", db.queryForObject(
+                    "SELECT status FROM twitch_grant WHERE id = ?", String.class, grantA));
 
+            // forceRefresh reuses newer short-lived valid token (10m < 15m buffer) without double-refreshing.
+            refreshCalls.set(0);
+            var reused = assertInstanceOf(TokenResult.Available.class, grants.forceRefresh(grantA, "acc-5001-v3"));
+            assertEquals("acc-5001-v4", reused.accessToken());
+            assertEquals(0, refreshCalls.get());
+
+            // (b) 401 -> refresh -> 401 where validate=200 missing user:write:chat updates scopes and marks MISSING_SCOPES.
+            db.update("UPDATE twitch_grant SET expires_at = ? WHERE id = ?",
+                    java.sql.Timestamp.from(clock.instant().plusSeconds(14400)), grantA);
+            providers.registerTwitchRefresh("ref-5001-v4", "acc-5001-v5", "ref-5001-v5", 14400,
+                    TWITCH_CLIENT_ID, "5001", "streamer_one", COMBINED_SCOPES, 200);
+            providers.updateTwitchValidation("acc-5001-v5", TWITCH_CLIENT_ID, "5001", "streamer_one",
+                    STREAMER_SCOPES, 14400, 200);
+            clock.advance(Duration.ofSeconds(31));
+            var missingScope = assertInstanceOf(SendResult.ReauthorizationRequired.class,
+                    sender.sendForAccount(accountA, "missing-chat-scope"));
+            assertEquals("MISSING_SCOPES", missingScope.reason());
+            assertTrue(JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body())
+                    .path("chat").path("reauthorizationRequired").asBoolean());
+
+            // Restore chat scope on grantA, then test (c) 401 -> refresh -> 401 where validate=401 persists REAUTHORIZATION_REQUIRED.
+            db.update("UPDATE twitch_grant SET scopes = ?, access_token = 'acc-5001-v5b', refresh_token = 'ref-5001-v5b', version = version + 1 WHERE id = ?",
+                    TwitchCapability.formatScopes(COMBINED_SCOPES), grantA);
+            providers.registerTwitchRefresh("ref-5001-v5b", "acc-5001-v6", "ref-5001-v6", 14400,
+                    TWITCH_CLIENT_ID, "5001", "streamer_one", COMBINED_SCOPES, 200);
+            providers.updateTwitchValidation("acc-5001-v6", TWITCH_CLIENT_ID, "5001", "streamer_one",
+                    COMBINED_SCOPES, 14400, 401);
+            clock.advance(Duration.ofSeconds(31));
+            var second401Revoked = assertInstanceOf(SendResult.ReauthorizationRequired.class,
+                    sender.sendForAccount(accountA, "revoked-on-validate"));
+            assertEquals("REVOKED", second401Revoked.reason());
+            assertEquals("REAUTHORIZATION_REQUIRED", db.queryForObject(
+                    "SELECT status FROM twitch_grant WHERE id = ?", String.class, grantA));
             var overviewA = JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body());
             assertTrue(overviewA.path("current").path("reauthorizationRequired").asBoolean());
             assertTrue(overviewA.path("chat").path("reauthorizationRequired").asBoolean());
+
+            // Account B remains completely unaffected by Account A's failures.
+            providers.twitchChatHandler = null;
             assertInstanceOf(SendResult.Sent.class, sender.sendForAccount(accountB, "still-healthy"));
+
+            // 7. Disabling Twitch mid-refresh persists rotated refresh token and returns Paused(TWITCH_DISABLED).
+            UUID grantB = db.queryForObject(
+                    "SELECT grant_id FROM chat_assignment WHERE account_id = ?", UUID.class, accountB);
+            db.update("UPDATE twitch_grant SET expires_at = ? WHERE id = ?",
+                    java.sql.Timestamp.from(clock.instant().plusSeconds(60)), grantB);
+            providers.registerTwitchRefresh("ref-7001-b", "acc-7001-b-v2", "ref-7001-b-v2", 14400,
+                    TWITCH_CLIENT_ID, "7001", "shared_identity_bot", CHAT_SCOPES, 200);
+            providers.onTwitchRefresh = () -> db.update(
+                    "UPDATE installation_configuration SET twitch_enabled = false, twitch_oauth_revision = twitch_oauth_revision + 1 WHERE id = 1");
+            var paused = assertInstanceOf(TokenResult.Paused.class, grants.accessToken(grantB));
+            assertEquals("TWITCH_DISABLED", paused.reason());
+            assertEquals("ref-7001-b-v2", db.queryForObject(
+                    "SELECT refresh_token FROM twitch_grant WHERE id = ?", String.class, grantB));
+            providers.onTwitchRefresh = () -> {};
         }
     }
 

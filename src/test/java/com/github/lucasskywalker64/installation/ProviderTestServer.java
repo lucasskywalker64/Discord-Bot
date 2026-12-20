@@ -3,6 +3,7 @@ package com.github.lucasskywalker64.installation;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.springframework.context.support.GenericApplicationContext;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -21,6 +22,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 public final class ProviderTestServer implements AutoCloseable {
+    private static final JsonMapper JSON = new JsonMapper();
     private final HttpServer server;
     private final Map<String, Integer> statuses = new ConcurrentHashMap<>();
     private final Map<String, Received> requests = new ConcurrentHashMap<>();
@@ -344,6 +346,18 @@ public final class ProviderTestServer implements AutoCloseable {
             }
             if (!fixture.scopes().contains("user:write:chat")) {
                 send(request, "{\"status\":401,\"message\":\"Missing user:write:chat scope\"}", 401);
+                return;
+            }
+            var payload = JSON.readTree(received.body());
+            String broadcasterId = payload.path("broadcaster_id").asString("");
+            String senderId = payload.path("sender_id").asString("");
+            String message = payload.path("message").asString("");
+            if (broadcasterId.isBlank() || senderId.isBlank() || message.isBlank()) {
+                send(request, "{\"status\":400,\"message\":\"broadcaster_id, sender_id, and message are required\"}", 400);
+                return;
+            }
+            if (!fixture.userId().equals(senderId)) {
+                send(request, "{\"status\":401,\"message\":\"sender_id does not match OAuth token user\"}", 401);
                 return;
             }
             String messageId = "msg-" + chatMessageSequence.incrementAndGet();
