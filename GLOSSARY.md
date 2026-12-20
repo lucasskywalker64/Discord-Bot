@@ -90,5 +90,5 @@ A **Bot installation**'s retained provider authorization for a **Twitch account*
 _Avoid_: Twitch token, OAuth session.
 
 **Local detachment**:
-Removing a **Streamer link** or **Chat assignment** in the **Bot installation** without revoking the underlying authorization at Twitch.
+Removing a **Streamer link**, **Chat assignment**, or **Administrator-provided chat account** in the **Bot installation** without revoking the underlying authorization at Twitch.
 _Avoid_: Provider revocation.

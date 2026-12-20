@@ -48,8 +48,13 @@ export type Configuration = {
 };
 
 export class ApiError extends Error {
-  constructor(public status: number, public fields: Record<string, string>) {
-    super("The request could not be completed.");
+  constructor(
+    public status: number,
+    public fields: Record<string, string>,
+    public code?: string,
+    public detail?: string,
+  ) {
+    super(detail || "The request could not be completed.");
   }
 }
 
@@ -64,7 +69,7 @@ export async function adminRequest<T>(path: string, body?: BodyInit, csrf?: stri
   });
   if (!response.ok) {
     const result = await response.json().catch(() => undefined);
-    throw new ApiError(response.status, result?.errors ?? {});
+    throw new ApiError(response.status, result?.errors ?? {}, result?.code, result?.message);
   }
   return response.status === 204 ? undefined as T : response.json();
 }

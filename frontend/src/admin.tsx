@@ -3,6 +3,7 @@ import type { FormEvent, ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { adminRequest, ApiError } from "./api";
 import { DashboardAccounts } from "./accounts";
+import { SharedChatSection } from "./sharedChat";
 import type { Configuration, Session } from "./api";
 import { DashboardShell, Field, Panel } from "./dashboard";
 import type { FieldErrors } from "./dashboard";
@@ -291,10 +292,12 @@ function Settings({ configuration, save, csrf }: {
         submit={form => save("configuration/twitch", twitchUpdate(form))}>
         {errors => <TwitchFields value={configuration.twitch} errors={errors} />}
       </SaveForm>
-      {configuration.twitch.enabled &&
+      {configuration.twitch.enabled && <>
         <ProviderAuthorizationTest provider="Twitch" path="twitch-authorization-test"
           csrf={csrf} revision={configuration.twitch.oauthRevision}
-          unavailableMessage="Save enabled Twitch settings with the dashboard callback URL before testing." />}
+          unavailableMessage="Save enabled Twitch settings with the dashboard callback URL before testing." />
+        <SharedChatSection csrf={csrf} revision={configuration.twitch.oauthRevision} />
+      </>}
     </Panel>
     <Panel title="Attachment storage" description={storageGuide}>
       <SaveForm label="Save storage settings" showSaved requireChanges

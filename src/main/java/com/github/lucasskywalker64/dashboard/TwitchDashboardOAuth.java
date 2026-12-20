@@ -4,6 +4,8 @@ import com.github.lucasskywalker64.installation.InstallationConfigurationService
 import com.github.lucasskywalker64.installation.InstallationConfigurationService.TwitchOAuthSettings;
 import com.github.lucasskywalker64.twitch.ChatAssignments.ChatIdentityView;
 import com.github.lucasskywalker64.twitch.ChatAssignments.ChatMode;
+import com.github.lucasskywalker64.twitch.SharedChatAccounts;
+import com.github.lucasskywalker64.twitch.StreamerLinks.CapabilityView;
 import com.github.lucasskywalker64.twitch.StreamerLinks.IdentityView;
 import com.github.lucasskywalker64.twitch.TwitchCapability;
 import com.github.lucasskywalker64.twitch.TwitchOAuthClient;
@@ -27,6 +29,7 @@ import java.util.function.Predicate;
 @Service
 public class TwitchDashboardOAuth {
     static final String TEST_STATE_PREFIX = "admin.";
+    static final String SHARED_STATE_PREFIX = "admin-shared.";
     static final Duration ATTEMPT_LIFETIME = Duration.ofMinutes(5);
     static final int MAX_ATTEMPTS = 10_000;
     static final int MAX_ATTEMPTS_PER_BROWSER = 4;
@@ -37,8 +40,10 @@ public class TwitchDashboardOAuth {
     private final Clock clock;
     private final Map<String, Attempt> userAttempts = new LinkedHashMap<>();
     private final Map<String, Attempt> adminTestAttempts = new LinkedHashMap<>();
+    private final Map<String, Attempt> adminSharedAttempts = new LinkedHashMap<>();
     private final Map<String, Proof> proofs = new HashMap<>();
     private final Map<String, AdminTest> launches = new HashMap<>();
+    private final Map<String, AdminSharedFlow> sharedLaunches = new HashMap<>();
 
     TwitchDashboardOAuth(InstallationConfigurationService installation, TwitchOAuthClient twitch, Clock clock) {
         this.installation = installation;
@@ -69,14 +74,14 @@ public class TwitchDashboardOAuth {
     URI begin(TwitchOAuthSettings settings, String browser, Purpose purpose, String sessionId, UUID accountId,
               @Nullable IdentityView expectedCurrent, List<String> scopes, boolean includesChatScopes) {
         return registerAttempt(settings, browser,
-                new Intent(purpose, sessionId, accountId, expectedCurrent, includesChatScopes, null, null),
+                new Intent(purpose, sessionId, accountId, expectedCurrent, includesChatScopes, null, null, null),
                 clock.instant().plus(ATTEMPT_LIFETIME), scopes);
     }
 
     URI beginChat(TwitchOAuthSettings settings, String browser, Purpose purpose, String sessionId, UUID accountId,
                   ChatIntent chat, List<String> scopes) {
         return registerAttempt(settings, browser,
-                new Intent(purpose, sessionId, accountId, null, true, chat, null),
+                new Intent(purpose, sessionId, accountId, null, true, chat, null, null),
                 clock.instant().plus(ATTEMPT_LIFETIME), scopes);
     }
 
@@ -84,7 +89,14 @@ public class TwitchDashboardOAuth {
         if (state == null || browser == null) {
             return null;
         }
-        var pool = state.startsWith(TEST_STATE_PREFIX) ? adminTestAttempts : userAttempts;
+        Map<String, Attempt> pool;
+        if (state.startsWith(SHARED_STATE_PREFIX)) {
+            pool = adminSharedAttempts;
+        } else if (state.startsWith(TEST_STATE_PREFIX)) {
+            pool = adminTestAttempts;
+        } else {
+            pool = userAttempts;
+        }
         var attempt = pool.get(state);
         if (attempt == null || !Objects.equals(attempt.browser(), browser)) {
             return null;
@@ -173,6 +185,215 @@ public class TwitchDashboardOAuth {
         return settings.callbackUrl();
     }
 
+    public AdminSharedFlow startSharedChat(SharedChatAction action, String adminUsername,
+                                           @Nullable String expectedCurrentUserId,
+                                           Predicate<AdminSharedFlow> sessionIsCurrent) {
+        var settings = settings();
+        if (settings == null) {
+            throw new UnavailableSettings();
+        }
+        var now = clock.instant();
+        String launch = DashboardTokens.create();
+        URI launchUrl = URI.create(settings.callbackUrl() + "?sharedChat=" + launch);
+        var flow = new AdminSharedFlow(action, adminUsername, expectedCurrentUserId, launchUrl,
+                settings.revision(), now.plus(ATTEMPT_LIFETIME), sessionIsCurrent);
+        synchronized (this) {
+            sharedLaunches.values().removeIf(pending -> !now.isBefore(pending.expiresAt));
+            if (sharedLaunches.size() >= MAX_ATTEMPTS) {
+                throw new AttemptsFull();
+            }
+            sharedLaunches.put(launch, flow);
+        }
+        return flow;
+    }
+
+    @Nullable TestLaunch launchSharedChat(String launch, String browser) {
+        AdminSharedFlow flow;
+        synchronized (this) {
+            flow = sharedLaunches.remove(launch);
+        }
+        if (flow == null || !isSharedPendingActive(flow, clock.instant())) {
+            return null;
+        }
+        var settings = settings(flow.revision);
+        if (settings == null) {
+            return null;
+        }
+        return new TestLaunch(
+                registerAttempt(settings, browser, new Intent(flow), flow.expiresAt, TwitchCapability.chatScopes()),
+                settings.callbackUrl());
+    }
+
+    @Nullable String finishSharedChat(String state, @Nullable String browser, @Nullable String code,
+                                      SharedChatAccounts sharedChatAccounts) {
+        var attempt = take(state, browser);
+        var flow = attempt == null ? null : attempt.intent().sharedFlow();
+        if (flow == null || !isSharedPendingActive(flow, clock.instant())) {
+            return null;
+        }
+        var settings = settings(flow.revision);
+        if (settings == null) {
+            return null;
+        }
+        if (code == null) {
+            if (!isSharedPendingActive(flow, clock.instant()) || settings(flow.revision) == null) {
+                return null;
+            }
+            markSharedRejected(flow, "REJECTED");
+            return settings.callbackUrl();
+        }
+        VerifiedTwitchGrant verified;
+        try {
+            var exchanged = twitch.exchange(settings, code);
+            var validated = twitch.validate(exchanged.accessToken());
+            if (!Objects.equals(validated.clientId(), settings.clientId())) {
+                markSharedRejected(flow, "REJECTED");
+                return settings.callbackUrl();
+            }
+            Instant expiresAt = clock.instant().plusSeconds(validated.expiresInSeconds());
+            verified = new VerifiedTwitchGrant(settings.clientId(), validated.userId(), validated.login(),
+                    exchanged.accessToken(), exchanged.refreshToken(), expiresAt, validated.scopes());
+        } catch (TwitchOAuthClient.PermanentRejection _) {
+            markSharedRejected(flow, "REJECTED");
+            return settings.callbackUrl();
+        } catch (TwitchOAuthClient.TransientFailure | RestClientException _) {
+            markSharedRejected(flow, "UNAVAILABLE");
+            return settings.callbackUrl();
+        }
+
+        var completedAt = clock.instant();
+        if (!isSharedPendingActive(flow, completedAt) || settings(flow.revision) == null) {
+            return null;
+        }
+        if (!TwitchCapability.allSatisfiedBy(TwitchCapability.chatCapabilities(), verified.scopes())) {
+            markSharedRejected(flow, "CHAT_MISSING_SCOPES");
+            return settings.callbackUrl();
+        }
+        switch (flow.action) {
+            case REAUTHORIZE -> {
+                if (!Objects.equals(flow.expectedCurrentUserId, verified.userId())) {
+                    markSharedRejected(flow, "MISMATCHED_REAUTH");
+                    return settings.callbackUrl();
+                }
+                var outcome = sharedChatAccounts.reauthorize(flow.adminUsername,
+                        Objects.requireNonNull(flow.expectedCurrentUserId), verified, flow.revision);
+                if (!isSharedPendingActive(flow, clock.instant())) {
+                    return null;
+                }
+                switch (outcome) {
+                    case SharedChatAccounts.AdminOutcome.Succeeded _ -> markSharedSucceeded(flow);
+                    case SharedChatAccounts.AdminOutcome.SettingsChanged _ -> {
+                        return null;
+                    }
+                    case SharedChatAccounts.AdminOutcome.Conflict(var errCode, _) ->
+                            markSharedRejected(flow, errCode);
+                }
+            }
+            case REPLACE -> {
+                if (Objects.equals(flow.expectedCurrentUserId, verified.userId())) {
+                    markSharedRejected(flow, "SAME_IDENTITY");
+                    return settings.callbackUrl();
+                }
+                stageSharedGrant(flow, verified, completedAt.plus(ATTEMPT_LIFETIME));
+            }
+            case PROVISION -> stageSharedGrant(flow, verified, completedAt.plus(ATTEMPT_LIFETIME));
+        }
+        return settings.callbackUrl();
+    }
+
+    public synchronized SharedFlowView sharedChatFlowView(@Nullable AdminSharedFlow flow) {
+        if (flow == null) {
+            return SharedFlowView.idle();
+        }
+        var now = clock.instant();
+        boolean sessionValid = flow.sessionIsCurrent.test(flow);
+        if (!sessionValid || settings(flow.revision) == null) {
+            clearFlowState(flow);
+            return new SharedFlowView(SharedFlowStatus.EXPIRED, flow.action.name(), null, null, null, null, List.of());
+        }
+        if (flow.status == SharedFlowStatus.PENDING && !now.isBefore(flow.expiresAt)) {
+            flow.status = SharedFlowStatus.EXPIRED;
+        }
+        if (flow.status == SharedFlowStatus.STAGED
+                && (flow.stagedGrant == null || flow.stagedExpiresAt == null || !now.isBefore(flow.stagedExpiresAt))) {
+            clearFlowState(flow);
+            flow.status = SharedFlowStatus.EXPIRED;
+        }
+        if (flow.status == SharedFlowStatus.STAGED && flow.stagedGrant != null) {
+            var grant = flow.stagedGrant;
+            var capabilities = TwitchCapability.chatCapabilities().stream()
+                    .map(cap -> new CapabilityView(cap.name(), cap.label(), cap.isSatisfiedBy(grant.scopes())))
+                    .toList();
+            return new SharedFlowView(SharedFlowStatus.STAGED, flow.action.name(), null, flow.confirmation,
+                    grant.userId(), grant.login(), capabilities);
+        }
+        return new SharedFlowView(flow.status, flow.action.name(), flow.errorCode, null, null, null, List.of());
+    }
+
+    public synchronized @Nullable StagedSharedCommit takeStagedSharedChat(@Nullable AdminSharedFlow flow,
+                                                                          String confirmation) {
+        if (flow == null || confirmation == null || confirmation.isBlank()) {
+            return null;
+        }
+        var now = clock.instant();
+        if (flow.status != SharedFlowStatus.STAGED || flow.stagedGrant == null
+                || flow.stagedExpiresAt == null || !now.isBefore(flow.stagedExpiresAt)
+                || !Objects.equals(flow.confirmation, confirmation)
+                || !flow.sessionIsCurrent.test(flow)
+                || settings(flow.revision) == null) {
+            return null;
+        }
+        var grant = flow.stagedGrant;
+        clearFlowState(flow);
+        flow.status = SharedFlowStatus.IDLE;
+        return new StagedSharedCommit(flow.action, flow.adminUsername, flow.expectedCurrentUserId, grant, flow.revision);
+    }
+
+    public synchronized void discardSharedChat(@Nullable AdminSharedFlow flow) {
+        if (flow == null) {
+            return;
+        }
+        clearFlowState(flow);
+        flow.status = SharedFlowStatus.IDLE;
+        sharedLaunches.values().removeIf(candidate -> candidate == flow);
+        adminSharedAttempts.values().removeIf(attempt -> attempt.intent().sharedFlow() == flow);
+    }
+
+    private synchronized boolean isSharedPendingActive(AdminSharedFlow flow, Instant now) {
+        return flow.status == SharedFlowStatus.PENDING && now.isBefore(flow.expiresAt)
+                && flow.sessionIsCurrent.test(flow);
+    }
+
+    private synchronized void markSharedRejected(AdminSharedFlow flow, String errorCode) {
+        if (flow.status == SharedFlowStatus.PENDING) {
+            flow.status = SharedFlowStatus.REJECTED;
+            flow.errorCode = errorCode;
+        }
+    }
+
+    private synchronized void markSharedSucceeded(AdminSharedFlow flow) {
+        if (flow.status == SharedFlowStatus.PENDING) {
+            flow.status = SharedFlowStatus.SUCCEEDED;
+            flow.errorCode = null;
+        }
+    }
+
+    private synchronized void stageSharedGrant(AdminSharedFlow flow, VerifiedTwitchGrant grant, Instant stagedExpiry) {
+        if (flow.status == SharedFlowStatus.PENDING) {
+            flow.status = SharedFlowStatus.STAGED;
+            flow.errorCode = null;
+            flow.confirmation = DashboardTokens.create();
+            flow.stagedGrant = grant;
+            flow.stagedExpiresAt = stagedExpiry;
+        }
+    }
+
+    private static void clearFlowState(AdminSharedFlow flow) {
+        flow.confirmation = null;
+        flow.stagedGrant = null;
+        flow.stagedExpiresAt = null;
+    }
+
     synchronized void stage(Attempt attempt, @Nullable IdentityView current,
                             VerifiedTwitchGrant proposed) {
         var now = clock.instant();
@@ -231,17 +452,19 @@ public class TwitchDashboardOAuth {
                                              Instant expiresAt, List<String> scopes) {
         var now = clock.instant();
         boolean isAdminTest = intent.purpose() == Purpose.ADMIN_TEST;
-        var pool = isAdminTest ? adminTestAttempts : userAttempts;
+        boolean isAdminShared = intent.purpose() == Purpose.ADMIN_SHARED;
+        var pool = isAdminShared ? adminSharedAttempts : (isAdminTest ? adminTestAttempts : userAttempts);
         pool.values().removeIf(attempt -> !now.isBefore(attempt.expiresAt()));
         evictExcess(pool, attempt -> attempt.browser().equals(browser), MAX_ATTEMPTS_PER_BROWSER);
-        if (!isAdminTest && intent.accountId() != null) {
+        if (!isAdminTest && !isAdminShared && intent.accountId() != null) {
             UUID accountId = intent.accountId();
             evictExcess(pool, attempt -> accountId.equals(attempt.intent().accountId()), MAX_ATTEMPTS_PER_ACCOUNT);
         }
         if (pool.size() >= MAX_ATTEMPTS) {
             throw new AttemptsFull();
         }
-        String state = (isAdminTest ? TEST_STATE_PREFIX : "") + DashboardTokens.create();
+        String prefix = isAdminShared ? SHARED_STATE_PREFIX : (isAdminTest ? TEST_STATE_PREFIX : "");
+        String state = prefix + DashboardTokens.create();
         pool.put(state, new Attempt(browser, settings.revision(), intent, expiresAt));
         return twitch.authorization(settings, state, scopes, true);
     }
@@ -260,7 +483,11 @@ public class TwitchDashboardOAuth {
         }
     }
 
-    enum Purpose { LINK, REAUTHORIZE, REPLACE, CHAT_STREAMER, CHAT_PRIVATE, CHAT_REAUTHORIZE, ADMIN_TEST }
+    enum Purpose { LINK, REAUTHORIZE, REPLACE, CHAT_STREAMER, CHAT_PRIVATE, CHAT_REAUTHORIZE, ADMIN_TEST, ADMIN_SHARED }
+
+    public enum SharedChatAction { PROVISION, REPLACE, REAUTHORIZE }
+
+    public enum SharedFlowStatus { IDLE, PENDING, STAGED, SUCCEEDED, REJECTED, EXPIRED }
 
     record ChatIntent(ChatMode mode, IdentityView streamer, @Nullable ChatIdentityView currentChat,
                       boolean includesStreamerScopes) {
@@ -268,9 +495,57 @@ public class TwitchDashboardOAuth {
 
     record Intent(Purpose purpose, @Nullable String sessionId, @Nullable UUID accountId,
                   @Nullable IdentityView expectedCurrent, boolean includesChatScopes,
-                  @Nullable ChatIntent chat, @Nullable AdminTest test) {
+                  @Nullable ChatIntent chat, @Nullable AdminTest test, @Nullable AdminSharedFlow sharedFlow) {
         private Intent(AdminTest test) {
-            this(Purpose.ADMIN_TEST, null, null, null, false, null, test);
+            this(Purpose.ADMIN_TEST, null, null, null, false, null, test, null);
+        }
+
+        private Intent(AdminSharedFlow sharedFlow) {
+            this(Purpose.ADMIN_SHARED, null, null, null, false, null, null, sharedFlow);
+        }
+    }
+
+    public record SharedFlowView(SharedFlowStatus status, @Nullable String action, @Nullable String errorCode,
+                                 @Nullable String confirmation, @Nullable String proposedUserId,
+                                 @Nullable String proposedLogin, List<CapabilityView> capabilities) {
+        public static SharedFlowView idle() {
+            return new SharedFlowView(SharedFlowStatus.IDLE, null, null, null, null, null, List.of());
+        }
+    }
+
+    public record StagedSharedCommit(SharedChatAction action, String adminUsername,
+                                     @Nullable String expectedCurrentUserId, VerifiedTwitchGrant grant,
+                                     long revision) {
+    }
+
+    public static final class AdminSharedFlow {
+        private final SharedChatAction action;
+        private final String adminUsername;
+        private final @Nullable String expectedCurrentUserId;
+        private final URI launchUrl;
+        private final long revision;
+        private final Instant expiresAt;
+        private final Predicate<AdminSharedFlow> sessionIsCurrent;
+        private SharedFlowStatus status = SharedFlowStatus.PENDING;
+        private @Nullable String errorCode;
+        private @Nullable String confirmation;
+        private @Nullable VerifiedTwitchGrant stagedGrant;
+        private @Nullable Instant stagedExpiresAt;
+
+        private AdminSharedFlow(SharedChatAction action, String adminUsername, @Nullable String expectedCurrentUserId,
+                                URI launchUrl, long revision, Instant expiresAt,
+                                Predicate<AdminSharedFlow> sessionIsCurrent) {
+            this.action = action;
+            this.adminUsername = adminUsername;
+            this.expectedCurrentUserId = expectedCurrentUserId;
+            this.launchUrl = launchUrl;
+            this.revision = revision;
+            this.expiresAt = expiresAt;
+            this.sessionIsCurrent = sessionIsCurrent;
+        }
+
+        public URI launchUrl() {
+            return launchUrl;
         }
     }
 

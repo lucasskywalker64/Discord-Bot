@@ -18,20 +18,32 @@ type Link = {
 type ChatAssignment = {
   assignmentId: string;
   streamerBindingId: string;
-  mode: "STREAMER" | "PRIVATE";
+  mode: "STREAMER" | "PRIVATE" | "SHARED";
   userId: string;
   login: string;
   channelUserId: string;
   channelLogin: string;
+  disabledByAdministrator: boolean;
   reauthorizationRequired: boolean;
   reauthorizationReason: string | null;
   capabilities: Capability[];
 };
+type SharedChatOption = {
+  configured: boolean;
+  enabled: boolean;
+  available: boolean;
+  userId: string | null;
+  login: string | null;
+  reauthorizationRequired: boolean;
+};
+type ChatNotice = { reason: string; occurredAt: string };
 type Overview = {
   twitchAvailable: boolean;
   current: Link | null;
   pending: Link | null;
   chat: ChatAssignment | null;
+  sharedChat: SharedChatOption;
+  chatNotice: ChatNotice | null;
   hasPendingConfirmation: boolean;
   lastCancellation: Cancellation | null;
 };
@@ -117,8 +129,29 @@ function stateBadge(link: Link): { label: string; className: string } {
   return { label: "Connected", className: "connected" };
 }
 
-function chatModeLabel(mode: "STREAMER" | "PRIVATE") {
-  return mode === "STREAMER" ? "Streamer chat" : "Private chat";
+function chatModeLabel(mode: "STREAMER" | "PRIVATE" | "SHARED") {
+  if (mode === "STREAMER") return "Streamer chat";
+  if (mode === "PRIVATE") return "Private chat";
+  return "Administrator-provided chat";
+}
+
+function chatBadge(chat: ChatAssignment): { label: string; className: string } {
+  if (chat.disabledByAdministrator) return { label: "Disabled by administrator", className: "disabled" };
+  if (chat.reauthorizationRequired) return { label: "Reauthorization required", className: "unavailable" };
+  return { label: "Connected", className: "connected" };
+}
+
+function sharedUnavailableMessage(sharedChat: SharedChatOption) {
+  if (!sharedChat.configured) {
+    return "Administrator-provided chat account is not configured by the administrator.";
+  }
+  if (!sharedChat.enabled) {
+    return "Administrator-provided chat account is currently disabled by the administrator.";
+  }
+  if (sharedChat.reauthorizationRequired) {
+    return "Administrator-provided chat account requires administrator reauthorization.";
+  }
+  return null;
 }
 
 function isChatConfirmation(confirmation: PendingConfirmation) {
@@ -170,6 +203,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
   const [pendingLoadError, setPendingLoadError] = useState("");
   const [confirmingDetach, setConfirmingDetach] = useState(false);
   const [confirmingChatDetach, setConfirmingChatDetach] = useState(false);
+  const [confirmingShared, setConfirmingShared] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(() => initialErrorFor(initialOutcome));
   const [notice, setNotice] = useState(() => initialNoticeFor(initialOutcome));
@@ -190,6 +224,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
     async function load() {
       setConfirmingDetach(false);
       setConfirmingChatDetach(false);
+      setConfirmingShared(false);
       setPendingLoadError("");
       try {
         const response = await fetch("/dashboard/api/twitch");
@@ -308,6 +343,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
         setConfirmation(undefined);
         setConfirmingDetach(false);
         setConfirmingChatDetach(false);
+        setConfirmingShared(false);
         clearTwitchQuery();
         onClearOutcome?.();
         setError(body.message ?? "Could not confirm the Twitch change. Try again.");
@@ -320,6 +356,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
       setConfirmation(undefined);
       setConfirmingDetach(false);
       setConfirmingChatDetach(false);
+      setConfirmingShared(false);
       clearTwitchQuery();
       onClearOutcome?.();
       if (purpose === "CHAT_STREAMER") {
@@ -391,6 +428,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
         const body = await readError(response);
         setConfirmingDetach(false);
         setConfirmingChatDetach(false);
+        setConfirmingShared(false);
         setError(body.message ?? "The Twitch action could not be completed.");
         setReloadTick(v => v + 1);
         return;
@@ -405,6 +443,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
       }
       setConfirmingDetach(false);
       setConfirmingChatDetach(false);
+      setConfirmingShared(false);
       setNotice(successNotice);
     }, "The Twitch action could not be completed. Try again.");
   }
@@ -606,91 +645,180 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
     </Panel>
 
     <Panel title="Twitch chat account"
-      description="Choose whether chat messages are sent from your connected streamer or a separately authorized private Twitch account.">
+      description="Choose whether chat messages are sent from your connected streamer, a separately authorized private account, or the administrator-provided chat account.">
       {!canManageCurrent ? (
         <p className="muted">
           {pending || current?.state === "DEACTIVATING"
             ? "Wait for your primary Twitch streamer transition to finish before configuring a chat account."
             : "Connect an active primary Twitch streamer before configuring a chat account."}
         </p>
-      ) : chat ? <>
-        <div className="guild-row">
-          <div>
-            <strong>{chat.login}</strong>
-            <small>{chatModeLabel(chat.mode)} · Twitch ID {chat.userId} · Channel {chat.channelLogin}</small>
-          </div>
-          <span className={`status ${chat.reauthorizationRequired ? "unavailable" : "connected"}`}>
-            {chat.reauthorizationRequired ? "Reauthorization required" : "Connected"}
-          </span>
-        </div>
-
-        {chat.reauthorizationRequired && (
-          <p role="alert" className="form-error">{reasonText(chat.reauthorizationReason, "chat sending")}</p>
-        )}
-
-        <dl className="integrations">
-          {chat.capabilities.map(cap => (
-            <div key={cap.id}>
-              <dt>{cap.label}<span className={`status ${cap.ready ? "connected" : "unavailable"}`}>
-                {cap.ready ? "Ready" : "Reauthorization required"}
-              </span></dt>
-            </div>
-          ))}
-        </dl>
-
-        <div className="form-actions">
-          {overview.twitchAvailable && <>
-            <button className={chat.reauthorizationRequired ? "primary" : "secondary"} type="button"
-              disabled={busy} onClick={() => void startOAuth("chat/reauthorize")}>Reauthorize</button>
-            {chat.mode === "STREAMER" ? (
-              <button className="secondary" type="button"
-                disabled={busy} onClick={() => void startOAuth("chat/private")}>
-                Switch to private chat account
-              </button>
-            ) : <>
-              <button className="secondary" type="button"
-                disabled={busy} onClick={() => void startOAuth("chat/streamer")}>
-                Use streamer for chat
-              </button>
-              <button className="secondary" type="button"
-                disabled={busy} onClick={() => void startOAuth("chat/private")}>
-                Replace private chat account
-              </button>
-            </>}
-          </>}
-          {!confirmingChatDetach ? (
-            <button className="secondary" type="button" disabled={busy}
-              onClick={() => setConfirmingChatDetach(true)}>
-              Detach
-            </button>
-          ) : <>
-            <button className="primary" type="button" disabled={busy}
-              onClick={() => void postOverview("chat/detach", "Twitch chat account detached locally.",
-                { assignmentId: chat.assignmentId })}>
-              Confirm detach
-            </button>
-            <button className="secondary" type="button" disabled={busy}
-              onClick={() => setConfirmingChatDetach(false)}>
-              Cancel
-            </button>
-          </>}
-        </div>
-        {confirmingChatDetach && (
-          <p className="muted">
-            Local detachment removes this chat assignment without revoking your authorization at Twitch.
-            Any grant still used by your primary streamer stays intact.
+      ) : <>
+        {!chat && overview.chatNotice && overview.chatNotice.reason === "ADMIN_SHARED_REMOVED" && (
+          <p role="alert" className="form-error">
+            The administrator removed the administrator-provided chat account. Select a chat mode to resume Twitch chat.
           </p>
         )}
-      </> : <>
-        <p className="muted">No Twitch chat account is assigned to {current!.login} yet.</p>
-        {overview.twitchAvailable && (
-          <div className="form-actions">
-            <button className="primary" type="button" disabled={busy}
-              onClick={() => void startOAuth("chat/streamer")}>Use streamer for chat</button>
-            <button className="secondary" type="button" disabled={busy}
-              onClick={() => void startOAuth("chat/private")}>Authorize private chat account</button>
+
+        {confirmingShared && overview.sharedChat.available && overview.sharedChat.userId && overview.sharedChat.login && (
+          <div className="guild-block" role="region" aria-label="Confirm administrator-provided chat account">
+            <h4>{chat ? "Confirm switch to administrator-provided chat" : "Confirm administrator-provided chat account"}</h4>
+            <p>Chat mode: <strong>Administrator-provided chat</strong></p>
+            {chat && (
+              <p>Current chat sender: <strong>{chat.login}</strong> ({chat.userId})</p>
+            )}
+            <p>Verified chat sender: <strong>{overview.sharedChat.login}</strong> ({overview.sharedChat.userId})</p>
+            <p>Target channel: <strong>{current!.login}</strong> ({current!.userId})</p>
+            <p className="muted">
+              This chat account is supplied and controlled by the installation administrator. You control only
+              whether your streamer uses it.
+            </p>
+            <div className="form-actions">
+              <button className="primary" type="button" disabled={busy}
+                onClick={() => void postOverview("chat/shared",
+                  "Administrator-provided chat account selected.",
+                  { expectedUserId: overview.sharedChat.userId! })}>
+                Confirm shared chat
+              </button>
+              <button className="secondary" type="button" disabled={busy}
+                onClick={() => setConfirmingShared(false)}>
+                Cancel
+              </button>
+            </div>
           </div>
         )}
+
+        {chat ? <>
+          <div className="guild-row">
+            <div>
+              <strong>{chat.login}</strong>
+              <small>{chatModeLabel(chat.mode)} · Twitch ID {chat.userId} · Channel {chat.channelLogin}</small>
+            </div>
+            <span className={`status ${chatBadge(chat).className}`}>
+              {chatBadge(chat).label}
+            </span>
+          </div>
+
+          {chat.mode === "SHARED" ? <>
+            {chat.disabledByAdministrator && (
+              <p role="alert" className="form-error">
+                The administrator disabled the administrator-provided chat account. Chat sending is paused until the
+                administrator re-enables it, or you can switch chat modes or detach.
+              </p>
+            )}
+            {!chat.disabledByAdministrator && chat.reauthorizationRequired && (
+              <p role="alert" className="form-error">
+                The administrator-provided chat account requires administrator reauthorization. Chat sending is paused
+                until the administrator restores it, or you can switch chat modes or detach.
+              </p>
+            )}
+          </> : chat.reauthorizationRequired && (
+            <p role="alert" className="form-error">{reasonText(chat.reauthorizationReason, "chat sending")}</p>
+          )}
+
+          <dl className="integrations">
+            {chat.capabilities.map(cap => (
+              <div key={cap.id}>
+                <dt>{cap.label}<span className={`status ${cap.ready ? "connected" : chat.disabledByAdministrator ? "disabled" : "unavailable"}`}>
+                  {cap.ready ? "Ready" : chat.disabledByAdministrator ? "Disabled" : "Reauthorization required"}
+                </span></dt>
+              </div>
+            ))}
+          </dl>
+
+          <div className="form-actions">
+            {overview.twitchAvailable && <>
+              {chat.mode !== "SHARED" && (
+                <button className={chat.reauthorizationRequired ? "primary" : "secondary"} type="button"
+                  disabled={busy} onClick={() => void startOAuth("chat/reauthorize")}>Reauthorize</button>
+              )}
+              {chat.mode === "STREAMER" && (
+                <button className="secondary" type="button"
+                  disabled={busy} onClick={() => void startOAuth("chat/private")}>
+                  Switch to private chat account
+                </button>
+              )}
+              {chat.mode === "PRIVATE" && <>
+                <button className="secondary" type="button"
+                  disabled={busy} onClick={() => void startOAuth("chat/streamer")}>
+                  Use streamer for chat
+                </button>
+                <button className="secondary" type="button"
+                  disabled={busy} onClick={() => void startOAuth("chat/private")}>
+                  Replace private chat account
+                </button>
+              </>}
+              {chat.mode === "SHARED" && <>
+                <button className="secondary" type="button"
+                  disabled={busy} onClick={() => void startOAuth("chat/streamer")}>
+                  Use streamer for chat
+                </button>
+                <button className="secondary" type="button"
+                  disabled={busy} onClick={() => void startOAuth("chat/private")}>
+                  Authorize private chat account
+                </button>
+              </>}
+              {chat.mode !== "SHARED" && (
+                <button className="secondary" type="button"
+                  disabled={busy || !overview.sharedChat.available}
+                  onClick={() => {
+                    setConfirmingChatDetach(false);
+                    setConfirmingShared(true);
+                  }}>
+                  Use administrator-provided chat
+                </button>
+              )}
+            </>}
+            {!confirmingChatDetach ? (
+              <button className="secondary" type="button" disabled={busy}
+                onClick={() => {
+                  setConfirmingShared(false);
+                  setConfirmingChatDetach(true);
+                }}>
+                Detach
+              </button>
+            ) : <>
+              <button className="primary" type="button" disabled={busy}
+                onClick={() => void postOverview("chat/detach", "Twitch chat account detached locally.",
+                  { assignmentId: chat.assignmentId })}>
+                Confirm detach
+              </button>
+              <button className="secondary" type="button" disabled={busy}
+                onClick={() => setConfirmingChatDetach(false)}>
+                Cancel
+              </button>
+            </>}
+          </div>
+          {chat.mode !== "SHARED" && sharedUnavailableMessage(overview.sharedChat) && (
+            <p className="muted">{sharedUnavailableMessage(overview.sharedChat)}</p>
+          )}
+          {confirmingChatDetach && (
+            <p className="muted">
+              {chat.mode === "SHARED"
+                ? "Local detachment removes this chat assignment for your streamer without affecting the administrator-provided chat account or other integrations."
+                : "Local detachment removes this chat assignment without revoking your authorization at Twitch. Any grant still used by your primary streamer stays intact."}
+            </p>
+          )}
+        </> : <>
+          <p className="muted">No Twitch chat account is assigned to {current!.login} yet.</p>
+          {overview.twitchAvailable && (
+            <div className="form-actions">
+              <button className="primary" type="button" disabled={busy}
+                onClick={() => void startOAuth("chat/streamer")}>Use streamer for chat</button>
+              <button className="secondary" type="button" disabled={busy}
+                onClick={() => void startOAuth("chat/private")}>Authorize private chat account</button>
+              <button className="secondary" type="button"
+                disabled={busy || !overview.sharedChat.available}
+                onClick={() => setConfirmingShared(true)}>
+                Use administrator-provided chat
+              </button>
+            </div>
+          )}
+          {overview.sharedChat.available && overview.sharedChat.login ? (
+            <p className="muted">Administrator-provided chat account available: <strong>{overview.sharedChat.login}</strong>.</p>
+          ) : sharedUnavailableMessage(overview.sharedChat) && (
+            <p className="muted">{sharedUnavailableMessage(overview.sharedChat)}</p>
+          )}
+        </>}
       </>}
     </Panel>
   </>;

@@ -239,6 +239,46 @@ public class TwitchGrants {
         return id;
     }
 
+    UUID upsertInstallationGrant(VerifiedTwitchGrant verified) {
+        var now = Timestamp.from(clock.instant());
+        db.update("""
+                INSERT INTO twitch_identity (twitch_user_id, login, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (twitch_user_id) DO UPDATE
+                    SET login = EXCLUDED.login, updated_at = EXCLUDED.updated_at
+                """, verified.userId(), verified.login(), now);
+
+        UUID existing = db.query("""
+                SELECT id FROM twitch_grant
+                WHERE owner_type = 'INSTALLATION' AND twitch_user_id = ?
+                FOR UPDATE
+                """, (rs, _) -> rs.getObject(1, UUID.class), verified.userId())
+                .stream().findFirst().orElse(null);
+
+        String scopes = TwitchCapability.formatScopes(verified.scopes());
+        Timestamp expiresAt = Timestamp.from(verified.expiresAt());
+        if (existing != null) {
+            db.update("""
+                    UPDATE twitch_grant
+                    SET twitch_client_id = ?, access_token = ?, refresh_token = ?, expires_at = ?,
+                        scopes = ?, status = 'ACTIVE', status_reason = NULL, last_validated_at = ?,
+                        updated_at = ?, version = version + 1
+                    WHERE id = ?
+                    """, verified.clientId(), verified.accessToken(), verified.refreshToken(), expiresAt,
+                    scopes, now, now, existing);
+            return existing;
+        }
+        UUID id = UUID.randomUUID();
+        db.update("""
+                INSERT INTO twitch_grant
+                    (id, owner_type, account_id, twitch_user_id, twitch_client_id, access_token, refresh_token,
+                     expires_at, scopes, status, status_reason, last_validated_at, updated_at, version)
+                VALUES (?, 'INSTALLATION', NULL, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, ?, ?, 0)
+                """, id, verified.userId(), verified.clientId(), verified.accessToken(),
+                verified.refreshToken(), expiresAt, scopes, now, now);
+        return id;
+    }
+
     boolean deleteIfUnused(UUID grantId) {
         Boolean inStreamerLink = db.queryForObject(
                 "SELECT EXISTS (SELECT 1 FROM streamer_link WHERE grant_id = ?)", Boolean.class, grantId);
@@ -252,7 +292,8 @@ public class TwitchGrants {
         }
         Integer deleted = db.execute((ConnectionCallback<Integer>) connection -> {
             Savepoint savepoint = connection.setSavepoint();
-            try (var statement = connection.prepareStatement("DELETE FROM twitch_grant WHERE id = ?")) {
+            try (var statement = connection.prepareStatement(
+                    "DELETE FROM twitch_grant WHERE id = ? AND owner_type = 'ACCOUNT'")) {
                 DataSourceUtils.applyTransactionTimeout(statement, db.getDataSource());
                 statement.setObject(1, grantId);
                 int count = statement.executeUpdate();
@@ -268,6 +309,15 @@ public class TwitchGrants {
             }
         });
         if (deleted != null && deleted > 0) {
+            evictLockAfterCommit(grantId);
+            return true;
+        }
+        return false;
+    }
+
+    boolean deleteInstallationGrant(UUID grantId) {
+        int deleted = db.update("DELETE FROM twitch_grant WHERE id = ? AND owner_type = 'INSTALLATION'", grantId);
+        if (deleted > 0) {
             evictLockAfterCommit(grantId);
             return true;
         }
@@ -340,9 +390,8 @@ public class TwitchGrants {
                         TwitchCapability.formatScopes(effectiveScopes), now, now,
                         grant.id(), settings.clientId(), grant.version());
                 if (updated == 1) {
-                    if (scopesShrank && grant.accountId() != null && discordId != null) {
-                        auditGrantChange(grant.accountId(), discordId, grant.twitchUserId(),
-                                "SCOPES_CHANGED", "PARTIAL");
+                    if (scopesShrank) {
+                        auditGrantEvent(grant, discordId, "SCOPES_CHANGED", "PARTIAL");
                     }
                     var revisionState = readTwitchRevisionState();
                     if (!revisionState.enabled()) {
@@ -382,9 +431,8 @@ public class TwitchGrants {
             if (updated == 1) {
                 db.update("UPDATE twitch_identity SET login = ?, updated_at = ? WHERE twitch_user_id = ?",
                         validated.login(), ts, grant.twitchUserId());
-                if (scopesShrank && grant.accountId() != null && discordId != null) {
-                    auditGrantChange(grant.accountId(), discordId, grant.twitchUserId(),
-                            "SCOPES_CHANGED", "PARTIAL");
+                if (scopesShrank) {
+                    auditGrantEvent(grant, discordId, "SCOPES_CHANGED", "PARTIAL");
                 }
             }
         });
@@ -403,9 +451,7 @@ public class TwitchGrants {
                     WHERE id = ? AND status = 'ACTIVE' AND version = ?
                     """, reason, ts, grant.id(), grant.version());
             if (updated == 1) {
-                if (grant.accountId() != null && discordId != null) {
-                    auditGrantChange(grant.accountId(), discordId, grant.twitchUserId(), "GRANT_INVALIDATED", reason);
-                }
+                auditGrantEvent(grant, discordId, "GRANT_INVALIDATED", reason);
                 return new TokenResult.ReauthorizationRequired(reason);
             }
             return loadGrant(grant.id())
@@ -440,6 +486,19 @@ public class TwitchGrants {
         return db.query(
                 "SELECT discord_id FROM dashboard_account WHERE id = ? FOR UPDATE",
                 (rs, _) -> rs.getString(1), accountId).stream().findFirst().orElse(null);
+    }
+
+    private void auditGrantEvent(StoredGrant grant, @Nullable String discordId, String action, String outcome) {
+        if (grant.accountId() != null && discordId != null) {
+            auditGrantChange(grant.accountId(), discordId, grant.twitchUserId(), action, outcome);
+        } else if (grant.accountId() == null) {
+            Integer consumers = db.queryForObject(
+                    "SELECT COUNT(*) FROM chat_assignment WHERE mode = 'SHARED' AND grant_id = ?",
+                    Integer.class, grant.id());
+            SharedChatAudit.record(db, clock.instant(), new SharedChatAudit.Entry(
+                    SharedChatAudit.ActorType.SYSTEM, null, grant.twitchUserId(), null, grant.id(),
+                    consumers == null ? 0 : consumers, action, outcome));
+        }
     }
 
     private void auditGrantChange(UUID accountId, String discordId, String twitchUserId,

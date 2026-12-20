@@ -10,6 +10,9 @@ import com.github.lucasskywalker64.twitch.ChatAssignments;
 import com.github.lucasskywalker64.twitch.ChatAssignments.ChatAssignmentView;
 import com.github.lucasskywalker64.twitch.ChatAssignments.ChatIdentityView;
 import com.github.lucasskywalker64.twitch.ChatAssignments.ChatMode;
+import com.github.lucasskywalker64.twitch.ChatAssignments.ChatNoticeView;
+import com.github.lucasskywalker64.twitch.SharedChatAccounts;
+import com.github.lucasskywalker64.twitch.SharedChatAccounts.PublicSharedChatView;
 import com.github.lucasskywalker64.twitch.StreamerLinks;
 import com.github.lucasskywalker64.twitch.StreamerLinks.ActionOutcome;
 import com.github.lucasskywalker64.twitch.StreamerLinks.CancellationView;
@@ -55,14 +58,17 @@ class TwitchDashboardController {
     private final TwitchOAuthClient twitch;
     private final StreamerLinks streamerLinks;
     private final ChatAssignments chatAssignments;
+    private final SharedChatAccounts sharedChatAccounts;
     private final Clock clock;
 
     TwitchDashboardController(TwitchDashboardOAuth oauth, TwitchOAuthClient twitch,
-                              StreamerLinks streamerLinks, ChatAssignments chatAssignments, Clock clock) {
+                              StreamerLinks streamerLinks, ChatAssignments chatAssignments,
+                              SharedChatAccounts sharedChatAccounts, Clock clock) {
         this.oauth = oauth;
         this.twitch = twitch;
         this.streamerLinks = streamerLinks;
         this.chatAssignments = chatAssignments;
+        this.sharedChatAccounts = sharedChatAccounts;
         this.clock = clock;
     }
 
@@ -204,6 +210,11 @@ class TwitchDashboardController {
         if (currentChat == null) {
             return startError(Outcome.NO_CHAT_ASSIGNMENT);
         }
+        if (currentChat.mode() == ChatMode.SHARED) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(new ErrorBody("shared_reauth_forbidden",
+                            "Only the installation administrator can reauthorize the administrator-provided chat account."));
+        }
         boolean includeStreamer = currentChat.mode() == ChatMode.STREAMER;
         List<String> scopes = includeStreamer
                 ? TwitchCapability.combinedStreamerAndChatScopes()
@@ -213,6 +224,46 @@ class TwitchDashboardController {
         URI authorizeUrl = oauth.beginChat(settings, browser, Purpose.CHAT_REAUTHORIZE, principal.sessionId(),
                 principal.accountId(), chatIntent, scopes);
         return ResponseEntity.ok(new AuthorizeResponse(authorizeUrl.toString()));
+    }
+
+    @PostMapping("/dashboard/api/twitch/chat/shared")
+    ResponseEntity<?> selectSharedChat(@AuthenticationPrincipal Principal principal,
+                                       @RequestParam String expectedUserId,
+                                       HttpServletRequest request) {
+        if (oauth.settings() == null) {
+            return startError(Outcome.UNAVAILABLE);
+        }
+        if (streamerLinks.hasDeactivatingOrPending(principal.accountId())) {
+            return startError(Outcome.DEACTIVATING);
+        }
+        var activeStreamer = streamerLinks.currentActiveIdentity(principal.accountId());
+        if (activeStreamer == null) {
+            return startError(Outcome.NO_ACTIVE_STREAMER);
+        }
+        var currentChat = chatAssignments.currentAssignment(principal.accountId());
+        UUID previousAssignmentId = currentChat == null ? null : currentChat.assignmentId();
+        var outcome = chatAssignments.commitSharedAssignment(actor(principal), activeStreamer.bindingId(),
+                previousAssignmentId, expectedUserId);
+        if (outcome instanceof CommitOutcome.Succeeded) {
+            oauth.clearProofIf(principal.sessionId(), proof -> proof.chat() != null);
+        }
+        String browser = DashboardWeb.cookie(request, DashboardWeb.TWITCH_OAUTH_COOKIE);
+        return switch (outcome) {
+            case CommitOutcome.Succeeded _ -> ResponseEntity.ok(buildOverview(principal, browser));
+            case CommitOutcome.SettingsChanged _ -> ResponseEntity.status(HttpStatus.GONE)
+                    .body(new ErrorBody("expired", "Twitch installation settings changed. Start again."));
+            case CommitOutcome.Occupied _ -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("occupied",
+                            "That Twitch account is already linked to another dashboard account."));
+            case CommitOutcome.StaleSession _ -> ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(new ErrorBody("stale_session", "Your session expired. Sign in again."));
+            case CommitOutcome.Forbidden(var code, var message) -> ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
+            case CommitOutcome.Conflict(var code, var message) -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
+            case CommitOutcome.Unavailable(var code, var message) -> ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
+        };
     }
 
     @PostMapping("/dashboard/api/twitch/chat/detach")
@@ -239,13 +290,28 @@ class TwitchDashboardController {
         return redirect(launch.authorization());
     }
 
-    @GetMapping(path = OAuthCallbackUrls.TWITCH_PATH, params = "!test")
+    @GetMapping(path = OAuthCallbackUrls.TWITCH_PATH, params = "sharedChat")
+    ResponseEntity<?> launchSharedChat(@RequestParam String sharedChat, HttpServletResponse response) {
+        String browser = DashboardTokens.create();
+        var launch = oauth.launchSharedChat(sharedChat, browser);
+        if (launch == null) {
+            return expiredSharedChat();
+        }
+        DashboardWeb.setCookie(response, DashboardWeb.TWITCH_SHARED_COOKIE, browser,
+                TwitchDashboardOAuth.ATTEMPT_LIFETIME, secureCallback(launch.callbackUrl()));
+        return redirect(launch.authorization());
+    }
+
+    @GetMapping(path = OAuthCallbackUrls.TWITCH_PATH, params = {"!test", "!sharedChat"})
     ResponseEntity<?> callback(@RequestParam(required = false) @Nullable String state,
                                @RequestParam(required = false) @Nullable String code,
                                @RequestParam(required = false) @Nullable String error,
                                @AuthenticationPrincipal @Nullable Principal principal,
                                HttpServletRequest request, HttpServletResponse response) {
         String authorizationCode = error == null && code != null && !code.isBlank() ? code : null;
+        if (state != null && state.startsWith(TwitchDashboardOAuth.SHARED_STATE_PREFIX)) {
+            return sharedChatCallback(state, authorizationCode, request, response);
+        }
         if (state != null && state.startsWith(TwitchDashboardOAuth.TEST_STATE_PREFIX)) {
             return testCallback(state, authorizationCode, request, response);
         }
@@ -314,7 +380,7 @@ class TwitchDashboardController {
                         previousAssignmentId, proof.proposed(), proof.revision());
             }
             case REAUTHORIZE, CHAT_REAUTHORIZE -> throw new IllegalStateException("Unexpected staged reauthorize proof");
-            case ADMIN_TEST -> throw new IllegalStateException("Unexpected admin test proof");
+            case ADMIN_TEST, ADMIN_SHARED -> throw new IllegalStateException("Unexpected admin proof");
         };
         return switch (outcome) {
             case CommitOutcome.Succeeded _ -> ResponseEntity.ok(buildOverview(principal, browser));
@@ -381,12 +447,15 @@ class TwitchDashboardController {
     private TwitchView buildOverview(Principal principal, @Nullable String browser) {
         var overview = streamerLinks.overview(actor(principal));
         var chat = chatAssignments.overview(principal.accountId());
+        var sharedChat = sharedChatAccounts.publicOverview();
+        var chatNotice = chat == null && overview.current() != null && "ACTIVE".equals(overview.current().state())
+                ? chatAssignments.latestRemovalNotice(principal.accountId()) : null;
         var proof = oauth.proof(principal.sessionId(), browser);
         boolean hasPendingConfirmation = proof != null
                 && proof.accountId().equals(principal.accountId())
                 && oauth.settings(proof.revision()) != null;
         return new TwitchView(overview.twitchAvailable(), overview.current(), overview.pending(),
-                chat, hasPendingConfirmation, overview.lastCancellation());
+                chat, sharedChat, chatNotice, hasPendingConfirmation, overview.lastCancellation());
     }
 
     private ResponseEntity<Void> completeAccountCallback(Attempt attempt, Principal principal,
@@ -427,7 +496,7 @@ class TwitchDashboardController {
                         ? TwitchCapability.streamerAndChatCapabilities()
                         : TwitchCapability.chatCapabilities();
             }
-            case ADMIN_TEST -> List.of();
+            case ADMIN_TEST, ADMIN_SHARED -> List.of();
         };
     }
 
@@ -593,7 +662,7 @@ class TwitchDashboardController {
                          CommitOutcome.Occupied _ -> twitchOutcome(Outcome.EXPIRED);
                 };
             }
-            case ADMIN_TEST -> throw new IllegalStateException("Unexpected admin test callback");
+            case ADMIN_TEST, ADMIN_SHARED -> throw new IllegalStateException("Unexpected admin callback");
         };
     }
 
@@ -638,9 +707,27 @@ class TwitchDashboardController {
                 .body("Return to the private console to see the Twitch authorization test result.");
     }
 
+    private ResponseEntity<String> sharedChatCallback(String state, @Nullable String code, HttpServletRequest request,
+                                                      HttpServletResponse response) {
+        var callback = oauth.finishSharedChat(state,
+                DashboardWeb.cookie(request, DashboardWeb.TWITCH_SHARED_COOKIE), code, sharedChatAccounts);
+        if (callback == null) {
+            return expiredSharedChat();
+        }
+        DashboardWeb.setCookie(response, DashboardWeb.TWITCH_SHARED_COOKIE, "", Duration.ZERO,
+                secureCallback(callback));
+        return ResponseEntity.ok().contentType(MediaType.TEXT_PLAIN)
+                .body("Return to the private console to confirm or review the administrator-provided Twitch chat authorization.");
+    }
+
     private static ResponseEntity<String> expiredTest() {
         return ResponseEntity.status(HttpStatus.GONE).contentType(MediaType.TEXT_PLAIN)
                 .body("This Twitch authorization test expired. Start a new test from the private console.");
+    }
+
+    private static ResponseEntity<String> expiredSharedChat() {
+        return ResponseEntity.status(HttpStatus.GONE).contentType(MediaType.TEXT_PLAIN)
+                .body("This administrator-provided Twitch chat authorization expired. Start again from the private console.");
     }
 
     private static @Nullable Outcome authorityFailureOutcome(LinkAuthority check) {
@@ -720,6 +807,7 @@ class TwitchDashboardController {
 
     record TwitchView(boolean twitchAvailable, @Nullable LinkView current,
                       @Nullable LinkView pending, @Nullable ChatAssignmentView chat,
+                      PublicSharedChatView sharedChat, @Nullable ChatNoticeView chatNotice,
                       boolean hasPendingConfirmation, @Nullable CancellationView lastCancellation) {
     }
 

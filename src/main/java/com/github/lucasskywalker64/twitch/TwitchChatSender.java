@@ -162,14 +162,15 @@ public class TwitchChatSender {
             return new TargetResolution.Failed(new SendResult.StaleAssignment("STREAMER_BINDING_CHANGED"));
         }
         var assignment = db.query("""
-                SELECT assignment_id, streamer_binding_id, twitch_user_id, grant_id
+                SELECT assignment_id, streamer_binding_id, mode, twitch_user_id, grant_id
                 FROM chat_assignment
                 WHERE account_id = ?
                 """, (rs, _) -> new ActiveChat(
                 rs.getObject(1, UUID.class),
                 rs.getObject(2, UUID.class),
-                rs.getString(3),
-                rs.getObject(4, UUID.class)), accountId).stream().findFirst().orElse(null);
+                ChatAssignments.ChatMode.valueOf(rs.getString(3)),
+                rs.getString(4),
+                rs.getObject(5, UUID.class)), accountId).stream().findFirst().orElse(null);
         if (assignment == null) {
             return expectedAssignmentId != null
                     ? new TargetResolution.Failed(new SendResult.StaleAssignment("CHAT_ASSIGNMENT_CHANGED"))
@@ -180,6 +181,27 @@ public class TwitchChatSender {
         }
         if (expectedAssignmentId != null && !assignment.assignmentId().equals(expectedAssignmentId)) {
             return new TargetResolution.Failed(new SendResult.StaleAssignment("CHAT_ASSIGNMENT_CHANGED"));
+        }
+        if (assignment.mode() == ChatAssignments.ChatMode.SHARED) {
+            var shared = db.query("""
+                    SELECT enabled, twitch_user_id, grant_id
+                    FROM shared_chat_account
+                    WHERE id = 1
+                    """, (rs, _) -> new SharedAccountState(
+                    rs.getBoolean(1), rs.getString(2), rs.getObject(3, UUID.class)))
+                    .stream().findFirst().orElse(null);
+            if (shared == null) {
+                return expectedAssignmentId != null
+                        ? new TargetResolution.Failed(new SendResult.StaleAssignment("CHAT_ASSIGNMENT_CHANGED"))
+                        : new TargetResolution.Failed(new SendResult.Paused("SHARED_CHAT_DISABLED"));
+            }
+            if (!shared.enabled()) {
+                return new TargetResolution.Failed(new SendResult.Paused("SHARED_CHAT_DISABLED"));
+            }
+            if (!shared.twitchUserId().equals(assignment.senderUserId())
+                    || !shared.grantId().equals(assignment.grantId())) {
+                return new TargetResolution.Failed(new SendResult.StaleAssignment("CHAT_ASSIGNMENT_CHANGED"));
+            }
         }
         return new TargetResolution.Ready(new SendTarget(
                 streamer.bindingId(), assignment.assignmentId(),
@@ -233,7 +255,11 @@ public class TwitchChatSender {
     private record ActiveStreamer(UUID bindingId, String twitchUserId) {
     }
 
-    private record ActiveChat(UUID assignmentId, UUID streamerBindingId, String senderUserId, UUID grantId) {
+    private record ActiveChat(UUID assignmentId, UUID streamerBindingId, ChatAssignments.ChatMode mode,
+                              String senderUserId, UUID grantId) {
+    }
+
+    private record SharedAccountState(boolean enabled, String twitchUserId, UUID grantId) {
     }
 
     private record SendTarget(UUID streamerBindingId, UUID assignmentId,
