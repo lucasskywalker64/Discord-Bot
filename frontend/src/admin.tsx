@@ -292,12 +292,12 @@ function Settings({ configuration, save, csrf }: {
         submit={form => save("configuration/twitch", twitchUpdate(form))}>
         {errors => <TwitchFields value={configuration.twitch} errors={errors} />}
       </SaveForm>
-      {configuration.twitch.enabled && <>
+      {configuration.twitch.enabled &&
         <ProviderAuthorizationTest provider="Twitch" path="twitch-authorization-test"
           csrf={csrf} revision={configuration.twitch.oauthRevision}
-          unavailableMessage="Save enabled Twitch settings with the dashboard callback URL before testing." />
-        <SharedChatSection csrf={csrf} revision={configuration.twitch.oauthRevision} />
-      </>}
+          unavailableMessage="Save enabled Twitch settings with the dashboard callback URL before testing." />}
+      <SharedChatSection csrf={csrf} revision={configuration.twitch.oauthRevision}
+        twitchEnabled={configuration.twitch.enabled} />
     </Panel>
     <Panel title="Attachment storage" description={storageGuide}>
       <SaveForm label="Save storage settings" showSaved requireChanges

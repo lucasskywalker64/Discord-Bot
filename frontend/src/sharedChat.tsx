@@ -72,7 +72,11 @@ function statusBadge(overview: AdminSharedChatOverview): { label: string; classN
   return { label: "Enabled", className: "connected" };
 }
 
-export function SharedChatSection({ csrf, revision }: { csrf: string; revision: number }) {
+export function SharedChatSection({ csrf, revision, twitchEnabled }: {
+  csrf: string;
+  revision: number;
+  twitchEnabled: boolean;
+}) {
   const [data, setData] = useState<SharedChatResponse>();
   const [launchUrl, setLaunchUrl] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -104,7 +108,7 @@ export function SharedChatSection({ csrf, revision }: { csrf: string; revision: 
       active = false;
       window.clearTimeout(timer);
     };
-  }, [busy, revision]);
+  }, [busy, revision, twitchEnabled]);
 
   async function startFlow(action: "provision" | "replace" | "reauthorize") {
     setBusy(true);
@@ -194,6 +198,7 @@ export function SharedChatSection({ csrf, revision }: { csrf: string; revision: 
   }
 
   if (!data) {
+    if (!twitchEnabled) return null;
     return <div className="guild-block">
       <h3>Administrator-provided chat account</h3>
       {error ? <p role="alert" className="form-error">{error}</p>
@@ -202,6 +207,9 @@ export function SharedChatSection({ csrf, revision }: { csrf: string; revision: 
   }
 
   const { overview, flow } = data;
+  if (!overview.twitchAvailable && !overview.configured) {
+    return null;
+  }
   const badge = statusBadge(overview);
   const staged = flow.status === "STAGED" && flow.confirmation && flow.proposedUserId && flow.proposedLogin;
 
@@ -221,10 +229,24 @@ export function SharedChatSection({ csrf, revision }: { csrf: string; revision: 
       <p role="status" className="saved">Administrator-provided chat account authorization refreshed.</p>
     )}
     {flow.status === "REJECTED" && (
-      <p role="alert" className="form-error">{flowErrorText(flow.errorCode)}</p>
+      <div role="alert" className="form-error">
+        <p>{flowErrorText(flow.errorCode)}</p>
+        <div className="form-actions">
+          <button className="secondary" type="button" disabled={busy} onClick={() => void discardFlow()}>
+            Dismiss
+          </button>
+        </div>
+      </div>
     )}
     {flow.status === "EXPIRED" && (
-      <p role="alert" className="form-error">The shared chat authorization attempt expired. Start again.</p>
+      <div role="alert" className="form-error">
+        <p>The shared chat authorization attempt expired. Start again.</p>
+        <div className="form-actions">
+          <button className="secondary" type="button" disabled={busy} onClick={() => void discardFlow()}>
+            Dismiss
+          </button>
+        </div>
+      </div>
     )}
 
     {staged && <div className="guild-block" role="region" aria-label="Confirm administrator-provided chat account">
@@ -292,10 +314,10 @@ export function SharedChatSection({ csrf, revision }: { csrf: string; revision: 
 
       <div className="form-actions">
         <button className={overview.reauthorizationRequired ? "primary" : "secondary"} type="button"
-          disabled={busy || Boolean(staged)} onClick={() => void startFlow("reauthorize")}>
+          disabled={busy || Boolean(staged) || !overview.twitchAvailable} onClick={() => void startFlow("reauthorize")}>
           Reauthorize
         </button>
-        <button className="secondary" type="button" disabled={busy || Boolean(staged)}
+        <button className="secondary" type="button" disabled={busy || Boolean(staged) || !overview.twitchAvailable}
           onClick={() => void startFlow("replace")}>
           Replace account
         </button>
@@ -306,7 +328,7 @@ export function SharedChatSection({ csrf, revision }: { csrf: string; revision: 
           </button>
         ) : (
           <button className="secondary" type="button"
-            disabled={busy || Boolean(staged) || overview.reauthorizationRequired}
+            disabled={busy || Boolean(staged) || overview.reauthorizationRequired || !overview.twitchAvailable}
             onClick={() => void runAction("enable", "Administrator-provided chat account enabled.")}>
             Enable
           </button>
@@ -328,7 +350,10 @@ export function SharedChatSection({ csrf, revision }: { csrf: string; revision: 
         </>}
       </div>
 
-      {!overview.enabled && overview.reauthorizationRequired && (
+      {!overview.twitchAvailable && (
+        <p className="muted">Enable Twitch settings above to reauthorize, replace, or enable this account.</p>
+      )}
+      {overview.twitchAvailable && !overview.enabled && overview.reauthorizationRequired && (
         <p className="muted">Reauthorize or replace this account before re-enabling it.</p>
       )}
       {confirmingRemove && (

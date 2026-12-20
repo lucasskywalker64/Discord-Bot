@@ -90,7 +90,8 @@ public class ChatAssignments implements StreamerLifecycleHook {
                     SELECT action, outcome, occurred_at
                     FROM twitch_audit
                     WHERE account_id = ?
-                      AND action IN ('CHAT_ASSIGN', 'CHAT_SWITCH', 'CHAT_DETACH', 'CHAT_CLEAR')
+                      AND action IN ('LINK', 'REPLACE', 'DETACH', 'ACTIVATE',
+                                     'CHAT_ASSIGN', 'CHAT_SWITCH', 'CHAT_DETACH', 'CHAT_CLEAR')
                     ORDER BY id DESC
                     LIMIT 1
                     """, (rs, _) -> new AuditRow(
@@ -374,21 +375,19 @@ public class ChatAssignments implements StreamerLifecycleHook {
             String discordId = db.query(
                     "SELECT discord_id FROM dashboard_account WHERE id = ? FOR UPDATE",
                     (rs, _) -> rs.getString(1), binding.accountId()).stream().findFirst().orElse(null);
-            var existing = db.query("""
-                    SELECT c.assignment_id, c.account_id, c.streamer_binding_id, c.mode,
-                           c.twitch_user_id, i.login, c.grant_id
-                    FROM chat_assignment c
-                    JOIN twitch_identity i ON i.twitch_user_id = c.twitch_user_id
-                    WHERE c.streamer_binding_id = ?
-                    FOR UPDATE OF c
-                    """, (rs, _) -> new StoredAssignment(
-                    rs.getObject(1, UUID.class),
-                    rs.getObject(2, UUID.class),
-                    rs.getObject(3, UUID.class),
-                    ChatMode.valueOf(rs.getString(4)),
-                    rs.getString(5),
-                    rs.getString(6),
-                    rs.getObject(7, UUID.class)), binding.bindingId()).stream().findFirst().orElse(null);
+            // Lock single table first before joining twitch_identity to avoid READ COMMITTED EPQ join-drop
+            // if SharedChatAccounts.replace updates twitch_user_id in place concurrently.
+            UUID lockedId = db.query("""
+                    SELECT assignment_id
+                    FROM chat_assignment
+                    WHERE streamer_binding_id = ?
+                    FOR UPDATE
+                    """, (rs, _) -> rs.getObject(1, UUID.class), binding.bindingId())
+                    .stream().findFirst().orElse(null);
+            if (lockedId == null) {
+                return null;
+            }
+            var existing = loadStoredAssignmentById(lockedId);
             if (existing == null) {
                 return null;
             }
@@ -467,12 +466,20 @@ public class ChatAssignments implements StreamerLifecycleHook {
                         grantHealthy && !disabledByAdmin && cap.isSatisfiedBy(row.scopes())))
                 .toList();
         boolean reauthRequired = !grantHealthy || !chatScopeReady;
+        String exposedReason = row.mode() == ChatMode.SHARED ? null : effectiveReason;
         return new ChatAssignmentView(row.assignmentId(), row.streamerBindingId(), row.mode().name(),
                 row.senderUserId(), row.senderLogin(), row.channelUserId(), row.channelLogin(),
-                disabledByAdmin, reauthRequired, effectiveReason, capabilities);
+                disabledByAdmin, reauthRequired, exposedReason, capabilities);
     }
 
     private SharedChatAccounts.@Nullable DetailRow lockSharedAccountForShare() {
+        // Lock shared_chat_account alone before joining twitch_identity/twitch_grant to avoid EPQ join-drop.
+        Boolean present = db.query(
+                "SELECT TRUE FROM shared_chat_account WHERE id = 1 FOR SHARE",
+                (rs, _) -> rs.getBoolean(1)).stream().findFirst().orElse(null);
+        if (!Boolean.TRUE.equals(present)) {
+            return null;
+        }
         return db.query("""
                 SELECT s.twitch_user_id, i.login, s.grant_id, s.enabled,
                        g.twitch_client_id, g.scopes, g.status, g.status_reason
@@ -480,7 +487,6 @@ public class ChatAssignments implements StreamerLifecycleHook {
                 JOIN twitch_identity i ON i.twitch_user_id = s.twitch_user_id
                 JOIN twitch_grant g ON g.id = s.grant_id
                 WHERE s.id = 1
-                FOR SHARE OF s
                 """, (rs, _) -> new SharedChatAccounts.DetailRow(
                 rs.getString(1),
                 rs.getString(2),
@@ -514,13 +520,20 @@ public class ChatAssignments implements StreamerLifecycleHook {
     }
 
     private @Nullable StoredAssignment lockAssignment(UUID accountId) {
+        // Lock chat_assignment alone before joining twitch_identity to avoid EPQ join-drop on admin replace.
+        UUID lockedId = db.query(
+                "SELECT assignment_id FROM chat_assignment WHERE account_id = ? FOR UPDATE",
+                (rs, _) -> rs.getObject(1, UUID.class), accountId).stream().findFirst().orElse(null);
+        return lockedId == null ? null : loadStoredAssignmentById(lockedId);
+    }
+
+    private @Nullable StoredAssignment loadStoredAssignmentById(UUID assignmentId) {
         return db.query("""
                 SELECT c.assignment_id, c.account_id, c.streamer_binding_id, c.mode,
                        c.twitch_user_id, i.login, c.grant_id
                 FROM chat_assignment c
                 JOIN twitch_identity i ON i.twitch_user_id = c.twitch_user_id
-                WHERE c.account_id = ?
-                FOR UPDATE OF c
+                WHERE c.assignment_id = ?
                 """, (rs, _) -> new StoredAssignment(
                 rs.getObject(1, UUID.class),
                 rs.getObject(2, UUID.class),
@@ -528,7 +541,7 @@ public class ChatAssignments implements StreamerLifecycleHook {
                 ChatMode.valueOf(rs.getString(4)),
                 rs.getString(5),
                 rs.getString(6),
-                rs.getObject(7, UUID.class)), accountId).stream().findFirst().orElse(null);
+                rs.getObject(7, UUID.class)), assignmentId).stream().findFirst().orElse(null);
     }
 
     private boolean matchesTwitchRevision(long expectedRevision) {

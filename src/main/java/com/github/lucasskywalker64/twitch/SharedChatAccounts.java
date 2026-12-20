@@ -91,7 +91,7 @@ public class SharedChatAccounts {
     }
 
     public AdminOutcome provision(String adminUsername, VerifiedTwitchGrant verified, long expectedRevision) {
-        return Objects.requireNonNull(writeTx.execute(_ -> {
+        return Objects.requireNonNull(writeTx.execute(txStatus -> {
             if (!matchesTwitchRevision(expectedRevision)) {
                 return new AdminOutcome.SettingsChanged();
             }
@@ -105,10 +105,16 @@ public class SharedChatAccounts {
             }
             UUID grantId = grants.upsertInstallationGrant(verified);
             var now = Timestamp.from(clock.instant());
-            db.update("""
+            int inserted = db.update("""
                     INSERT INTO shared_chat_account (id, twitch_user_id, grant_id, enabled, updated_at)
                     VALUES (1, ?, ?, TRUE, ?)
+                    ON CONFLICT (id) DO NOTHING
                     """, verified.userId(), grantId, now);
+            if (inserted == 0) {
+                txStatus.setRollbackOnly();
+                return new AdminOutcome.Conflict("ALREADY_CONFIGURED",
+                        "An administrator-provided chat account is already configured. Use Replace or Reauthorize.");
+            }
             SharedChatAudit.record(db, clock.instant(), new SharedChatAudit.Entry(
                     SharedChatAudit.ActorType.ADMIN, adminUsername, verified.userId(), null, grantId,
                     0, "PROVISION", "COMPLETE"));
@@ -176,23 +182,7 @@ public class SharedChatAccounts {
 
             UUID newGrantId = grants.upsertInstallationGrant(verified);
             var now = Timestamp.from(clock.instant());
-            List<ConsumerRow> consumers = db.query("""
-                    SELECT c.assignment_id, c.account_id, a.discord_id, c.streamer_binding_id,
-                           c.twitch_user_id, i.login, c.grant_id
-                    FROM chat_assignment c
-                    JOIN dashboard_account a ON a.id = c.account_id
-                    JOIN twitch_identity i ON i.twitch_user_id = c.twitch_user_id
-                    WHERE c.mode = 'SHARED'
-                    ORDER BY c.account_id ASC
-                    FOR UPDATE OF c
-                    """, (rs, _) -> new ConsumerRow(
-                    rs.getObject(1, UUID.class),
-                    rs.getObject(2, UUID.class),
-                    rs.getString(3),
-                    rs.getObject(4, UUID.class),
-                    rs.getString(5),
-                    rs.getString(6),
-                    rs.getObject(7, UUID.class)));
+            List<ConsumerRow> consumers = lockSharedConsumers();
 
             db.update("""
                     UPDATE shared_chat_account
@@ -278,23 +268,7 @@ public class SharedChatAccounts {
                 return new RemoveResult(new AdminOutcome.Conflict("CHANGED",
                         "The administrator-provided chat account changed. Reload and try again."), List.of());
             }
-            List<ConsumerRow> consumers = db.query("""
-                    SELECT c.assignment_id, c.account_id, a.discord_id, c.streamer_binding_id,
-                           c.twitch_user_id, i.login, c.grant_id
-                    FROM chat_assignment c
-                    JOIN dashboard_account a ON a.id = c.account_id
-                    JOIN twitch_identity i ON i.twitch_user_id = c.twitch_user_id
-                    WHERE c.mode = 'SHARED'
-                    ORDER BY c.account_id ASC
-                    FOR UPDATE OF c
-                    """, (rs, _) -> new ConsumerRow(
-                    rs.getObject(1, UUID.class),
-                    rs.getObject(2, UUID.class),
-                    rs.getString(3),
-                    rs.getObject(4, UUID.class),
-                    rs.getString(5),
-                    rs.getString(6),
-                    rs.getObject(7, UUID.class)));
+            List<ConsumerRow> consumers = lockSharedConsumers();
 
             var now = clock.instant();
             List<ChatBinding> cleared = new ArrayList<>(consumers.size());
@@ -320,6 +294,52 @@ public class SharedChatAccounts {
             notifyCleared(binding);
         }
         return result.outcome();
+    }
+
+    static Health evaluateHealth(DetailRow row, @Nullable String currentClientId) {
+        boolean clientMismatch = currentClientId != null && !Objects.equals(row.grantClientId(), currentClientId);
+        TwitchGrants.Status effectiveStatus = clientMismatch
+                ? TwitchGrants.Status.REAUTHORIZATION_REQUIRED : row.grantStatus();
+        String effectiveReason = clientMismatch ? "CLIENT_CHANGED" : row.grantStatusReason();
+        boolean grantHealthy = effectiveStatus == TwitchGrants.Status.ACTIVE;
+        List<CapabilityView> capabilities = TwitchCapability.chatCapabilities().stream()
+                .map(cap -> new CapabilityView(cap.name(), cap.label(),
+                        grantHealthy && cap.isSatisfiedBy(row.scopes())))
+                .toList();
+        boolean reauthRequired = !grantHealthy || capabilities.stream().anyMatch(cap -> !cap.ready());
+        if (reauthRequired && effectiveReason == null) {
+            effectiveReason = "MISSING_SCOPES";
+        }
+        return new Health(reauthRequired, effectiveReason, capabilities);
+    }
+
+    private List<ConsumerRow> lockSharedConsumers() {
+        List<UUID> lockedIds = db.query("""
+                SELECT assignment_id
+                FROM chat_assignment
+                WHERE mode = 'SHARED'
+                ORDER BY account_id ASC
+                FOR UPDATE
+                """, (rs, _) -> rs.getObject(1, UUID.class));
+        if (lockedIds.isEmpty()) {
+            return List.of();
+        }
+        return db.query("""
+                SELECT c.assignment_id, c.account_id, a.discord_id, c.streamer_binding_id,
+                       c.twitch_user_id, i.login, c.grant_id
+                FROM chat_assignment c
+                JOIN dashboard_account a ON a.id = c.account_id
+                JOIN twitch_identity i ON i.twitch_user_id = c.twitch_user_id
+                WHERE c.mode = 'SHARED'
+                ORDER BY c.account_id ASC
+                """, (rs, _) -> new ConsumerRow(
+                rs.getObject(1, UUID.class),
+                rs.getObject(2, UUID.class),
+                rs.getString(3),
+                rs.getObject(4, UUID.class),
+                rs.getString(5),
+                rs.getString(6),
+                rs.getObject(7, UUID.class)));
     }
 
     private void notifyTransitions(List<HookTransition> transitions) {
@@ -404,23 +424,6 @@ public class SharedChatAccounts {
                 FOR SHARE
                 """, (rs, _) -> new TwitchConfigState(rs.getBoolean(1), rs.getString(2)))
                 .stream().findFirst().orElse(new TwitchConfigState(false, null));
-    }
-
-    static Health evaluateHealth(DetailRow row, @Nullable String currentClientId) {
-        boolean clientMismatch = currentClientId != null && !Objects.equals(row.grantClientId(), currentClientId);
-        TwitchGrants.Status effectiveStatus = clientMismatch
-                ? TwitchGrants.Status.REAUTHORIZATION_REQUIRED : row.grantStatus();
-        String effectiveReason = clientMismatch ? "CLIENT_CHANGED" : row.grantStatusReason();
-        boolean grantHealthy = effectiveStatus == TwitchGrants.Status.ACTIVE;
-        List<CapabilityView> capabilities = TwitchCapability.chatCapabilities().stream()
-                .map(cap -> new CapabilityView(cap.name(), cap.label(),
-                        grantHealthy && cap.isSatisfiedBy(row.scopes())))
-                .toList();
-        boolean reauthRequired = !grantHealthy || capabilities.stream().anyMatch(cap -> !cap.ready());
-        if (reauthRequired && effectiveReason == null) {
-            effectiveReason = "MISSING_SCOPES";
-        }
-        return new Health(reauthRequired, effectiveReason, capabilities);
     }
 
     public sealed interface AdminOutcome {

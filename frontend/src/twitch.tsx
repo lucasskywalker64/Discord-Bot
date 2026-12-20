@@ -676,7 +676,11 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
               <button className="primary" type="button" disabled={busy}
                 onClick={() => void postOverview("chat/shared",
                   "Administrator-provided chat account selected.",
-                  { expectedUserId: overview.sharedChat.userId! })}>
+                  {
+                    expectedUserId: overview.sharedChat.userId!,
+                    expectedStreamerBindingId: current!.bindingId,
+                    ...(chat ? { expectedPreviousAssignmentId: chat.assignmentId } : {}),
+                  })}>
                 Confirm shared chat
               </button>
               <button className="secondary" type="button" disabled={busy}

@@ -112,26 +112,14 @@ class AdminSharedChatController {
     ResponseEntity<?> disable(@RequestBody TargetRequest body,
                               @AuthenticationPrincipal LocalAdministrator.AdminPrincipal principal,
                               HttpServletRequest request) {
-        if (body == null || body.expectedUserId() == null || body.expectedUserId().isBlank()) {
-            return error(HttpStatus.BAD_REQUEST, "invalid_request", "Expected shared chat Twitch user ID is required.");
-        }
-        var outcome = sharedChatAccounts.setEnabled(principal.username(), false, body.expectedUserId());
-        var session = request.getSession(false);
-        var flow = session == null ? null : (AdminSharedFlow) session.getAttribute(FLOW_ATTRIBUTE);
-        return mapOutcome(outcome, flow);
+        return toggleEnabled(body, principal, request, false);
     }
 
     @PostMapping("/enable")
     ResponseEntity<?> enable(@RequestBody TargetRequest body,
                              @AuthenticationPrincipal LocalAdministrator.AdminPrincipal principal,
                              HttpServletRequest request) {
-        if (body == null || body.expectedUserId() == null || body.expectedUserId().isBlank()) {
-            return error(HttpStatus.BAD_REQUEST, "invalid_request", "Expected shared chat Twitch user ID is required.");
-        }
-        var outcome = sharedChatAccounts.setEnabled(principal.username(), true, body.expectedUserId());
-        var session = request.getSession(false);
-        var flow = session == null ? null : (AdminSharedFlow) session.getAttribute(FLOW_ATTRIBUTE);
-        return mapOutcome(outcome, flow);
+        return toggleEnabled(body, principal, request, true);
     }
 
     @PostMapping("/remove")
@@ -143,18 +131,55 @@ class AdminSharedChatController {
         }
         var outcome = sharedChatAccounts.remove(principal.username(), body.expectedUserId());
         if (outcome instanceof AdminOutcome.Succeeded) {
-            var session = request.getSession(false);
-            if (session != null) {
-                var flow = (AdminSharedFlow) session.getAttribute(FLOW_ATTRIBUTE);
-                oauth.discardSharedChat(flow);
-                session.removeAttribute(FLOW_ATTRIBUTE);
-            }
+            clearSessionFlow(request.getSession(false));
             return ResponseEntity.ok(new SharedChatResponse(
                     sharedChatAccounts.adminOverview(), SharedFlowView.idle(), null));
         }
         var session = request.getSession(false);
         var flow = session == null ? null : (AdminSharedFlow) session.getAttribute(FLOW_ATTRIBUTE);
         return mapOutcome(outcome, flow);
+    }
+
+    @ExceptionHandler(TwitchDashboardOAuth.UnavailableSettings.class)
+    ResponseEntity<ErrorBody> unavailableSettings() {
+        return error(HttpStatus.CONFLICT, "unavailable_settings",
+                "Save enabled Twitch settings with the dashboard callback URL first.");
+    }
+
+    @ExceptionHandler(TwitchDashboardOAuth.AttemptsFull.class)
+    ResponseEntity<ErrorBody> attemptsFull() {
+        return error(HttpStatus.SERVICE_UNAVAILABLE, "attempts_full",
+                "Too many authorization attempts are active. Try again.");
+    }
+
+    private ResponseEntity<?> toggleEnabled(@Nullable TargetRequest body,
+                                            LocalAdministrator.AdminPrincipal principal,
+                                            HttpServletRequest request, boolean enabled) {
+        if (body == null || body.expectedUserId() == null || body.expectedUserId().isBlank()) {
+            return error(HttpStatus.BAD_REQUEST, "invalid_request", "Expected shared chat Twitch user ID is required.");
+        }
+        var outcome = sharedChatAccounts.setEnabled(principal.username(), enabled, body.expectedUserId());
+        var session = request.getSession(false);
+        var flow = session == null ? null : (AdminSharedFlow) session.getAttribute(FLOW_ATTRIBUTE);
+        if (outcome instanceof AdminOutcome.Succeeded && flow != null) {
+            var status = oauth.sharedChatFlowView(flow).status();
+            if (status == TwitchDashboardOAuth.SharedFlowStatus.SUCCEEDED
+                    || status == TwitchDashboardOAuth.SharedFlowStatus.REJECTED
+                    || status == TwitchDashboardOAuth.SharedFlowStatus.EXPIRED) {
+                clearSessionFlow(session);
+                flow = null;
+            }
+        }
+        return mapOutcome(outcome, flow);
+    }
+
+    private void clearSessionFlow(@Nullable HttpSession session) {
+        if (session == null) {
+            return;
+        }
+        var flow = (AdminSharedFlow) session.getAttribute(FLOW_ATTRIBUTE);
+        oauth.discardSharedChat(flow);
+        session.removeAttribute(FLOW_ATTRIBUTE);
     }
 
     private ResponseEntity<?> startFlow(HttpSession session, LocalAdministrator.AdminPrincipal principal,
@@ -191,18 +216,6 @@ class AdminSharedChatController {
 
     private static ResponseEntity<ErrorBody> error(HttpStatus status, String code, String message) {
         return ResponseEntity.status(status).body(new ErrorBody(code, message));
-    }
-
-    @ExceptionHandler(TwitchDashboardOAuth.UnavailableSettings.class)
-    ResponseEntity<ErrorBody> unavailableSettings() {
-        return error(HttpStatus.CONFLICT, "unavailable_settings",
-                "Save enabled Twitch settings with the dashboard callback URL first.");
-    }
-
-    @ExceptionHandler(TwitchDashboardOAuth.AttemptsFull.class)
-    ResponseEntity<ErrorBody> attemptsFull() {
-        return error(HttpStatus.SERVICE_UNAVAILABLE, "attempts_full",
-                "Too many authorization attempts are active. Try again.");
     }
 
     record ConfirmRequest(@Nullable String confirmation) {

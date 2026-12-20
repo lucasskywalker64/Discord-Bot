@@ -8,6 +8,7 @@ import com.github.lucasskywalker64.twitch.ChatLifecycleHook;
 import com.github.lucasskywalker64.twitch.TwitchCapability;
 import com.github.lucasskywalker64.twitch.TwitchChatSender;
 import com.github.lucasskywalker64.twitch.TwitchChatSender.SendResult;
+import com.github.lucasskywalker64.twitch.TwitchGrants;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
 import org.apache.catalina.connector.Connector;
@@ -136,7 +137,7 @@ class AdminSharedChatHttpTest {
             assertFalse(beforeView.path("sharedChat").path("configured").asBoolean());
             assertFalse(beforeView.path("sharedChat").path("available").asBoolean());
             var selectBefore = userA.postForm(app.publicUri("/dashboard/api/twitch/chat/shared"),
-                    Map.of("expectedUserId", "9001"));
+                    Map.of("expectedUserId", "9001", "expectedStreamerBindingId", bindingA.toString()));
             assertEquals(409, selectBefore.statusCode());
             assertEquals("shared_not_configured", JSON.readTree(selectBefore.body()).path("code").asText());
 
@@ -171,9 +172,9 @@ class AdminSharedChatHttpTest {
                     Integer.class));
 
             // User A and User B select the administrator-provided chat account; User C (whose streamer IS 9001) also can.
-            UUID assignmentA = selectSharedChat(app, userA, "9001");
-            UUID assignmentB = selectSharedChat(app, userB, "9001");
-            UUID assignmentC = selectSharedChat(app, userC, "9001");
+            UUID assignmentA = selectSharedChat(app, userA, bindingA, null, "9001");
+            UUID assignmentB = selectSharedChat(app, userB, bindingB, null, "9001");
+            UUID assignmentC = selectSharedChat(app, userC, bindingC, null, "9001");
 
             // Public overview never exposes tokens, grant IDs, admin username, or consumer count.
             var publicRawA = userA.get(app.publicUri("/dashboard/api/twitch")).body();
@@ -216,12 +217,19 @@ class AdminSharedChatHttpTest {
             assertEquals("9001", sentC.senderUserId());
             assertEquals("9001", sentC.channelUserId());
 
-            // Channel-specific 403 rejection affects only channel 5001 and leaves channel 5002 healthy.
+            // Channel-specific 403 and 200 is_sent=false rejections affect only channel 5001 and leave channel 5002 healthy.
             providers.twitchChatHandler = req -> req.body().contains("\"broadcaster_id\":\"5001\"")
                     ? new ChatResponse(403, "{\"message\":\"Sender is banned in channel\"}") : null;
             var rejectedA = assertInstanceOf(SendResult.Rejected.class,
                     sender.sendForBinding(accountA, bindingA, assignmentA, "Blocked in A"));
             assertEquals("FORBIDDEN", rejectedA.code());
+            providers.twitchChatHandler = req -> req.body().contains("\"broadcaster_id\":\"5001\"")
+                    ? new ChatResponse(200,
+                            "{\"data\":[{\"message_id\":\"\",\"is_sent\":false,\"drop_reason\":{\"code\":\"msg_rejected\",\"message\":\"Channel blocked message\"}}]}")
+                    : null;
+            var droppedA = assertInstanceOf(SendResult.Rejected.class,
+                    sender.sendForBinding(accountA, bindingA, assignmentA, "Dropped in A"));
+            assertEquals("msg_rejected", droppedA.code());
             providers.twitchChatHandler = null;
             assertInstanceOf(SendResult.Sent.class,
                     sender.sendForBinding(accountB, bindingB, assignmentB, "Still works in B"));
@@ -276,17 +284,22 @@ class AdminSharedChatHttpTest {
 
             // Provision shared chat and assign User A + User B.
             provisionSharedChat(app, admin, "code-shared-9001");
-            linkAndConfirm(app, userA, "code-streamer-5001");
-            linkAndConfirm(app, userB, "code-streamer-5002");
+            UUID bindingA = linkAndConfirm(app, userA, "code-streamer-5001");
+            UUID bindingB = linkAndConfirm(app, userB, "code-streamer-5002");
 
-            // Selecting with wrong expectedUserId is rejected (guards against admin replace race).
+            // Selecting with wrong expectedUserId or stale streamerBindingId is rejected.
             var wrongExpected = userA.postForm(app.publicUri("/dashboard/api/twitch/chat/shared"),
-                    Map.of("expectedUserId", "9999"));
+                    Map.of("expectedUserId", "9999", "expectedStreamerBindingId", bindingA.toString()));
             assertEquals(409, wrongExpected.statusCode());
             assertEquals("shared_changed", JSON.readTree(wrongExpected.body()).path("code").asText());
 
-            UUID assignmentA = selectSharedChat(app, userA, "9001");
-            UUID assignmentB = selectSharedChat(app, userB, "9001");
+            var wrongStreamer = userA.postForm(app.publicUri("/dashboard/api/twitch/chat/shared"),
+                    Map.of("expectedUserId", "9001", "expectedStreamerBindingId", UUID.randomUUID().toString()));
+            assertEquals(409, wrongStreamer.statusCode());
+            assertEquals("streamer_changed", JSON.readTree(wrongStreamer.body()).path("code").asText());
+
+            UUID assignmentA = selectSharedChat(app, userA, bindingA, null, "9001");
+            UUID assignmentB = selectSharedChat(app, userB, bindingB, null, "9001");
 
             // Public user cannot invoke chat/reauthorize on an administrator-provided chat assignment.
             var reauthShared = userA.postForm(app.publicUri("/dashboard/api/twitch/chat/reauthorize"), Map.of());
@@ -336,11 +349,11 @@ class AdminSharedChatHttpTest {
 
             UUID bindingA = linkAndConfirm(app, userA, "code-streamer-5001");
             UUID bindingB = linkAndConfirm(app, userB, "code-streamer-5002");
-            linkAndConfirm(app, userC, "code-streamer-5003");
+            UUID bindingC = linkAndConfirm(app, userC, "code-streamer-5003");
 
             provisionSharedChat(app, admin, "code-shared-9001");
-            UUID oldAssignmentA = selectSharedChat(app, userA, "9001");
-            UUID oldAssignmentB = selectSharedChat(app, userB, "9001");
+            UUID oldAssignmentA = selectSharedChat(app, userA, bindingA, null, "9001");
+            UUID oldAssignmentB = selectSharedChat(app, userB, bindingB, null, "9001");
 
             // Soft disable pauses sending and blocks new selections while retaining the local grant.
             var disabled = admin.postJson(app.adminUri("/admin/api/twitch/shared-chat/disable"),
@@ -354,7 +367,7 @@ class AdminSharedChatHttpTest {
             assertTrue(JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body())
                     .path("chat").path("disabledByAdministrator").asBoolean());
             var selectDisabled = userC.postForm(app.publicUri("/dashboard/api/twitch/chat/shared"),
-                    Map.of("expectedUserId", "9001"));
+                    Map.of("expectedUserId", "9001", "expectedStreamerBindingId", bindingC.toString()));
             assertEquals(409, selectDisabled.statusCode());
             assertEquals("shared_disabled", JSON.readTree(selectDisabled.body()).path("code").asText());
 
@@ -445,8 +458,8 @@ class AdminSharedChatHttpTest {
             UUID bindingB = linkAndConfirm(app, userB, "code-streamer-5002");
 
             provisionSharedChat(app, admin, "code-shared-9001");
-            UUID assignmentA = selectSharedChat(app, userA, "9001");
-            UUID assignmentB = selectSharedChat(app, userB, "9001");
+            UUID assignmentA = selectSharedChat(app, userA, bindingA, null, "9001");
+            UUID assignmentB = selectSharedChat(app, userB, bindingB, null, "9001");
 
             // Provider revokes the shared token and rejects refresh permanently.
             providers.twitchChatHandler = req -> "Bearer access-shared-v1".equals(req.authorization())
@@ -461,10 +474,11 @@ class AdminSharedChatHttpTest {
             assertInstanceOf(SendResult.ReauthorizationRequired.class,
                     sender.sendForBinding(accountB, bindingB, assignmentB, "Also paused"));
 
-            // Both consumers and admin see reauthorizationRequired without leaking tokens.
+            // Both consumers and admin see reauthorizationRequired without leaking tokens or internal reason.
             var viewA = userA.get(app.publicUri("/dashboard/api/twitch")).body();
             assertFalse(viewA.contains("access-shared-v1"));
             assertTrue(JSON.readTree(viewA).path("chat").path("reauthorizationRequired").asBoolean());
+            assertTrue(JSON.readTree(viewA).path("chat").path("reauthorizationReason").isNull());
             assertTrue(JSON.readTree(userB.get(app.publicUri("/dashboard/api/twitch")).body())
                     .path("chat").path("reauthorizationRequired").asBoolean());
             assertEquals(1, db.queryForObject(
@@ -550,8 +564,8 @@ class AdminSharedChatHttpTest {
             UUID bindingB = linkAndConfirm(app, userB, "code-streamer-5002");
 
             provisionSharedChat(app, admin, "code-shared-9001");
-            UUID assignmentA = selectSharedChat(app, userA, "9001");
-            UUID assignmentB = selectSharedChat(app, userB, "9001");
+            UUID assignmentA = selectSharedChat(app, userA, bindingA, null, "9001");
+            UUID assignmentB = selectSharedChat(app, userB, bindingB, null, "9001");
 
             // Concurrent sends from two accounts trigger exactly one single-flight refresh and rotate once.
             var startLatch = new CountDownLatch(1);
@@ -605,6 +619,109 @@ class AdminSharedChatHttpTest {
         }
     }
 
+    @Test
+    void oauthBridgeInvalidationScheduledDisabledValidationPendingProofClearAndConcurrentProvision() throws Exception {
+        providers.registerTwitchCode("code-streamer-5001", "access-5001", "refresh-5001", 14400,
+                TWITCH_CLIENT_ID, "5001", "streamer_one", STREAMER_SCOPES);
+        providers.registerTwitchCode("code-private-6001", "access-6001", "refresh-6001", 14400,
+                TWITCH_CLIENT_ID, "6001", "private_bot", CHAT_SCOPES);
+        providers.registerTwitchCode("code-shared-9001", "access-shared-9001", "refresh-shared-9001", 14400,
+                TWITCH_CLIENT_ID, "9001", "shared_bot", CHAT_SCOPES);
+        providers.registerTwitchCode("code-shared-9002", "access-shared-9002", "refresh-shared-9002", 14400,
+                TWITCH_CLIENT_ID, "9002", "shared_bot_two", CHAT_SCOPES);
+
+        try (var app = startApp(20)) {
+            var admin1 = configureInstallation(app);
+            var admin2 = signInAdmin(app);
+            var userA = signIn(app, "101");
+            var grants = app.context.getBean(TwitchGrants.class);
+            var db = app.context.getBean(JdbcTemplate.class);
+
+            // 1. Admin OAuth flow expires after 5 minutes.
+            var expiring = completeAdminSharedOAuth(app, admin1, "provision", "code-shared-9001");
+            assertEquals("STAGED", expiring.path("flow").path("status").asText());
+            String expiredToken = expiring.path("flow").path("confirmation").asText();
+            clock.advance(Duration.ofMinutes(6));
+            assertEquals("EXPIRED", JSON.readTree(admin1.get(app.adminUri("/admin/api/twitch/shared-chat")).body())
+                    .path("flow").path("status").asText());
+            assertEquals(410, admin1.postJson(app.adminUri("/admin/api/twitch/shared-chat/confirm"),
+                    Map.of("confirmation", expiredToken)).statusCode());
+
+            // 2. Concurrent PROVISION confirmations from two admin sessions yield one 200 and one 409 (never 500).
+            var staged1 = completeAdminSharedOAuth(app, admin1, "provision", "code-shared-9001");
+            var staged2 = completeAdminSharedOAuth(app, admin2, "provision", "code-shared-9002");
+            assertEquals("STAGED", staged1.path("flow").path("status").asText());
+            assertEquals("STAGED", staged2.path("flow").path("status").asText());
+            var c1 = admin1.postJson(app.adminUri("/admin/api/twitch/shared-chat/confirm"),
+                    Map.of("confirmation", staged1.path("flow").path("confirmation").asText()));
+            var c2 = admin2.postJson(app.adminUri("/admin/api/twitch/shared-chat/confirm"),
+                    Map.of("confirmation", staged2.path("flow").path("confirmation").asText()));
+            assertEquals(200, c1.statusCode(), c1::body);
+            assertEquals(409, c2.statusCode(), c2::body);
+            assertEquals("already_configured", JSON.readTree(c2.body()).path("code").asText());
+            assertEquals(1, db.queryForObject(
+                    "SELECT COUNT(*) FROM twitch_grant WHERE owner_type = 'INSTALLATION'", Integer.class));
+
+            // 3. Selecting SHARED clears any stale pending public chat OAuth confirmation proof.
+            UUID bindingA = linkAndConfirm(app, userA, "code-streamer-5001");
+            var privateStart = userA.postForm(app.publicUri("/dashboard/api/twitch/chat/private"), Map.of());
+            assertEquals(200, privateStart.statusCode(), privateStart::body);
+            String privateAuth = JSON.readTree(privateStart.body()).path("authorizeUrl").asText();
+            assertTrue(location(userA.get(app.publicUri(twitchCallback(privateAuth, "code-private-6001"))))
+                    .contains("twitch=confirm"));
+            assertTrue(JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body())
+                    .path("hasPendingConfirmation").asBoolean());
+
+            selectSharedChat(app, userA, bindingA, null, "9001");
+            assertFalse(JSON.readTree(userA.get(app.publicUri("/dashboard/api/twitch")).body())
+                    .path("hasPendingConfirmation").asBoolean());
+            assertEquals(410, userA.get(app.publicUri("/dashboard/api/twitch/pending-confirmation")).statusCode());
+
+            // 4. Scheduled validation continues checking a disabled shared chat grant and audits SYSTEM invalidation.
+            assertEquals(200, admin1.postJson(app.adminUri("/admin/api/twitch/shared-chat/disable"),
+                    Map.of("expectedUserId", "9001")).statusCode());
+            providers.updateTwitchValidation("access-shared-9001", TWITCH_CLIENT_ID, "9001", "shared_bot",
+                    CHAT_SCOPES, 0, 401);
+            providers.registerTwitchRefresh("refresh-shared-9001", "", "", 0,
+                    TWITCH_CLIENT_ID, "9001", "shared_bot", CHAT_SCOPES, 400);
+            grants.validateActiveGrants();
+
+            var adminAfterVal = JSON.readTree(admin1.get(app.adminUri("/admin/api/twitch/shared-chat")).body());
+            assertTrue(adminAfterVal.path("overview").path("reauthorizationRequired").asBoolean());
+            assertEquals(1, db.queryForObject(
+                    "SELECT COUNT(*) FROM shared_chat_audit WHERE actor_type = 'SYSTEM' AND action = 'GRANT_INVALIDATED'",
+                    Integer.class));
+
+            // 5. Updating Twitch OAuth settings invalidates any pending admin shared-chat flow.
+            var pendingReplace = admin1.postJson(app.adminUri("/admin/api/twitch/shared-chat/replace"), Map.of());
+            assertEquals(200, pendingReplace.statusCode(), pendingReplace::body);
+            String launchUrl = JSON.readTree(pendingReplace.body()).path("launchUrl").asText();
+            assertEquals(200, admin1.postJson(app.adminUri("/admin/api/configuration/twitch"), Map.of(
+                    "enabled", true,
+                    "clientId", TWITCH_CLIENT_ID,
+                    "clientSecret", Map.of("action", "REPLACE", "value", "rotated-twitch-secret"))).statusCode());
+            assertEquals(410, new Client().get(URI.create(launchUrl)).statusCode());
+            assertEquals("EXPIRED", JSON.readTree(admin1.get(app.adminUri("/admin/api/twitch/shared-chat")).body())
+                    .path("flow").path("status").asText());
+
+            // 6. Admin logout invalidates a pending admin shared-chat flow.
+            var beforeLogout = admin2.postJson(app.adminUri("/admin/api/twitch/shared-chat/replace"), Map.of());
+            assertEquals(200, beforeLogout.statusCode(), beforeLogout::body);
+            String logoutLaunch = JSON.readTree(beforeLogout.body()).path("launchUrl").asText();
+            assertEquals(204, admin2.postForm(app.adminUri("/admin/api/logout"), Map.of()).statusCode());
+            assertEquals(410, new Client().get(URI.create(logoutLaunch)).statusCode());
+        }
+    }
+
+    private Client signInAdmin(RunningApp app) throws Exception {
+        var admin = new Client();
+        admin.csrf = JSON.readTree(admin.get(app.adminUri("/admin/api/session")).body()).path("csrfToken").asText();
+        assertEquals(204, admin.postForm(app.adminUri("/admin/api/login"),
+                Map.of("username", "admin", "password", PASSWORD)).statusCode());
+        admin.csrf = JSON.readTree(admin.get(app.adminUri("/admin/api/session")).body()).path("csrfToken").asText();
+        return admin;
+    }
+
     private void provisionSharedChat(RunningApp app, Client admin, String code) throws Exception {
         var staged = completeAdminSharedOAuth(app, admin, "provision", code);
         assertEquals("STAGED", staged.path("flow").path("status").asText(), staged::toString);
@@ -630,9 +747,15 @@ class AdminSharedChatHttpTest {
         return JSON.readTree(status.body());
     }
 
-    private UUID selectSharedChat(RunningApp app, Client user, String expectedUserId) throws Exception {
-        var res = user.postForm(app.publicUri("/dashboard/api/twitch/chat/shared"),
-                Map.of("expectedUserId", expectedUserId));
+    private UUID selectSharedChat(RunningApp app, Client user, UUID streamerBindingId,
+                                  UUID previousAssignmentId, String expectedUserId) throws Exception {
+        var params = new java.util.LinkedHashMap<String, String>();
+        params.put("expectedUserId", expectedUserId);
+        params.put("expectedStreamerBindingId", streamerBindingId.toString());
+        if (previousAssignmentId != null) {
+            params.put("expectedPreviousAssignmentId", previousAssignmentId.toString());
+        }
+        var res = user.postForm(app.publicUri("/dashboard/api/twitch/chat/shared"), params);
         assertEquals(200, res.statusCode(), res::body);
         return UUID.fromString(JSON.readTree(res.body()).path("chat").path("assignmentId").asText());
     }

@@ -229,6 +229,8 @@ class TwitchDashboardController {
     @PostMapping("/dashboard/api/twitch/chat/shared")
     ResponseEntity<?> selectSharedChat(@AuthenticationPrincipal Principal principal,
                                        @RequestParam String expectedUserId,
+                                       @RequestParam UUID expectedStreamerBindingId,
+                                       @RequestParam(required = false) @Nullable UUID expectedPreviousAssignmentId,
                                        HttpServletRequest request) {
         if (oauth.settings() == null) {
             return startError(Outcome.UNAVAILABLE);
@@ -240,30 +242,12 @@ class TwitchDashboardController {
         if (activeStreamer == null) {
             return startError(Outcome.NO_ACTIVE_STREAMER);
         }
-        var currentChat = chatAssignments.currentAssignment(principal.accountId());
-        UUID previousAssignmentId = currentChat == null ? null : currentChat.assignmentId();
-        var outcome = chatAssignments.commitSharedAssignment(actor(principal), activeStreamer.bindingId(),
-                previousAssignmentId, expectedUserId);
+        var outcome = chatAssignments.commitSharedAssignment(actor(principal), expectedStreamerBindingId,
+                expectedPreviousAssignmentId, expectedUserId);
         if (outcome instanceof CommitOutcome.Succeeded) {
             oauth.clearProofIf(principal.sessionId(), proof -> proof.chat() != null);
         }
-        String browser = DashboardWeb.cookie(request, DashboardWeb.TWITCH_OAUTH_COOKIE);
-        return switch (outcome) {
-            case CommitOutcome.Succeeded _ -> ResponseEntity.ok(buildOverview(principal, browser));
-            case CommitOutcome.SettingsChanged _ -> ResponseEntity.status(HttpStatus.GONE)
-                    .body(new ErrorBody("expired", "Twitch installation settings changed. Start again."));
-            case CommitOutcome.Occupied _ -> ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(new ErrorBody("occupied",
-                            "That Twitch account is already linked to another dashboard account."));
-            case CommitOutcome.StaleSession _ -> ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                    .body(new ErrorBody("stale_session", "Your session expired. Sign in again."));
-            case CommitOutcome.Forbidden(var code, var message) -> ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
-            case CommitOutcome.Conflict(var code, var message) -> ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
-            case CommitOutcome.Unavailable(var code, var message) -> ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
-        };
+        return respondCommitOutcome(principal, DashboardWeb.cookie(request, DashboardWeb.TWITCH_OAUTH_COOKIE), outcome);
     }
 
     @PostMapping("/dashboard/api/twitch/chat/detach")
@@ -382,22 +366,7 @@ class TwitchDashboardController {
             case REAUTHORIZE, CHAT_REAUTHORIZE -> throw new IllegalStateException("Unexpected staged reauthorize proof");
             case ADMIN_TEST, ADMIN_SHARED -> throw new IllegalStateException("Unexpected admin proof");
         };
-        return switch (outcome) {
-            case CommitOutcome.Succeeded _ -> ResponseEntity.ok(buildOverview(principal, browser));
-            case CommitOutcome.SettingsChanged _ -> ResponseEntity.status(HttpStatus.GONE)
-                    .body(new ErrorBody("expired", "Twitch installation settings changed. Start again."));
-            case CommitOutcome.Occupied _ -> ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(new ErrorBody("occupied",
-                            "That Twitch account is already linked to another dashboard account."));
-            case CommitOutcome.StaleSession _ -> ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                    .body(new ErrorBody("stale_session", "Your session expired. Sign in again."));
-            case CommitOutcome.Forbidden(var code, var message) -> ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
-            case CommitOutcome.Conflict(var code, var message) -> ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
-            case CommitOutcome.Unavailable(var code, var message) -> ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
-        };
+        return respondCommitOutcome(principal, browser, outcome);
     }
 
     @PostMapping("/dashboard/api/twitch/discard")
@@ -680,6 +649,26 @@ class TwitchDashboardController {
                 TwitchDashboardOAuth.ATTEMPT_LIFETIME, secureCallback(callbackUrl));
         oauth.stage(attempt, current, verified);
         return twitchOutcome(Outcome.CONFIRM);
+    }
+
+    private ResponseEntity<?> respondCommitOutcome(Principal principal, @Nullable String browser,
+                                                   CommitOutcome outcome) {
+        return switch (outcome) {
+            case CommitOutcome.Succeeded _ -> ResponseEntity.ok(buildOverview(principal, browser));
+            case CommitOutcome.SettingsChanged _ -> ResponseEntity.status(HttpStatus.GONE)
+                    .body(new ErrorBody("expired", "Twitch installation settings changed. Start again."));
+            case CommitOutcome.Occupied _ -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody("occupied",
+                            "That Twitch account is already linked to another dashboard account."));
+            case CommitOutcome.StaleSession _ -> ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(new ErrorBody("stale_session", "Your session expired. Sign in again."));
+            case CommitOutcome.Forbidden(var code, var message) -> ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
+            case CommitOutcome.Conflict(var code, var message) -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
+            case CommitOutcome.Unavailable(var code, var message) -> ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(new ErrorBody(code.toLowerCase(Locale.ROOT), message));
+        };
     }
 
     private ResponseEntity<?> respondAction(Principal principal, HttpServletRequest request,

@@ -294,9 +294,15 @@ public class TwitchDashboardOAuth {
                     markSharedRejected(flow, "SAME_IDENTITY");
                     return settings.callbackUrl();
                 }
-                stageSharedGrant(flow, verified, completedAt.plus(ATTEMPT_LIFETIME));
+                if (!stageSharedGrant(flow, verified, completedAt.plus(ATTEMPT_LIFETIME))) {
+                    return null;
+                }
             }
-            case PROVISION -> stageSharedGrant(flow, verified, completedAt.plus(ATTEMPT_LIFETIME));
+            case PROVISION -> {
+                if (!stageSharedGrant(flow, verified, completedAt.plus(ATTEMPT_LIFETIME))) {
+                    return null;
+                }
+            }
         }
         return settings.callbackUrl();
     }
@@ -307,8 +313,17 @@ public class TwitchDashboardOAuth {
         }
         var now = clock.instant();
         boolean sessionValid = flow.sessionIsCurrent.test(flow);
-        if (!sessionValid || settings(flow.revision) == null) {
+        if (!sessionValid) {
             clearFlowState(flow);
+            return new SharedFlowView(SharedFlowStatus.EXPIRED, flow.action.name(), null, null, null, null, List.of());
+        }
+        if (flow.status == SharedFlowStatus.SUCCEEDED || flow.status == SharedFlowStatus.REJECTED
+                || flow.status == SharedFlowStatus.EXPIRED || flow.status == SharedFlowStatus.IDLE) {
+            return new SharedFlowView(flow.status, flow.action.name(), flow.errorCode, null, null, null, List.of());
+        }
+        if (settings(flow.revision) == null) {
+            clearFlowState(flow);
+            flow.status = SharedFlowStatus.EXPIRED;
             return new SharedFlowView(SharedFlowStatus.EXPIRED, flow.action.name(), null, null, null, null, List.of());
         }
         if (flow.status == SharedFlowStatus.PENDING && !now.isBefore(flow.expiresAt)) {
@@ -357,41 +372,6 @@ public class TwitchDashboardOAuth {
         flow.status = SharedFlowStatus.IDLE;
         sharedLaunches.values().removeIf(candidate -> candidate == flow);
         adminSharedAttempts.values().removeIf(attempt -> attempt.intent().sharedFlow() == flow);
-    }
-
-    private synchronized boolean isSharedPendingActive(AdminSharedFlow flow, Instant now) {
-        return flow.status == SharedFlowStatus.PENDING && now.isBefore(flow.expiresAt)
-                && flow.sessionIsCurrent.test(flow);
-    }
-
-    private synchronized void markSharedRejected(AdminSharedFlow flow, String errorCode) {
-        if (flow.status == SharedFlowStatus.PENDING) {
-            flow.status = SharedFlowStatus.REJECTED;
-            flow.errorCode = errorCode;
-        }
-    }
-
-    private synchronized void markSharedSucceeded(AdminSharedFlow flow) {
-        if (flow.status == SharedFlowStatus.PENDING) {
-            flow.status = SharedFlowStatus.SUCCEEDED;
-            flow.errorCode = null;
-        }
-    }
-
-    private synchronized void stageSharedGrant(AdminSharedFlow flow, VerifiedTwitchGrant grant, Instant stagedExpiry) {
-        if (flow.status == SharedFlowStatus.PENDING) {
-            flow.status = SharedFlowStatus.STAGED;
-            flow.errorCode = null;
-            flow.confirmation = DashboardTokens.create();
-            flow.stagedGrant = grant;
-            flow.stagedExpiresAt = stagedExpiry;
-        }
-    }
-
-    private static void clearFlowState(AdminSharedFlow flow) {
-        flow.confirmation = null;
-        flow.stagedGrant = null;
-        flow.stagedExpiresAt = null;
     }
 
     synchronized void stage(Attempt attempt, @Nullable IdentityView current,
@@ -446,6 +426,44 @@ public class TwitchDashboardOAuth {
         if (existing != null && predicate.test(existing)) {
             proofs.remove(sessionId);
         }
+    }
+
+    private synchronized boolean isSharedPendingActive(AdminSharedFlow flow, Instant now) {
+        return flow.status == SharedFlowStatus.PENDING && now.isBefore(flow.expiresAt)
+                && flow.sessionIsCurrent.test(flow);
+    }
+
+    private synchronized void markSharedRejected(AdminSharedFlow flow, String errorCode) {
+        if (flow.status == SharedFlowStatus.PENDING) {
+            flow.status = SharedFlowStatus.REJECTED;
+            flow.errorCode = errorCode;
+        }
+    }
+
+    private synchronized void markSharedSucceeded(AdminSharedFlow flow) {
+        if (flow.status == SharedFlowStatus.PENDING) {
+            flow.status = SharedFlowStatus.SUCCEEDED;
+            flow.errorCode = null;
+        }
+    }
+
+    private synchronized boolean stageSharedGrant(AdminSharedFlow flow, VerifiedTwitchGrant grant,
+                                                  Instant stagedExpiry) {
+        if (flow.status != SharedFlowStatus.PENDING || !flow.sessionIsCurrent.test(flow)) {
+            return false;
+        }
+        flow.status = SharedFlowStatus.STAGED;
+        flow.errorCode = null;
+        flow.confirmation = DashboardTokens.create();
+        flow.stagedGrant = grant;
+        flow.stagedExpiresAt = stagedExpiry;
+        return true;
+    }
+
+    private static void clearFlowState(AdminSharedFlow flow) {
+        flow.confirmation = null;
+        flow.stagedGrant = null;
+        flow.stagedExpiresAt = null;
     }
 
     private synchronized URI registerAttempt(TwitchOAuthSettings settings, String browser, Intent intent,

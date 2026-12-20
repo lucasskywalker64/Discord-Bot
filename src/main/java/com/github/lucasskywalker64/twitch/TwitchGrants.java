@@ -200,46 +200,14 @@ public class TwitchGrants {
     }
 
     UUID upsertAccountGrant(UUID accountId, VerifiedTwitchGrant verified) {
-        var now = Timestamp.from(clock.instant());
-        db.update("""
-                INSERT INTO twitch_identity (twitch_user_id, login, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT (twitch_user_id) DO UPDATE
-                    SET login = EXCLUDED.login, updated_at = EXCLUDED.updated_at
-                """, verified.userId(), verified.login(), now);
-
-        UUID existing = db.query("""
-                SELECT id FROM twitch_grant
-                WHERE owner_type = 'ACCOUNT' AND account_id = ? AND twitch_user_id = ?
-                FOR UPDATE
-                """, (rs, _) -> rs.getObject(1, UUID.class), accountId, verified.userId())
-                .stream().findFirst().orElse(null);
-
-        String scopes = TwitchCapability.formatScopes(verified.scopes());
-        Timestamp expiresAt = Timestamp.from(verified.expiresAt());
-        if (existing != null) {
-            db.update("""
-                    UPDATE twitch_grant
-                    SET twitch_client_id = ?, access_token = ?, refresh_token = ?, expires_at = ?,
-                        scopes = ?, status = 'ACTIVE', status_reason = NULL, last_validated_at = ?,
-                        updated_at = ?, version = version + 1
-                    WHERE id = ?
-                    """, verified.clientId(), verified.accessToken(), verified.refreshToken(), expiresAt,
-                    scopes, now, now, existing);
-            return existing;
-        }
-        UUID id = UUID.randomUUID();
-        db.update("""
-                INSERT INTO twitch_grant
-                    (id, owner_type, account_id, twitch_user_id, twitch_client_id, access_token, refresh_token,
-                     expires_at, scopes, status, status_reason, last_validated_at, updated_at, version)
-                VALUES (?, 'ACCOUNT', ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, ?, ?, 0)
-                """, id, accountId, verified.userId(), verified.clientId(), verified.accessToken(),
-                verified.refreshToken(), expiresAt, scopes, now, now);
-        return id;
+        return upsertGrant(accountId, verified);
     }
 
     UUID upsertInstallationGrant(VerifiedTwitchGrant verified) {
+        return upsertGrant(null, verified);
+    }
+
+    private UUID upsertGrant(@Nullable UUID accountId, VerifiedTwitchGrant verified) {
         var now = Timestamp.from(clock.instant());
         db.update("""
                 INSERT INTO twitch_identity (twitch_user_id, login, updated_at)
@@ -248,12 +216,19 @@ public class TwitchGrants {
                     SET login = EXCLUDED.login, updated_at = EXCLUDED.updated_at
                 """, verified.userId(), verified.login(), now);
 
-        UUID existing = db.query("""
-                SELECT id FROM twitch_grant
-                WHERE owner_type = 'INSTALLATION' AND twitch_user_id = ?
-                FOR UPDATE
-                """, (rs, _) -> rs.getObject(1, UUID.class), verified.userId())
-                .stream().findFirst().orElse(null);
+        UUID existing = accountId != null
+                ? db.query("""
+                        SELECT id FROM twitch_grant
+                        WHERE owner_type = 'ACCOUNT' AND account_id = ? AND twitch_user_id = ?
+                        FOR UPDATE
+                        """, (rs, _) -> rs.getObject(1, UUID.class), accountId, verified.userId())
+                        .stream().findFirst().orElse(null)
+                : db.query("""
+                        SELECT id FROM twitch_grant
+                        WHERE owner_type = 'INSTALLATION' AND twitch_user_id = ?
+                        FOR UPDATE
+                        """, (rs, _) -> rs.getObject(1, UUID.class), verified.userId())
+                        .stream().findFirst().orElse(null);
 
         String scopes = TwitchCapability.formatScopes(verified.scopes());
         Timestamp expiresAt = Timestamp.from(verified.expiresAt());
@@ -269,12 +244,13 @@ public class TwitchGrants {
             return existing;
         }
         UUID id = UUID.randomUUID();
+        String ownerType = accountId != null ? "ACCOUNT" : "INSTALLATION";
         db.update("""
                 INSERT INTO twitch_grant
                     (id, owner_type, account_id, twitch_user_id, twitch_client_id, access_token, refresh_token,
                      expires_at, scopes, status, status_reason, last_validated_at, updated_at, version)
-                VALUES (?, 'INSTALLATION', NULL, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, ?, ?, 0)
-                """, id, verified.userId(), verified.clientId(), verified.accessToken(),
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, ?, ?, 0)
+                """, id, ownerType, accountId, verified.userId(), verified.clientId(), verified.accessToken(),
                 verified.refreshToken(), expiresAt, scopes, now, now);
         return id;
     }
@@ -380,6 +356,7 @@ public class TwitchGrants {
             var now = Timestamp.from(clock.instant());
             TokenResult outcome = writeTx.execute(_ -> {
                 String discordId = lockAccountDiscordId(grant.accountId());
+                var revisionState = readTwitchRevisionState();
                 int updated = db.update("""
                         UPDATE twitch_grant
                         SET access_token = ?, refresh_token = ?, expires_at = ?, scopes = ?,
@@ -393,7 +370,6 @@ public class TwitchGrants {
                     if (scopesShrank) {
                         auditGrantEvent(grant, discordId, "SCOPES_CHANGED", "PARTIAL");
                     }
-                    var revisionState = readTwitchRevisionState();
                     if (!revisionState.enabled()) {
                         return new TokenResult.Paused("TWITCH_DISABLED");
                     }
