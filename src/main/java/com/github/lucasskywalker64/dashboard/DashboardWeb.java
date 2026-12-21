@@ -40,6 +40,7 @@ class DashboardWeb implements WebMvcConfigurer {
     static final String TEST_COOKIE = "DISCORD_BOT_DISCORD_TEST";
     static final String TWITCH_OAUTH_COOKIE = "DISCORD_BOT_TWITCH_OAUTH";
     static final String TWITCH_TEST_COOKIE = "DISCORD_BOT_TWITCH_TEST";
+    static final String TWITCH_SHARED_COOKIE = "DISCORD_BOT_TWITCH_SHARED";
 
     @Override
     public void addViewControllers(ViewControllerRegistry registry) {

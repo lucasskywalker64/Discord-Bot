@@ -15,6 +15,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Timestamp;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -75,6 +76,34 @@ public class ChatAssignments implements StreamerLifecycleHook {
                 rs.getString(5),
                 rs.getString(6),
                 rs.getString(7)), accountId).stream().findFirst().orElse(null));
+    }
+
+    public @Nullable ChatNoticeView latestRemovalNotice(UUID accountId) {
+        return readTx.execute(_ -> {
+            Boolean hasAssignment = db.queryForObject(
+                    "SELECT EXISTS (SELECT 1 FROM chat_assignment WHERE account_id = ?)",
+                    Boolean.class, accountId);
+            if (Boolean.TRUE.equals(hasAssignment)) {
+                return null;
+            }
+            var latest = db.query("""
+                    SELECT action, outcome, occurred_at
+                    FROM twitch_audit
+                    WHERE account_id = ?
+                      AND action IN ('LINK', 'REPLACE', 'DETACH', 'ACTIVATE',
+                                     'CHAT_ASSIGN', 'CHAT_SWITCH', 'CHAT_DETACH', 'CHAT_CLEAR')
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """, (rs, _) -> new AuditRow(
+                    rs.getString(1), rs.getString(2), rs.getTimestamp(3).toInstant()), accountId)
+                    .stream().findFirst().orElse(null);
+            if (latest == null) {
+                return null;
+            }
+            return "CHAT_CLEAR".equals(latest.action()) && "ADMIN_SHARED_REMOVED".equals(latest.outcome())
+                    ? new ChatNoticeView(latest.outcome(), latest.occurredAt())
+                    : null;
+        });
     }
 
     public boolean usesSharedGrantWithStreamer(UUID accountId) {
@@ -181,6 +210,96 @@ public class ChatAssignments implements StreamerLifecycleHook {
         return result.outcome();
     }
 
+    public CommitOutcome commitSharedAssignment(TwitchActor actor, UUID expectedStreamerBindingId,
+                                                @Nullable UUID expectedPreviousAssignmentId,
+                                                String expectedSharedUserId) {
+        var result = Objects.requireNonNull(writeTx.execute(_ -> {
+            if (!lockActiveSession(actor)) {
+                return new CommitResult(new CommitOutcome.StaleSession(), null, null);
+            }
+            var config = readTwitchConfigForShare();
+            if (!config.enabled() || config.clientId() == null) {
+                return new CommitResult(new CommitOutcome.Unavailable("TWITCH_DISABLED",
+                        "Twitch is currently disabled in this installation."), null, null);
+            }
+            Boolean transitioning = db.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM streamer_link
+                        WHERE account_id = ? AND state IN ('DEACTIVATING', 'PENDING_ACTIVATION', 'ACTIVATING')
+                    )
+                    """, Boolean.class, actor.accountId());
+            if (Boolean.TRUE.equals(transitioning)) {
+                return new CommitResult(new CommitOutcome.Conflict("STREAMER_TRANSITIONING",
+                        "Wait for the primary Twitch streamer transition to finish before changing chat."),
+                        null, null);
+            }
+            var activeStreamer = lockActiveStreamer(actor.accountId());
+            if (activeStreamer == null || !activeStreamer.bindingId().equals(expectedStreamerBindingId)) {
+                return new CommitResult(new CommitOutcome.Conflict("STREAMER_CHANGED",
+                        "Your active primary Twitch streamer changed. Reload and try again."), null, null);
+            }
+            var shared = lockSharedAccountForShare();
+            if (shared == null) {
+                return new CommitResult(new CommitOutcome.Conflict("SHARED_NOT_CONFIGURED",
+                        "No administrator-provided chat account is configured."), null, null);
+            }
+            if (!shared.enabled()) {
+                return new CommitResult(new CommitOutcome.Conflict("SHARED_DISABLED",
+                        "The administrator-provided chat account is currently disabled."), null, null);
+            }
+            var health = SharedChatAccounts.evaluateHealth(shared, config.clientId());
+            if (health.reauthRequired()) {
+                return new CommitResult(new CommitOutcome.Conflict("SHARED_REAUTH_REQUIRED",
+                        "The administrator-provided chat account requires administrator reauthorization."),
+                        null, null);
+            }
+            if (!shared.userId().equals(expectedSharedUserId)) {
+                return new CommitResult(new CommitOutcome.Conflict("SHARED_CHANGED",
+                        "The administrator-provided chat account changed. Reload and confirm again."), null, null);
+            }
+            var existing = lockAssignment(actor.accountId());
+            boolean previousMatches = expectedPreviousAssignmentId == null
+                    ? existing == null
+                    : (existing != null && existing.assignmentId().equals(expectedPreviousAssignmentId));
+            if (!previousMatches) {
+                return new CommitResult(new CommitOutcome.Conflict("CHAT_CHANGED",
+                        "Your Twitch chat assignment changed. Reload and try again."), null, null);
+            }
+            if (existing != null && existing.mode() == ChatMode.SHARED
+                    && existing.twitchUserId().equals(shared.userId())
+                    && existing.grantId().equals(shared.grantId())) {
+                return new CommitResult(new CommitOutcome.Conflict("ALREADY_SHARED_CHAT",
+                        "The administrator-provided chat account is already assigned."), null, null);
+            }
+
+            UUID newAssignmentId = UUID.randomUUID();
+            var now = Timestamp.from(clock.instant());
+            ChatBinding previousBinding = existing == null ? null : existing.toBinding();
+            if (existing != null) {
+                db.update("DELETE FROM chat_assignment WHERE assignment_id = ?", existing.assignmentId());
+            }
+            db.update("""
+                    INSERT INTO chat_assignment
+                        (assignment_id, account_id, streamer_binding_id, mode, twitch_user_id, grant_id,
+                         created_at, updated_at)
+                    VALUES (?, ?, ?, 'SHARED', ?, ?, ?, ?)
+                    """, newAssignmentId, actor.accountId(), activeStreamer.bindingId(),
+                    shared.userId(), shared.grantId(), now, now);
+            if (existing != null && !existing.grantId().equals(shared.grantId())) {
+                grants.deleteIfUnused(existing.grantId());
+            }
+            TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
+                    actor.accountId(), actor.discordId(), shared.userId(),
+                    existing == null ? null : existing.twitchUserId(),
+                    newAssignmentId, existing == null ? "CHAT_ASSIGN" : "CHAT_SWITCH", ChatMode.SHARED.name()));
+            var assigned = new ChatBinding(newAssignmentId, actor.accountId(), activeStreamer.bindingId(),
+                    ChatMode.SHARED, shared.userId(), shared.login(), shared.grantId());
+            return new CommitResult(new CommitOutcome.Succeeded(newAssignmentId), previousBinding, assigned);
+        }));
+        notifyHooks(result.cleared(), result.assigned());
+        return result.outcome();
+    }
+
     public CommitOutcome commitReauthorize(TwitchActor actor, UUID expectedAssignmentId,
                                            VerifiedTwitchGrant verified, long expectedRevision) {
         return Objects.requireNonNull(writeTx.execute(_ -> {
@@ -198,6 +317,10 @@ public class ChatAssignments implements StreamerLifecycleHook {
             if (!existing.assignmentId().equals(expectedAssignmentId)) {
                 return new CommitOutcome.Conflict("CHAT_CHANGED",
                         "Your Twitch chat assignment changed. Reload and try again.");
+            }
+            if (existing.mode() == ChatMode.SHARED) {
+                return new CommitOutcome.Forbidden("SHARED_REAUTH_FORBIDDEN",
+                        "Only the installation administrator can reauthorize the administrator-provided chat account.");
             }
             var activeStreamer = lockActiveStreamer(actor.accountId());
             if (activeStreamer == null || !activeStreamer.bindingId().equals(existing.streamerBindingId())) {
@@ -250,23 +373,21 @@ public class ChatAssignments implements StreamerLifecycleHook {
     public void deactivate(StreamerBinding binding) {
         var cleared = writeTx.execute(_ -> {
             String discordId = db.query(
-                    "SELECT discord_id FROM dashboard_account WHERE id = ? FOR UPDATE",
+                    "SELECT discord_id FROM dashboard_account WHERE id = ? FOR NO KEY UPDATE",
                     (rs, _) -> rs.getString(1), binding.accountId()).stream().findFirst().orElse(null);
-            var existing = db.query("""
-                    SELECT c.assignment_id, c.account_id, c.streamer_binding_id, c.mode,
-                           c.twitch_user_id, i.login, c.grant_id
-                    FROM chat_assignment c
-                    JOIN twitch_identity i ON i.twitch_user_id = c.twitch_user_id
-                    WHERE c.streamer_binding_id = ?
-                    FOR UPDATE OF c
-                    """, (rs, _) -> new StoredAssignment(
-                    rs.getObject(1, UUID.class),
-                    rs.getObject(2, UUID.class),
-                    rs.getObject(3, UUID.class),
-                    ChatMode.valueOf(rs.getString(4)),
-                    rs.getString(5),
-                    rs.getString(6),
-                    rs.getObject(7, UUID.class)), binding.bindingId()).stream().findFirst().orElse(null);
+            // Lock single table first before joining twitch_identity to avoid READ COMMITTED EPQ join-drop
+            // if SharedChatAccounts.replace updates twitch_user_id in place concurrently.
+            UUID lockedId = db.query("""
+                    SELECT assignment_id
+                    FROM chat_assignment
+                    WHERE streamer_binding_id = ?
+                    FOR UPDATE
+                    """, (rs, _) -> rs.getObject(1, UUID.class), binding.bindingId())
+                    .stream().findFirst().orElse(null);
+            if (lockedId == null) {
+                return null;
+            }
+            var existing = loadStoredAssignmentById(lockedId);
             if (existing == null) {
                 return null;
             }
@@ -308,12 +429,14 @@ public class ChatAssignments implements StreamerLifecycleHook {
                 SELECT c.assignment_id, c.streamer_binding_id, c.mode,
                        c.twitch_user_id, sender.login,
                        s.twitch_user_id, channel.login,
-                       g.twitch_client_id, g.scopes, g.status, g.status_reason
+                       g.twitch_client_id, g.scopes, g.status, g.status_reason,
+                       sca.enabled
                 FROM chat_assignment c
                 JOIN streamer_link s ON s.binding_id = c.streamer_binding_id
                 JOIN twitch_identity sender ON sender.twitch_user_id = c.twitch_user_id
                 JOIN twitch_identity channel ON channel.twitch_user_id = s.twitch_user_id
                 JOIN twitch_grant g ON g.id = c.grant_id
+                LEFT JOIN shared_chat_account sca ON sca.id = 1
                 WHERE c.account_id = ? AND s.state = 'ACTIVE'
                 """, (rs, _) -> new DetailRow(
                 rs.getObject(1, UUID.class),
@@ -326,7 +449,8 @@ public class ChatAssignments implements StreamerLifecycleHook {
                 rs.getString(8),
                 TwitchCapability.parseScopes(rs.getString(9)),
                 TwitchGrants.Status.valueOf(rs.getString(10)),
-                rs.getString(11)), accountId).stream().findFirst();
+                rs.getString(11),
+                rs.getObject(12, Boolean.class)), accountId).stream().findFirst();
     }
 
     private static ChatAssignmentView toView(DetailRow row, @Nullable String currentClientId) {
@@ -335,14 +459,53 @@ public class ChatAssignments implements StreamerLifecycleHook {
                 ? TwitchGrants.Status.REAUTHORIZATION_REQUIRED : row.grantStatus();
         String effectiveReason = clientMismatch ? "CLIENT_CHANGED" : row.grantStatusReason();
         boolean grantHealthy = effectiveStatus == TwitchGrants.Status.ACTIVE;
+        boolean disabledByAdmin = row.mode() == ChatMode.SHARED && !Boolean.TRUE.equals(row.sharedEnabled());
+        boolean chatScopeReady = TwitchCapability.allSatisfiedBy(TwitchCapability.chatCapabilities(), row.scopes());
         List<CapabilityView> capabilities = TwitchCapability.chatCapabilities().stream()
                 .map(cap -> new CapabilityView(cap.name(), cap.label(),
-                        grantHealthy && cap.isSatisfiedBy(row.scopes())))
+                        grantHealthy && !disabledByAdmin && cap.isSatisfiedBy(row.scopes())))
                 .toList();
-        boolean reauthRequired = !grantHealthy || capabilities.stream().anyMatch(cap -> !cap.ready());
+        boolean reauthRequired = !grantHealthy || !chatScopeReady;
+        String exposedReason = row.mode() == ChatMode.SHARED ? null : effectiveReason;
         return new ChatAssignmentView(row.assignmentId(), row.streamerBindingId(), row.mode().name(),
                 row.senderUserId(), row.senderLogin(), row.channelUserId(), row.channelLogin(),
-                reauthRequired, effectiveReason, capabilities);
+                disabledByAdmin, reauthRequired, exposedReason, capabilities);
+    }
+
+    private SharedChatAccounts.@Nullable DetailRow lockSharedAccountForShare() {
+        // Lock shared_chat_account alone before joining twitch_identity/twitch_grant to avoid EPQ join-drop.
+        Boolean present = db.query(
+                "SELECT TRUE FROM shared_chat_account WHERE id = 1 FOR SHARE",
+                (rs, _) -> rs.getBoolean(1)).stream().findFirst().orElse(null);
+        if (!Boolean.TRUE.equals(present)) {
+            return null;
+        }
+        return db.query("""
+                SELECT s.twitch_user_id, i.login, s.grant_id, s.enabled,
+                       g.twitch_client_id, g.scopes, g.status, g.status_reason
+                FROM shared_chat_account s
+                JOIN twitch_identity i ON i.twitch_user_id = s.twitch_user_id
+                JOIN twitch_grant g ON g.id = s.grant_id
+                WHERE s.id = 1
+                """, (rs, _) -> new SharedChatAccounts.DetailRow(
+                rs.getString(1),
+                rs.getString(2),
+                rs.getObject(3, UUID.class),
+                rs.getBoolean(4),
+                rs.getString(5),
+                TwitchCapability.parseScopes(rs.getString(6)),
+                TwitchGrants.Status.valueOf(rs.getString(7)),
+                rs.getString(8))).stream().findFirst().orElse(null);
+    }
+
+    private TwitchConfigState readTwitchConfigForShare() {
+        return db.query("""
+                SELECT twitch_enabled, twitch_client_id
+                FROM installation_configuration
+                WHERE id = 1
+                FOR SHARE
+                """, (rs, _) -> new TwitchConfigState(rs.getBoolean(1), rs.getString(2)))
+                .stream().findFirst().orElse(new TwitchConfigState(false, null));
     }
 
     private @Nullable ActiveStreamerRow lockActiveStreamer(UUID accountId) {
@@ -357,13 +520,20 @@ public class ChatAssignments implements StreamerLifecycleHook {
     }
 
     private @Nullable StoredAssignment lockAssignment(UUID accountId) {
+        // Lock chat_assignment alone before joining twitch_identity to avoid EPQ join-drop on admin replace.
+        UUID lockedId = db.query(
+                "SELECT assignment_id FROM chat_assignment WHERE account_id = ? FOR UPDATE",
+                (rs, _) -> rs.getObject(1, UUID.class), accountId).stream().findFirst().orElse(null);
+        return lockedId == null ? null : loadStoredAssignmentById(lockedId);
+    }
+
+    private @Nullable StoredAssignment loadStoredAssignmentById(UUID assignmentId) {
         return db.query("""
                 SELECT c.assignment_id, c.account_id, c.streamer_binding_id, c.mode,
                        c.twitch_user_id, i.login, c.grant_id
                 FROM chat_assignment c
                 JOIN twitch_identity i ON i.twitch_user_id = c.twitch_user_id
-                WHERE c.account_id = ?
-                FOR UPDATE OF c
+                WHERE c.assignment_id = ?
                 """, (rs, _) -> new StoredAssignment(
                 rs.getObject(1, UUID.class),
                 rs.getObject(2, UUID.class),
@@ -371,7 +541,7 @@ public class ChatAssignments implements StreamerLifecycleHook {
                 ChatMode.valueOf(rs.getString(4)),
                 rs.getString(5),
                 rs.getString(6),
-                rs.getObject(7, UUID.class)), accountId).stream().findFirst().orElse(null);
+                rs.getObject(7, UUID.class)), assignmentId).stream().findFirst().orElse(null);
     }
 
     private boolean matchesTwitchRevision(long expectedRevision) {
@@ -387,7 +557,7 @@ public class ChatAssignments implements StreamerLifecycleHook {
 
     private boolean lockActiveSession(TwitchActor actor) {
         var version = db.query(
-                "SELECT discord_login_version FROM dashboard_account WHERE id = ? FOR UPDATE",
+                "SELECT discord_login_version FROM dashboard_account WHERE id = ? FOR NO KEY UPDATE",
                 (rs, _) -> rs.getLong(1), actor.accountId()).stream().findFirst().orElse(null);
         if (version == null || version != actor.loginVersion()) {
             return false;
@@ -405,7 +575,7 @@ public class ChatAssignments implements StreamerLifecycleHook {
         return Boolean.TRUE.equals(valid);
     }
 
-    public enum ChatMode { STREAMER, PRIVATE }
+    public enum ChatMode { STREAMER, PRIVATE, SHARED }
 
     public record ChatIdentityView(UUID assignmentId, UUID streamerBindingId, ChatMode mode,
                                    String userId, String login, String channelUserId, String channelLogin) {
@@ -413,8 +583,17 @@ public class ChatAssignments implements StreamerLifecycleHook {
 
     public record ChatAssignmentView(UUID assignmentId, UUID streamerBindingId, String mode,
                                      String userId, String login, String channelUserId, String channelLogin,
-                                     boolean reauthorizationRequired, @Nullable String reauthorizationReason,
-                                     List<CapabilityView> capabilities) {
+                                     boolean disabledByAdministrator, boolean reauthorizationRequired,
+                                     @Nullable String reauthorizationReason, List<CapabilityView> capabilities) {
+    }
+
+    public record ChatNoticeView(String reason, Instant occurredAt) {
+    }
+
+    private record TwitchConfigState(boolean enabled, @Nullable String clientId) {
+    }
+
+    private record AuditRow(String action, String outcome, Instant occurredAt) {
     }
 
     private record ActiveStreamerRow(UUID bindingId, String twitchUserId, UUID grantId) {
@@ -432,7 +611,8 @@ public class ChatAssignments implements StreamerLifecycleHook {
                              String senderUserId, String senderLogin,
                              String channelUserId, String channelLogin,
                              String grantClientId, Set<String> scopes,
-                             TwitchGrants.Status grantStatus, @Nullable String grantStatusReason) {
+                             TwitchGrants.Status grantStatus, @Nullable String grantStatusReason,
+                             @Nullable Boolean sharedEnabled) {
     }
 
     private record CommitResult(CommitOutcome outcome, @Nullable ChatBinding cleared, @Nullable ChatBinding assigned) {
