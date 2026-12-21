@@ -436,20 +436,20 @@ export function TicketsSettingsPanel({ csrf, onManageGuild, onBusyChange }: {
           </label>
         </div>
 
-        <label className="field" htmlFor="ticketIntroMessage">
-          <span>Introduction message (optional)</span>
-          <textarea id="ticketIntroMessage" name="introMessage" rows={3} maxLength={1500}
-            placeholder="Leave blank to use the default support introduction. The first-reply deadline note is always appended."
-            value={introMessage} disabled={busy}
-            onChange={event => { setIntroMessage(event.currentTarget.value); setSaved(""); setSaveError(""); }} />
-        </label>
-
         <label className="field" htmlFor="ticketPanelDescription">
           <span>Panel description (optional)</span>
           <textarea id="ticketPanelDescription" name="panelDescription" rows={2} maxLength={1500}
             placeholder="Click the button to open a new ticket."
             value={panelDescription} disabled={busy}
             onChange={event => { setPanelDescription(event.currentTarget.value); setSaved(""); setSaveError(""); }} />
+        </label>
+
+        <label className="field" htmlFor="ticketIntroMessage">
+          <span>Introduction message (optional)</span>
+          <textarea id="ticketIntroMessage" name="introMessage" rows={3} maxLength={1500}
+            placeholder="Leave blank to use the default support introduction. The first-reply deadline note is always appended."
+            value={introMessage} disabled={busy}
+            onChange={event => { setIntroMessage(event.currentTarget.value); setSaved(""); setSaveError(""); }} />
         </label>
 
         {saveError && <p role="alert" className="form-error">{saveError}</p>}
