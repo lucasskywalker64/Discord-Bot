@@ -40,7 +40,11 @@ class DiscordGuilds implements GuildDirectory {
                 + settings.clientId() + "&guild_id=" + guild + "&disable_guild_select=true";
     }
 
-    private String authorization() {
+    RestClient api() {
+        return api;
+    }
+
+    String authorization() {
         var bot = installation.discordConnectionSettings();
         if (!bot.enabled() || bot.token() == null) {
             throw new RestClientException("Discord bot is unavailable");
@@ -50,7 +54,7 @@ class DiscordGuilds implements GuildDirectory {
 
     record Access(String application, @Nullable String owner) {}
 
-    private String application(String token) {
+    String application(String token) {
         var application = api.get().uri("/oauth2/applications/@me").header("Authorization", token)
                 .retrieve().body(Application.class);
         if (application == null || application.id() == null || application.id().isBlank()) {
@@ -91,7 +95,7 @@ class DiscordGuilds implements GuildDirectory {
         }
     }
 
-    private @Nullable String owner(String guild, String authorization) {
+    @Nullable String owner(String guild, String authorization) {
         try {
             var result = api.get().uri("/guilds/{id}", guild).header("Authorization", authorization)
                     .retrieve().body(Membership.class);
@@ -132,7 +136,7 @@ class DiscordGuilds implements GuildDirectory {
     }
 
     // Only a Discord Unknown Guild or Missing Access response identifies an absent bot.
-    private static boolean isAbsent(HttpClientErrorException failure) {
+    static boolean isAbsent(HttpClientErrorException failure) {
         if (failure.getStatusCode() == HttpStatus.NOT_FOUND || failure.getStatusCode() == HttpStatus.FORBIDDEN) {
             var error = failure.getResponseBodyAs(DiscordError.class);
             return error != null && (error.code() == 10004 || error.code() == 50001);

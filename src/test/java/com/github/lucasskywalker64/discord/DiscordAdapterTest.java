@@ -459,8 +459,10 @@ class DiscordAdapterTest {
 
             var commands = ArgumentCaptor.forClass(CommandData[].class);
             verify(registration).addCommands(commands.capture());
-            assertEquals(2, commands.getValue().length);
-            var tools = commands.getValue()[1];
+            assertEquals(4, commands.getValue().length);
+            var tools = java.util.Arrays.stream(commands.getValue())
+                    .filter(command -> "tools".equals(command.getName()))
+                    .findFirst().orElseThrow();
             assertEquals("tools", tools.getName());
             assertEquals(DefaultMemberPermissions.ENABLED, tools.getDefaultPermissions());
             var definition = tools.toData();

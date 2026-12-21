@@ -1,0 +1,347 @@
+package com.github.lucasskywalker64.guild.ticket;
+
+import com.github.lucasskywalker64.DiscordBotApplication;
+import com.github.lucasskywalker64.guild.ConfiguredGuilds;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.SpringApplication;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@Testcontainers
+class TicketServiceTest {
+
+    private static final String GUILD_A = "100000000000000001";
+    private static final String GUILD_B = "100000000000000002";
+    private static final String OPENER = "900000000000000001"; // Never registered in dashboard_account
+    private static final String STAFF = "900000000000000002";
+    private static final String CAT_A = "400000000000000001";
+    private static final String CAT_B = "400000000000000002";
+    private static final String ROLE_A = "500000000000000001";
+    private static final String ROLE_B = "500000000000000002";
+    private static final String LOG_A = "600000000000000001";
+    private static final String LOG_B = "600000000000000002";
+
+    @Container
+    static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:17-alpine");
+
+    private final MutableClock clock = new MutableClock();
+
+    @BeforeEach
+    void resetDatabase() throws SQLException {
+        try (var connection = DriverManager.getConnection(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+             var statement = connection.createStatement()) {
+            statement.execute("DROP SCHEMA public CASCADE");
+            statement.execute("CREATE SCHEMA public");
+        }
+    }
+
+    @Test
+    void unregisteredOpenerCreatesIndependentTicketsAcrossTwoGuildsAndTransitionsPendingToOpen() {
+        try (var context = startApplication()) {
+            seedGuildsAndConfigs(context, 1, 3);
+            var service = context.getBean(TicketService.class);
+            var gatewayA = new FakeTicketGateway(CAT_A, ROLE_A, 8000);
+            var gatewayB = new FakeTicketGateway(CAT_B, ROLE_B, 9000);
+
+            // Guild A cap = 1: first creation succeeds as PENDING with 72h deadline.
+            var createdA = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, gatewayA));
+            assertFalse(createdA.recovered());
+            assertEquals(1, createdA.ticket().ticketNumber());
+            assertEquals(TicketStatus.PENDING, createdA.ticket().status());
+            assertEquals(clock.instant().plus(Duration.ofHours(72)), createdA.ticket().firstReplyDeadlineAt());
+            assertEquals(1, gatewayA.loggedTicketNumbers.size());
+
+            // Pending ticket counts against Guild A cap -> LimitReached.
+            var cappedA = assertInstanceOf(TicketService.CreationOutcome.LimitReached.class,
+                    service.createTicket(GUILD_A, OPENER, gatewayA));
+            assertEquals(1, cappedA.maxOpenTicketsPerUser());
+
+            // Same opener in Guild B has an independent cap and independent numbering starting at #1.
+            var createdB = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_B, OPENER, gatewayB));
+            assertEquals(1, createdB.ticket().ticketNumber());
+
+            // Staff message in Guild A ticket does NOT transition PENDING -> OPEN.
+            assertFalse(service.markOpenedByOpenerMessage(GUILD_A, createdA.ticket().channelId(), STAFF));
+
+            // Opener's first message transitions PENDING -> OPEN and clears first_reply_deadline_at.
+            clock.advance(Duration.ofMinutes(5));
+            assertTrue(service.markOpenedByOpenerMessage(GUILD_A, createdA.ticket().channelId(), OPENER));
+            assertFalse(service.markOpenedByOpenerMessage(GUILD_A, createdA.ticket().channelId(), OPENER));
+
+            // Verify persisted OPEN state and cleared deadline.
+            var listA = assertInstanceOf(TicketService.ListOutcome.Listed.class,
+                    service.listOpenerTickets(GUILD_A, OPENER, 1, gatewayA));
+            assertEquals(1, listA.totalCount());
+            assertEquals(TicketStatus.OPEN, listA.entries().getFirst().status());
+            assertTrue(listA.entries().getFirst().channelAvailable());
+            var jdbc = context.getBean(JdbcTemplate.class);
+            assertNull(jdbc.queryForObject("SELECT first_reply_deadline_at FROM ticket WHERE id = ?",
+                    Timestamp.class, createdA.ticket().id()));
+
+            // Guild B list only shows Guild B's ticket.
+            var listB = assertInstanceOf(TicketService.ListOutcome.Listed.class,
+                    service.listOpenerTickets(GUILD_B, OPENER, 1, gatewayB));
+            assertEquals(1, listB.totalCount());
+            assertEquals(TicketStatus.PENDING, listB.entries().getFirst().status());
+            assertEquals(createdB.ticket().channelId(), listB.entries().getFirst().channelId());
+        }
+    }
+
+    @Test
+    void enforcesInFlightLeaseUnderConcurrentClicksAndRecoversChannelAfterLostCreateResponse() throws Exception {
+        try (var context = startApplication(); var pool = Executors.newFixedThreadPool(2)) {
+            seedGuildsAndConfigs(context, 3, 3);
+            var service = context.getBean(TicketService.class);
+            var gateway = new FakeTicketGateway(CAT_A, ROLE_A, 8000);
+
+            // Simulate a lost Discord response: Discord creates the channel, then times out before returning it.
+            var enteredCreate = new CountDownLatch(1);
+            var releaseCreate = new CountDownLatch(1);
+            gateway.onCreateChannel = () -> {
+                enteredCreate.countDown();
+                try {
+                    assertTrue(releaseCreate.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            gateway.loseNextCreateResponse = true;
+
+            var firstCall = CompletableFuture.supplyAsync(
+                    () -> service.createTicket(GUILD_A, OPENER, gateway), pool);
+            assertTrue(enteredCreate.await(5, TimeUnit.SECONDS));
+
+            // Concurrent second click while first is in flight -> InProgress, zero extra channel created.
+            var secondCall = service.createTicket(GUILD_A, OPENER, gateway);
+            assertInstanceOf(TicketService.CreationOutcome.InProgress.class, secondCall);
+
+            // First call finishes with AmbiguousFailure (channel WAS created on Discord, lease cleared).
+            releaseCreate.countDown();
+            assertInstanceOf(TicketService.CreationOutcome.DiscordUnavailable.class,
+                    firstCall.get(5, TimeUnit.SECONDS));
+            assertEquals(1, gateway.createdChannels.size());
+
+            // CREATING reservation is hidden from /ticket list.
+            var listedDuringCreating = assertInstanceOf(TicketService.ListOutcome.Listed.class,
+                    service.listOpenerTickets(GUILD_A, OPENER, 1, gateway));
+            assertEquals(0, listedDuringCreating.totalCount());
+
+            // Retry recovers the existing correlated channel instead of creating a second channel!
+            gateway.onCreateChannel = () -> {};
+            var retried = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, gateway));
+            assertTrue(retried.recovered());
+            assertEquals(1, retried.ticket().ticketNumber());
+            assertEquals(1, gateway.createdChannels.size());
+            assertEquals(gateway.createdChannels.keySet().iterator().next(), retried.ticket().channelId());
+            assertEquals(1, gateway.introPostCounts.getOrDefault(retried.ticket().channelId(), 0));
+        }
+    }
+
+    @Test
+    void releasesReservationOnMissingResourcesAndListsPaginatedTicketsWithoutActiveConfig() {
+        try (var context = startApplication()) {
+            seedGuildsAndConfigs(context, 1, 3);
+            var service = context.getBean(TicketService.class);
+
+            // Missing category releases reservation immediately so slot is not stuck.
+            var brokenGateway = new FakeTicketGateway("999999", ROLE_A, 8000);
+            assertInstanceOf(TicketService.CreationOutcome.ResourcesMissing.class,
+                    service.createTicket(GUILD_A, OPENER, brokenGateway));
+
+            // Now with valid gateway, opener can still create ticket (number continues cleanly).
+            var healthyGateway = new FakeTicketGateway(CAT_A, ROLE_A, 8000);
+            var created = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, healthyGateway));
+            assertNotNull(created.ticket().channelId());
+
+            // Seed 12 tickets (mixed OPEN, PENDING, CLOSED) to verify ordering and 10-per-page pagination.
+            var jdbc = context.getBean(JdbcTemplate.class);
+            for (int n = 10; n <= 20; n++) {
+                String status = n == 19 ? "OPEN" : (n == 20 ? "PENDING" : "CLOSED");
+                String channelId = "CLOSED".equals(status) ? null : "ch-" + n;
+                if (channelId != null && n == 19) {
+                    healthyGateway.existingTextChannels.add(channelId);
+                }
+                // Note: n == 20 channelId is NOT in existingTextChannels -> channelAvailable=false.
+                jdbc.update("""
+                        INSERT INTO ticket(id, guild_id, ticket_number, opener_id, channel_id, status,
+                                           correlation_id, created_at, closed_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, UUID.randomUUID(), GUILD_A, n, OPENER, channelId, status,
+                        UUID.randomUUID(), Timestamp.from(clock.instant()),
+                        "CLOSED".equals(status) ? Timestamp.from(clock.instant()) : null);
+            }
+
+            // Delete ticket_configuration -> /ticket list must still work for enrolled guild!
+            jdbc.update("DELETE FROM ticket_configuration WHERE guild_id = ?", GUILD_A);
+            assertInstanceOf(TicketService.CreationOutcome.NotConfigured.class,
+                    service.createTicket(GUILD_A, OPENER, healthyGateway));
+
+            var page1 = assertInstanceOf(TicketService.ListOutcome.Listed.class,
+                    service.listOpenerTickets(GUILD_A, OPENER, 1, healthyGateway));
+            assertEquals(12, page1.totalCount());
+            assertEquals(2, page1.totalPages());
+            assertEquals(10, page1.entries().size());
+            // Active first (newest first): #20 (PENDING, missing channel), #19 (OPEN, available), then original created ticket.
+            assertEquals(20, page1.entries().get(0).ticketNumber());
+            assertFalse(page1.entries().get(0).channelAvailable());
+            assertEquals(19, page1.entries().get(1).ticketNumber());
+            assertTrue(page1.entries().get(1).channelAvailable());
+            assertEquals(created.ticket().ticketNumber(), page1.entries().get(2).ticketNumber());
+            assertEquals(TicketStatus.CLOSED, page1.entries().get(3).status());
+
+            var page2 = assertInstanceOf(TicketService.ListOutcome.Listed.class,
+                    service.listOpenerTickets(GUILD_A, OPENER, 2, healthyGateway));
+            assertEquals(2, page2.page());
+            assertEquals(2, page2.entries().size());
+        }
+    }
+
+    private void seedGuildsAndConfigs(ConfigurableApplicationContext context, int maxA, int maxB) {
+        var jdbc = context.getBean(JdbcTemplate.class);
+        UUID accA = UUID.randomUUID();
+        UUID accB = UUID.randomUUID();
+        jdbc.update("INSERT INTO dashboard_account(id, discord_id, discord_username, discord_login_version) VALUES (?,?,?,0), (?,?,?,0)",
+                accA, "3001", "OwnerA", accB, "3002", "OwnerB");
+        jdbc.update("INSERT INTO guild_configuration(guild_id) VALUES (?), (?)", GUILD_A, GUILD_B);
+        jdbc.update("INSERT INTO guild_claim(guild_id, account_id, state) VALUES (?,?,'ACTIVE'), (?,?,'ACTIVE')",
+                GUILD_A, accA, GUILD_B, accB);
+        jdbc.update("""
+                INSERT INTO ticket_configuration(guild_id, category_id, support_role_id, log_channel_id,
+                                                 max_open_tickets_per_user, auto_close_after_hours)
+                VALUES (?, ?, ?, ?, ?, 72), (?, ?, ?, ?, ?, 72)
+                """, GUILD_A, CAT_A, ROLE_A, LOG_A, maxA, GUILD_B, CAT_B, ROLE_B, LOG_B, maxB);
+        var configured = context.getBean(ConfiguredGuilds.class);
+        configured.refresh();
+        configured.membership(GUILD_A, true);
+        configured.membership(GUILD_B, true);
+    }
+
+    private ConfigurableApplicationContext startApplication() {
+        var application = new SpringApplication(DiscordBotApplication.class);
+        application.addInitializers(context -> ((GenericApplicationContext) context)
+                .registerBean("testClock", Clock.class, () -> clock, bean -> bean.setPrimary(true)));
+        var context = application.run(
+                "--spring.main.web-application-type=none",
+                "--spring.datasource.url=" + postgres.getJdbcUrl(),
+                "--spring.datasource.username=" + postgres.getUsername(),
+                "--spring.datasource.password=" + postgres.getPassword(),
+                "--spring.main.banner-mode=off",
+                "--logging.level.root=OFF");
+        var completed = new CompletableFuture<Void>();
+        context.getBean("discordLifecycleExecutor", ExecutorService.class).execute(() -> completed.complete(null));
+        completed.orTimeout(5, TimeUnit.SECONDS).join();
+        return context;
+    }
+
+    private static final class FakeTicketGateway implements TicketDiscordGateway {
+        private final String existingCategoryId;
+        private final String existingSupportRoleId;
+        private final AtomicInteger channelSeq;
+        final Map<String, CreatedChannel> createdChannels = new ConcurrentHashMap<>();
+        final Set<String> existingTextChannels = ConcurrentHashMap.newKeySet();
+        final Map<String, Integer> introPostCounts = new ConcurrentHashMap<>();
+        final List<Integer> loggedTicketNumbers = new ArrayList<>();
+        volatile boolean loseNextCreateResponse;
+        volatile Runnable onCreateChannel = () -> {};
+
+        FakeTicketGateway(String existingCategoryId, String existingSupportRoleId, int startChannelId) {
+            this.existingCategoryId = existingCategoryId;
+            this.existingSupportRoleId = existingSupportRoleId;
+            this.channelSeq = new AtomicInteger(startChannelId);
+        }
+
+        @Override public boolean hasCategory(String categoryId) { return existingCategoryId.equals(categoryId); }
+        @Override public boolean hasSupportRole(String supportRoleId) { return existingSupportRoleId.equals(supportRoleId); }
+        @Override public boolean hasTextChannel(String channelId) {
+            return createdChannels.containsKey(channelId) || existingTextChannels.contains(channelId);
+        }
+
+        @Override
+        public Optional<String> findCorrelatedChannel(String categoryId, String channelName,
+                                                      UUID correlationId, String openerId) {
+            String token = TicketConstants.correlationTopic(correlationId);
+            return createdChannels.values().stream()
+                    .filter(ch -> ch.topic().contains(token)
+                            || (ch.categoryId().equals(categoryId)
+                            && ch.name().equals(channelName)
+                            && ch.openerId().equals(openerId)))
+                    .map(CreatedChannel::id)
+                    .findFirst();
+        }
+
+        @Override
+        public ChannelCreateResult createTicketChannel(String categoryId, String channelName,
+                                                       UUID correlationId, String openerId, String supportRoleId) {
+            onCreateChannel.run();
+            String id = String.valueOf(channelSeq.incrementAndGet());
+            createdChannels.put(id, new CreatedChannel(id, categoryId, channelName,
+                    TicketConstants.correlationTopic(correlationId), openerId));
+            if (loseNextCreateResponse) {
+                loseNextCreateResponse = false;
+                return new ChannelCreateResult.AmbiguousFailure();
+            }
+            return new ChannelCreateResult.Created(id);
+        }
+
+        @Override
+        public boolean ensureIntroPosted(String channelId, String supportRoleId, String introDescription) {
+            introPostCounts.merge(channelId, 1, Integer::sum);
+            return true;
+        }
+
+        @Override
+        public void logTicketCreated(String logChannelId, int ticketNumber, String openerId) {
+            loggedTicketNumbers.add(ticketNumber);
+        }
+
+        private record CreatedChannel(String id, String categoryId, String name, String topic, String openerId) {}
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant now = Instant.parse("2026-12-21T12:00:00Z");
+
+        void advance(Duration delta) { now = now.plus(delta); }
+        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(ZoneId zone) { return Clock.fixed(now, zone); }
+        @Override public Instant instant() { return now; }
+    }
+}

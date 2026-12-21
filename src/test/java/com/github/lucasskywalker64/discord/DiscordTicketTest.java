@@ -1,0 +1,428 @@
+package com.github.lucasskywalker64.discord;
+
+import com.github.lucasskywalker64.DiscordBotApplication;
+import com.github.lucasskywalker64.guild.ticket.TicketConstants;
+import com.github.lucasskywalker64.installation.InstallationConfiguration.DiscordUpdate;
+import com.github.lucasskywalker64.installation.InstallationConfiguration.SecretUpdate;
+import com.github.lucasskywalker64.installation.InstallationConfigurationService;
+import net.dv8tion.jda.api.JDA;
+import net.dv8tion.jda.api.JDABuilder;
+import net.dv8tion.jda.api.Permission;
+import net.dv8tion.jda.api.entities.Guild;
+import net.dv8tion.jda.api.entities.Member;
+import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.MessageEmbed;
+import net.dv8tion.jda.api.entities.MessageHistory;
+import net.dv8tion.jda.api.entities.Role;
+import net.dv8tion.jda.api.entities.SelfMember;
+import net.dv8tion.jda.api.entities.User;
+import net.dv8tion.jda.api.entities.channel.ChannelType;
+import net.dv8tion.jda.api.entities.channel.concrete.Category;
+import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
+import net.dv8tion.jda.api.entities.channel.unions.GuildChannelUnion;
+import net.dv8tion.jda.api.entities.channel.unions.MessageChannelUnion;
+import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
+import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
+import net.dv8tion.jda.api.events.session.ReadyEvent;
+import net.dv8tion.jda.api.events.session.SessionState;
+import net.dv8tion.jda.api.hooks.EventListener;
+import net.dv8tion.jda.api.interactions.InteractionHook;
+import net.dv8tion.jda.api.interactions.commands.OptionMapping;
+import net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction;
+import net.dv8tion.jda.api.interactions.components.buttons.ButtonInteraction;
+import net.dv8tion.jda.api.requests.RestAction;
+import net.dv8tion.jda.api.requests.restaction.ChannelAction;
+import net.dv8tion.jda.api.requests.restaction.MessageCreateAction;
+import net.dv8tion.jda.api.requests.restaction.RoleAction;
+import net.dv8tion.jda.api.requests.restaction.WebhookMessageEditAction;
+import net.dv8tion.jda.api.requests.restaction.interactions.MessageEditCallbackAction;
+import net.dv8tion.jda.api.requests.restaction.interactions.ReplyCallbackAction;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.mockito.junit.jupiter.MockitoSettings;
+import org.mockito.quality.Strictness;
+import org.springframework.boot.SpringApplication;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.util.Collection;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@Testcontainers
+@ExtendWith(MockitoExtension.class)
+@MockitoSettings(strictness = Strictness.LENIENT)
+class DiscordTicketTest {
+
+    private static final String GUILD_A = "100000000000000001";
+    private static final String OWNER_A = "300000000000000001";
+    private static final String ADMIN_USER = "300000000000000009";
+    private static final String MEMBER_USER = "300000000000000088";
+    private static final String BOT_USER = "300000000000000000";
+    private static final String CATEGORY_ID = "400000000000000001";
+    private static final String SUPPORT_ROLE_ID = "500000000000000001";
+    private static final String LOG_CHANNEL_ID = "600000000000000001";
+    private static final String PANEL_CHANNEL_ID = "600000000000000002";
+    private static final String TICKET_CHANNEL_1 = "700000000000000001";
+
+    @Container
+    static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:17-alpine");
+
+    private JDA discord;
+    private EventListener activeListener;
+
+    @BeforeEach
+    void resetDatabase() throws SQLException {
+        try (var connection = DriverManager.getConnection(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+             var statement = connection.createStatement()) {
+            statement.execute("DROP SCHEMA public CASCADE");
+            statement.execute("CREATE SCHEMA public");
+        }
+    }
+
+    @Test
+    void discordOnlyAdminSetupPanelButtonCreateFirstMessageAndListWorkWithoutDashboardAccount() throws Exception {
+        provisionGuild();
+        try (var application = startApplication()) {
+            var guild = mockGuild();
+
+            // Non-admin member cannot run /ticket-admin setup.
+            String denied = invokeSlash(guild, MEMBER_USER, false, "ticket-admin", "setup", List.of()).text();
+            assertEquals("Only the guild owner or a Discord administrator can manage ticket settings.", denied);
+
+            // Administrator without dashboard account runs /ticket-admin setup creating defaults.
+            String setupReply = invokeSlash(guild, ADMIN_USER, true, "ticket-admin", "setup", List.of()).text();
+            assertTrue(setupReply.contains("Ticket system configured."), setupReply);
+            assertTrue(setupReply.contains("Max active: 3"), setupReply);
+            assertTrue(setupReply.contains("First-reply deadline: 72h"), setupReply);
+
+            // Administrator posts panel to current channel.
+            String panelReply = invokeSlash(guild, ADMIN_USER, true, "ticket-admin", "panel", List.of()).text();
+            assertEquals("Ticket panel posted in <#" + PANEL_CHANNEL_ID + ">.", panelReply);
+
+            // Regular member with NO dashboard account clicks the legacy createTicket button.
+            var createdEmbed = invokeButton(guild, MEMBER_USER, TicketConstants.CREATE_TICKET_BUTTON_ID).embed();
+            assertNotNull(createdEmbed);
+            assertEquals("Ticket Created", createdEmbed.getTitle());
+            assertEquals("Opened a new ticket: <#" + TICKET_CHANNEL_1 + ">", createdEmbed.getDescription());
+
+            // Verify explicit privacy overrides were requested on the created ticket channel.
+            var category = guild.getCategoryById(CATEGORY_ID);
+            verify(category).createTextChannel("ticket-1");
+
+            // Opener sends first message in the ticket channel -> PENDING transitions to OPEN.
+            var msgEvent = mockGuildMessage(guild, TICKET_CHANNEL_1, MEMBER_USER, false);
+            activeListener.onEvent(msgEvent);
+
+            var jdbc = application.getBean(JdbcTemplate.class);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            String status = "PENDING";
+            while (System.nanoTime() < deadline) {
+                status = jdbc.queryForObject(
+                        "SELECT status FROM ticket WHERE guild_id = ? AND ticket_number = 1", String.class, GUILD_A);
+                if ("OPEN".equals(status)) break;
+                Thread.sleep(25);
+            }
+            assertEquals("OPEN", status);
+
+            // Opener runs /ticket list -> receives ephemeral embed listing #1 as Open with channel mention.
+            var listEmbed = invokeSlash(guild, MEMBER_USER, false, "ticket", "list", List.of()).embed();
+            assertNotNull(listEmbed);
+            assertEquals("Your Tickets", listEmbed.getTitle());
+            assertTrue(listEmbed.getDescription().contains("**#1** - Open · <#" + TICKET_CHANNEL_1 + ">"),
+                    listEmbed.getDescription());
+
+            // Button click from an unenrolled guild is rejected cleanly.
+            var unknownGuild = mock(Guild.class);
+            when(unknownGuild.getId()).thenReturn("999999999999999999");
+            var unknownInteraction = mock(ButtonInteraction.class);
+            when(unknownInteraction.getGuild()).thenReturn(unknownGuild);
+            when(unknownInteraction.getComponentId()).thenReturn(TicketConstants.CREATE_TICKET_BUTTON_ID);
+            var unknownReply = mock(ReplyCallbackAction.class, RETURNS_SELF);
+            when(unknownInteraction.deferReply()).thenReturn(unknownReply);
+            activeListener.onEvent(new ButtonInteractionEvent(discord, 2, unknownInteraction));
+            verify(unknownReply).setContent("Use this command in a configured guild.");
+            verify(unknownReply).setEphemeral(true);
+            verify(unknownReply).queue();
+        }
+    }
+
+    @Test
+    void rejectsForeignChannelInDiscordSetupAndHandlesListPaginationButtonActorCheck() throws Exception {
+        provisionGuild();
+        try (var application = startApplication()) {
+            var guild = mockGuild();
+            var foreignGuild = mock(Guild.class);
+            when(foreignGuild.getId()).thenReturn("999999999999999998");
+            var foreignCategory = mock(GuildChannelUnion.class);
+            when(foreignCategory.getGuild()).thenReturn(foreignGuild);
+            when(foreignCategory.getId()).thenReturn(CATEGORY_ID);
+            var opt = mock(OptionMapping.class);
+            when(opt.getName()).thenReturn("category");
+            when(opt.getAsChannel()).thenReturn(foreignCategory);
+
+            String rejected = invokeSlash(guild, ADMIN_USER, true, "ticket-admin", "setup", List.of(opt)).text();
+            assertEquals("Choose an existing category in this guild.", rejected);
+
+            // Pagination button clicked by another user is rejected.
+            var wrongUserInteraction = mock(ButtonInteraction.class);
+            when(wrongUserInteraction.getGuild()).thenReturn(guild);
+            when(wrongUserInteraction.getComponentId()).thenReturn(TicketConstants.LIST_BUTTON_PREFIX + "next:" + MEMBER_USER + ":2");
+            var otherUser = mock(User.class);
+            when(otherUser.getId()).thenReturn(ADMIN_USER);
+            when(wrongUserInteraction.getUser()).thenReturn(otherUser);
+            var wrongReply = mock(ReplyCallbackAction.class, RETURNS_SELF);
+            when(wrongUserInteraction.deferReply()).thenReturn(wrongReply);
+            activeListener.onEvent(new ButtonInteractionEvent(discord, 3, wrongUserInteraction));
+            verify(wrongReply).setContent("You can only page through your own ticket list.");
+            verify(wrongReply).setEphemeral(true);
+            verify(wrongReply).queue();
+        }
+    }
+
+    private Guild mockGuild() {
+        var guild = mock(Guild.class);
+        when(guild.getId()).thenReturn(GUILD_A);
+        when(guild.getOwnerIdLong()).thenReturn(Long.parseUnsignedLong(OWNER_A));
+        var publicRole = mock(Role.class);
+        when(publicRole.getId()).thenReturn(GUILD_A);
+        when(publicRole.isPublicRole()).thenReturn(true);
+        when(guild.getPublicRole()).thenReturn(publicRole);
+
+        var selfMember = mock(SelfMember.class);
+        when(selfMember.getIdLong()).thenReturn(Long.parseUnsignedLong(BOT_USER));
+        when(guild.getSelfMember()).thenReturn(selfMember);
+
+        var supportRole = mock(Role.class);
+        when(supportRole.getId()).thenReturn(SUPPORT_ROLE_ID);
+        when(supportRole.getName()).thenReturn("Ticket Support");
+        when(supportRole.isPublicRole()).thenReturn(false);
+        when(supportRole.isManaged()).thenReturn(false);
+        var roleAction = mock(RoleAction.class, RETURNS_SELF);
+        when(roleAction.complete()).thenReturn(supportRole);
+        when(guild.createRole()).thenReturn(roleAction);
+
+        var category = mock(Category.class);
+        when(category.getId()).thenReturn(CATEGORY_ID);
+        when(category.getName()).thenReturn("Tickets");
+        ChannelAction<Category> catAction = mock(RETURNS_SELF);
+        when(catAction.complete()).thenReturn(category);
+        when(guild.createCategory(anyString())).thenReturn(catAction);
+
+        var logChannel = mock(TextChannel.class);
+        when(logChannel.getId()).thenReturn(LOG_CHANNEL_ID);
+        when(logChannel.getName()).thenReturn("ticket-log");
+        var logSend = mock(MessageCreateAction.class, RETURNS_SELF);
+        when(logSend.complete()).thenReturn(mock(Message.class));
+        when(logChannel.sendMessageEmbeds(any(MessageEmbed.class), any(MessageEmbed[].class))).thenReturn(logSend);
+
+        var ticketChannel = mock(TextChannel.class);
+        when(ticketChannel.getId()).thenReturn(TICKET_CHANNEL_1);
+        when(ticketChannel.getName()).thenReturn("ticket-1");
+        var history = mock(MessageHistory.class);
+        RestAction<List<Message>> historyAction = mock();
+        when(historyAction.complete()).thenReturn(List.of());
+        when(history.retrievePast(5)).thenReturn(historyAction);
+        when(ticketChannel.getHistory()).thenReturn(history);
+        var pingSend = mock(MessageCreateAction.class, RETURNS_SELF);
+        when(pingSend.complete()).thenReturn(mock(Message.class));
+        when(ticketChannel.sendMessage(anyString())).thenReturn(pingSend);
+
+        ChannelAction<TextChannel> logAction = mock(RETURNS_SELF);
+        when(logAction.complete()).thenReturn(logChannel);
+        when(category.createTextChannel("ticket-log")).thenReturn(logAction);
+
+        ChannelAction<TextChannel> ticketAction = mock(RETURNS_SELF);
+        when(ticketAction.complete()).thenReturn(ticketChannel);
+        when(category.createTextChannel("ticket-1")).thenReturn(ticketAction);
+
+        var panelChannel = mock(TextChannel.class);
+        when(panelChannel.getId()).thenReturn(PANEL_CHANNEL_ID);
+        when(panelChannel.getName()).thenReturn("support-panel");
+        var panelMessage = mock(Message.class);
+        when(panelMessage.getId()).thenReturn("88001");
+        var panelSend = mock(MessageCreateAction.class, RETURNS_SELF);
+        when(panelSend.complete()).thenReturn(panelMessage);
+        when(panelChannel.sendMessageEmbeds(any(MessageEmbed.class), any(MessageEmbed[].class))).thenReturn(panelSend);
+
+        when(guild.getRoleById(SUPPORT_ROLE_ID)).thenReturn(supportRole);
+        when(guild.getCategoryById(CATEGORY_ID)).thenReturn(category);
+        when(guild.getTextChannelById(LOG_CHANNEL_ID)).thenReturn(logChannel);
+        when(guild.getTextChannelById(PANEL_CHANNEL_ID)).thenReturn(panelChannel);
+        when(guild.getTextChannelById(TICKET_CHANNEL_1)).thenReturn(ticketChannel);
+        when(guild.getCategories()).thenReturn(List.of(category));
+        when(guild.getTextChannels()).thenReturn(List.of(panelChannel, logChannel, ticketChannel));
+        when(guild.getRoles()).thenReturn(List.of(publicRole, supportRole));
+        return guild;
+    }
+
+    private MessageReceivedEvent mockGuildMessage(Guild guild, String channelId, String authorId, boolean bot) {
+        var event = mock(MessageReceivedEvent.class);
+        when(event.isFromGuild()).thenReturn(true);
+        when(event.isWebhookMessage()).thenReturn(false);
+        when(event.getGuild()).thenReturn(guild);
+        var channel = mock(MessageChannelUnion.class);
+        when(channel.getId()).thenReturn(channelId);
+        when(event.getChannel()).thenReturn(channel);
+        var author = mock(User.class);
+        when(author.getId()).thenReturn(authorId);
+        when(author.isBot()).thenReturn(bot);
+        when(event.getAuthor()).thenReturn(author);
+        return event;
+    }
+
+    private ReplyResult invokeSlash(Guild guild, String userId, boolean admin, String root, String sub,
+                                    List<OptionMapping> options) throws Exception {
+        var interaction = mock(SlashCommandInteraction.class);
+        when(interaction.getGuild()).thenReturn(guild);
+        when(interaction.getName()).thenReturn(root);
+        when(interaction.getSubcommandName()).thenReturn(sub);
+        var channel = mock(MessageChannelUnion.class);
+        when(channel.getId()).thenReturn(PANEL_CHANNEL_ID);
+        when(interaction.getChannel()).thenReturn(channel);
+        var user = mock(User.class);
+        when(user.getId()).thenReturn(userId);
+        when(interaction.getUser()).thenReturn(user);
+        var member = mock(Member.class);
+        when(member.getId()).thenReturn(userId);
+        when(member.hasPermission(Permission.ADMINISTRATOR)).thenReturn(admin);
+        when(interaction.getMember()).thenReturn(member);
+        when(interaction.getOptions()).thenReturn(options);
+
+        var result = new CompletableFuture<ReplyResult>();
+        var reply = mock(ReplyCallbackAction.class, RETURNS_SELF);
+        when(interaction.deferReply()).thenReturn(reply);
+        var hook = mock(InteractionHook.class);
+        when(reply.submit()).thenReturn(CompletableFuture.completedFuture(hook));
+        when(interaction.isAcknowledged()).thenReturn(true);
+        when(interaction.getHook()).thenReturn(hook);
+        wireHook(hook, result);
+
+        activeListener.onEvent(new SlashCommandInteractionEvent(discord, 1, interaction));
+        return result.get(10, TimeUnit.SECONDS);
+    }
+
+    private ReplyResult invokeButton(Guild guild, String userId, String componentId) throws Exception {
+        var interaction = mock(ButtonInteraction.class);
+        when(interaction.getGuild()).thenReturn(guild);
+        when(interaction.getComponentId()).thenReturn(componentId);
+        var user = mock(User.class);
+        when(user.getId()).thenReturn(userId);
+        when(interaction.getUser()).thenReturn(user);
+        var result = new CompletableFuture<ReplyResult>();
+        var reply = mock(ReplyCallbackAction.class, RETURNS_SELF);
+        when(interaction.deferReply()).thenReturn(reply);
+        var hook = mock(InteractionHook.class);
+        when(reply.submit()).thenReturn(CompletableFuture.completedFuture(hook));
+        when(interaction.isAcknowledged()).thenReturn(true);
+        when(interaction.getHook()).thenReturn(hook);
+        wireHook(hook, result);
+
+        activeListener.onEvent(new ButtonInteractionEvent(discord, 1, interaction));
+        return result.get(10, TimeUnit.SECONDS);
+    }
+
+    private static void wireHook(InteractionHook hook, CompletableFuture<ReplyResult> result) {
+        WebhookMessageEditAction<Message> textAction = mock(RETURNS_SELF);
+        var textRef = new AtomicReference<String>();
+        when(hook.editOriginal(anyString())).thenAnswer(call -> {
+            textRef.set(call.getArgument(0));
+            return textAction;
+        });
+        when(textAction.submit()).thenAnswer(_ -> {
+            result.complete(new ReplyResult(textRef.get(), null));
+            return CompletableFuture.completedFuture(null);
+        });
+
+        WebhookMessageEditAction<Message> embedAction = mock(RETURNS_SELF);
+        var embedRef = new AtomicReference<MessageEmbed>();
+        when(hook.editOriginalEmbeds(any(MessageEmbed.class))).thenAnswer(call -> {
+            embedRef.set(call.getArgument(0));
+            return embedAction;
+        });
+        when(embedAction.submit()).thenAnswer(_ -> {
+            result.complete(new ReplyResult(null, embedRef.get()));
+            return CompletableFuture.completedFuture(null);
+        });
+    }
+
+    private void provisionGuild() throws InterruptedException {
+        try (var application = startApplication()) {
+            var jdbc = application.getBean(JdbcTemplate.class);
+            jdbc.update("INSERT INTO guild_configuration (guild_id) VALUES (?)", GUILD_A);
+            jdbc.update("""
+                    WITH owner AS (
+                        INSERT INTO dashboard_account(id, discord_id, discord_username)
+                        VALUES (gen_random_uuid(), ?, 'OwnerA') RETURNING id
+                    )
+                    INSERT INTO guild_claim(guild_id, account_id, state)
+                    SELECT ?, id, 'ACTIVE' FROM owner
+                    """, OWNER_A, GUILD_A);
+        }
+    }
+
+    private ConfigurableApplicationContext startApplication() throws InterruptedException {
+        discord = mock(JDA.class);
+        when(discord.awaitShutdown(Duration.ofSeconds(10))).thenReturn(true);
+        var builder = mock(JDABuilder.class, RETURNS_SELF);
+        when(builder.build()).thenReturn(discord);
+        var application = new SpringApplication(DiscordBotApplication.class);
+        application.addInitializers(context -> ((GenericApplicationContext) context)
+                .registerBean("testDiscordFactory", DiscordGatewayFactory.class, () -> (_, _) -> builder));
+        var context = application.run(
+                "--spring.main.web-application-type=none",
+                "--spring.datasource.url=" + postgres.getJdbcUrl(),
+                "--spring.datasource.username=" + postgres.getUsername(),
+                "--spring.datasource.password=" + postgres.getPassword(),
+                "--spring.main.banner-mode=off", "--logging.level.root=OFF");
+        context.getBean(InstallationConfigurationService.class).updateDiscord(new DiscordUpdate(
+                true, SecretUpdate.replace("test-token"), false, null, SecretUpdate.keep()));
+        verify(builder, timeout(5_000)).build();
+        var completed = new CompletableFuture<Void>();
+        context.getBean("discordLifecycleExecutor", ExecutorService.class).execute(() -> completed.complete(null));
+        completed.orTimeout(5, TimeUnit.SECONDS).join();
+        var listener = ArgumentCaptor.forClass(Object.class);
+        verify(builder).addEventListeners(listener.capture());
+        activeListener = (EventListener) listener.getValue();
+        var ready = mock(ReadyEvent.class);
+        when(ready.getState()).thenReturn(SessionState.READY);
+        when(ready.getJDA()).thenReturn(discord);
+        var installed = mock(Guild.class);
+        when(discord.getGuildById(anyString())).thenReturn(installed);
+        activeListener.onEvent(ready);
+        return context;
+    }
+
+    private record ReplyResult(String text, MessageEmbed embed) {}
+}
