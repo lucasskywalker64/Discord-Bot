@@ -94,52 +94,63 @@ public class TicketInteractionHandler {
         };
     }
 
-    static CompletionStage<?> replyTicketList(InteractionHook hook, String openerId,
+    static CompletionStage<?> replyTicketList(InteractionHook hook, String guildId, String openerId,
                                               TicketService.ListOutcome outcome) {
         return switch (outcome) {
             case TicketService.ListOutcome.StorageUnavailable _ ->
-                    hook.editOriginal("Unable to load your tickets right now. Please try again.").submit();
+                    hook.editOriginal("Unable to load your tickets right now. Please try again.")
+                            .setEmbeds(List.of())
+                            .setComponents(List.of())
+                            .submit();
             case TicketService.ListOutcome.Listed(var entries, var page, var totalPages, var totalCount) -> {
                 if (totalCount == 0) {
-                    yield hook.editOriginal("You have no tickets in this server.").setComponents(List.of()).submit();
+                    yield hook.editOriginal("You have no tickets in this guild.")
+                            .setEmbeds(List.of())
+                            .setComponents(List.of())
+                            .submit();
                 }
                 MessageEmbed embed = buildListEmbed(entries, page, totalPages, totalCount);
                 if (totalPages > 1) {
-                    var row = buildPaginationRow(openerId, page, totalPages);
-                    yield hook.editOriginalEmbeds(embed).setComponents(row).submit();
+                    var row = buildPaginationRow(guildId, openerId, page, totalPages);
+                    yield hook.editOriginal("").setEmbeds(embed).setComponents(row).submit();
                 }
-                yield hook.editOriginalEmbeds(embed).setComponents(List.of()).submit();
+                yield hook.editOriginal("").setEmbeds(embed).setComponents(List.of()).submit();
             }
         };
     }
 
     private void handleListPagination(ButtonInteractionEvent event, String componentId) {
         String[] parts = componentId.split(":");
-        // Format: ticketList:<dir>:<openerId>:<targetPage>
-        if (parts.length != 4) {
+        // Format: ticketList:<dir>:<guildId>:<openerId>:<targetPage>
+        if (parts.length != 5) {
             event.reply("Invalid pagination button.").setEphemeral(true).queue();
             return;
         }
-        String expectedOpenerId = parts[2];
+        String expectedGuildId = parts[2];
+        String expectedOpenerId = parts[3];
+        Guild guild = event.getGuild();
+        if (!expectedGuildId.equals(guild.getId())) {
+            event.reply("This ticket list belongs to another guild.").setEphemeral(true).queue();
+            return;
+        }
         if (!expectedOpenerId.equals(event.getUser().getId())) {
             event.reply("You can only page through your own ticket list.").setEphemeral(true).queue();
             return;
         }
         int targetPage;
         try {
-            targetPage = Integer.parseInt(parts[3]);
+            targetPage = Integer.parseInt(parts[4]);
         } catch (NumberFormatException _) {
             event.reply("Invalid pagination page.").setEphemeral(true).queue();
             return;
         }
-        Guild guild = event.getGuild();
         executeAsync(
                 () -> event.deferEdit().submit().thenCompose(hook ->
                         CompletableFuture.supplyAsync(
                                         () -> ticketService.listOpenerTickets(
                                                 guild.getId(), expectedOpenerId, targetPage, new JdaTicketGateway(guild)),
                                         executor)
-                                .thenCompose(outcome -> replyTicketList(hook, expectedOpenerId, outcome))),
+                                .thenCompose(outcome -> replyTicketList(hook, guild.getId(), expectedOpenerId, outcome))),
                 event);
     }
 
@@ -152,7 +163,10 @@ public class TicketInteractionHandler {
                     }
                     log.warn("Failed handling ticket button {}", event.getComponentId(), failure);
                     if (event.isAcknowledged()) {
-                        return event.getHook().editOriginal("Command failed. Please try again.").submit();
+                        return event.getHook().editOriginal("Command failed. Please try again.")
+                                .setEmbeds(List.of())
+                                .setComponents(List.of())
+                                .submit();
                     }
                     return event.reply("Command failed. Please try again.").setEphemeral(true).submit();
                 })
@@ -198,13 +212,13 @@ public class TicketInteractionHandler {
         };
     }
 
-    private static ActionRow buildPaginationRow(String openerId, int page, int totalPages) {
+    private static ActionRow buildPaginationRow(String guildId, String openerId, int page, int totalPages) {
         Button prev = Button.secondary(
-                        TicketConstants.LIST_BUTTON_PREFIX + "prev:" + openerId + ":" + Math.max(1, page - 1),
+                        TicketConstants.LIST_BUTTON_PREFIX + "prev:" + guildId + ":" + openerId + ":" + Math.max(1, page - 1),
                         "Previous")
                 .withDisabled(page <= 1);
         Button next = Button.secondary(
-                        TicketConstants.LIST_BUTTON_PREFIX + "next:" + openerId + ":" + Math.min(totalPages, page + 1),
+                        TicketConstants.LIST_BUTTON_PREFIX + "next:" + guildId + ":" + openerId + ":" + Math.min(totalPages, page + 1),
                         "Next")
                 .withDisabled(page >= totalPages);
         return ActionRow.of(prev, next);

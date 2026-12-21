@@ -94,6 +94,7 @@ class DiscordTicketTest {
     private static final String LOG_CHANNEL_ID = "600000000000000001";
     private static final String PANEL_CHANNEL_ID = "600000000000000002";
     private static final String TICKET_CHANNEL_1 = "700000000000000001";
+    private static final String TICKET_CHANNEL_2 = "700000000000000002";
 
     @Container
     static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:17-alpine");
@@ -137,30 +138,47 @@ class DiscordTicketTest {
             assertEquals("Ticket Created", createdEmbed.getTitle());
             assertEquals("Opened a new ticket: <#" + TICKET_CHANNEL_1 + ">", createdEmbed.getDescription());
 
-            // Verify explicit privacy overrides were requested on the created ticket channel.
+            // Regular member with NO dashboard account also creates a ticket via /ticket create slash command.
+            var slashCreated = invokeSlash(guild, MEMBER_USER, false, "ticket", "create", List.of()).embed();
+            assertNotNull(slashCreated);
+            assertEquals("Ticket Created", slashCreated.getTitle());
+            assertEquals("Opened a new ticket: <#" + TICKET_CHANNEL_2 + ">", slashCreated.getDescription());
+
+            // Verify explicit channel creation calls.
             var category = guild.getCategoryById(CATEGORY_ID);
             verify(category).createTextChannel("ticket-1");
+            verify(category).createTextChannel("ticket-2");
 
-            // Opener sends first message in the ticket channel -> PENDING transitions to OPEN.
+            // Opener sends first message in ticket-1 -> PENDING transitions to OPEN (synchronized without sleep).
             var msgEvent = mockGuildMessage(guild, TICKET_CHANNEL_1, MEMBER_USER, false);
             activeListener.onEvent(msgEvent);
 
             var jdbc = application.getBean(JdbcTemplate.class);
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            String status = "PENDING";
-            while (System.nanoTime() < deadline) {
-                status = jdbc.queryForObject(
-                        "SELECT status FROM ticket WHERE guild_id = ? AND ticket_number = 1", String.class, GUILD_A);
-                if ("OPEN".equals(status)) break;
-                Thread.sleep(25);
-            }
-            assertEquals("OPEN", status);
+            var executor = application.getBean("guildSettingsExecutor", org.springframework.core.task.SimpleAsyncTaskExecutor.class);
+            // Synchronize with virtual-thread tasks by checking DB once async transition completes.
+            var opened = new CompletableFuture<String>();
+            executor.execute(() -> {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (System.nanoTime() < deadline) {
+                    String s = jdbc.queryForObject(
+                            "SELECT status FROM ticket WHERE guild_id = ? AND ticket_number = 1", String.class, GUILD_A);
+                    if ("OPEN".equals(s)) {
+                        opened.complete(s);
+                        return;
+                    }
+                    Thread.onSpinWait();
+                }
+                opened.complete("TIMEOUT");
+            });
+            assertEquals("OPEN", opened.get(5, TimeUnit.SECONDS));
 
-            // Opener runs /ticket list -> receives ephemeral embed listing #1 as Open with channel mention.
+            // Opener runs /ticket list -> receives ephemeral embed listing #2 Pending and #1 Open.
             var listEmbed = invokeSlash(guild, MEMBER_USER, false, "ticket", "list", List.of()).embed();
             assertNotNull(listEmbed);
             assertEquals("Your Tickets", listEmbed.getTitle());
             assertTrue(listEmbed.getDescription().contains("**#1** - Open · <#" + TICKET_CHANNEL_1 + ">"),
+                    listEmbed.getDescription());
+            assertTrue(listEmbed.getDescription().contains("**#2** - Pending · <#" + TICKET_CHANNEL_2 + ">"),
                     listEmbed.getDescription());
 
             // Button click from an unenrolled guild is rejected cleanly.
@@ -198,7 +216,8 @@ class DiscordTicketTest {
             // Pagination button clicked by another user is rejected.
             var wrongUserInteraction = mock(ButtonInteraction.class);
             when(wrongUserInteraction.getGuild()).thenReturn(guild);
-            when(wrongUserInteraction.getComponentId()).thenReturn(TicketConstants.LIST_BUTTON_PREFIX + "next:" + MEMBER_USER + ":2");
+            when(wrongUserInteraction.getComponentId()).thenReturn(
+                    TicketConstants.LIST_BUTTON_PREFIX + "next:" + GUILD_A + ":" + MEMBER_USER + ":2");
             var otherUser = mock(User.class);
             when(otherUser.getId()).thenReturn(ADMIN_USER);
             when(wrongUserInteraction.getUser()).thenReturn(otherUser);
@@ -208,6 +227,21 @@ class DiscordTicketTest {
             verify(wrongReply).setContent("You can only page through your own ticket list.");
             verify(wrongReply).setEphemeral(true);
             verify(wrongReply).queue();
+
+            // Pagination button bound to another guild is rejected.
+            var wrongGuildInteraction = mock(ButtonInteraction.class);
+            when(wrongGuildInteraction.getGuild()).thenReturn(guild);
+            when(wrongGuildInteraction.getComponentId()).thenReturn(
+                    TicketConstants.LIST_BUTTON_PREFIX + "next:999999:" + MEMBER_USER + ":2");
+            var memberUser = mock(User.class);
+            when(memberUser.getId()).thenReturn(MEMBER_USER);
+            when(wrongGuildInteraction.getUser()).thenReturn(memberUser);
+            var wrongGuildReply = mock(ReplyCallbackAction.class, RETURNS_SELF);
+            when(wrongGuildInteraction.deferReply()).thenReturn(wrongGuildReply);
+            activeListener.onEvent(new ButtonInteractionEvent(discord, 4, wrongGuildInteraction));
+            verify(wrongGuildReply).setContent("This ticket list belongs to another guild.");
+            verify(wrongGuildReply).setEphemeral(true);
+            verify(wrongGuildReply).queue();
         }
     }
 
@@ -259,6 +293,12 @@ class DiscordTicketTest {
         when(pingSend.complete()).thenReturn(mock(Message.class));
         when(ticketChannel.sendMessage(anyString())).thenReturn(pingSend);
 
+        var ticketChannel2 = mock(TextChannel.class);
+        when(ticketChannel2.getId()).thenReturn(TICKET_CHANNEL_2);
+        when(ticketChannel2.getName()).thenReturn("ticket-2");
+        when(ticketChannel2.getHistory()).thenReturn(history);
+        when(ticketChannel2.sendMessage(anyString())).thenReturn(pingSend);
+
         ChannelAction<TextChannel> logAction = mock(RETURNS_SELF);
         when(logAction.complete()).thenReturn(logChannel);
         when(category.createTextChannel("ticket-log")).thenReturn(logAction);
@@ -266,6 +306,10 @@ class DiscordTicketTest {
         ChannelAction<TextChannel> ticketAction = mock(RETURNS_SELF);
         when(ticketAction.complete()).thenReturn(ticketChannel);
         when(category.createTextChannel("ticket-1")).thenReturn(ticketAction);
+
+        ChannelAction<TextChannel> ticketAction2 = mock(RETURNS_SELF);
+        when(ticketAction2.complete()).thenReturn(ticketChannel2);
+        when(category.createTextChannel("ticket-2")).thenReturn(ticketAction2);
 
         var panelChannel = mock(TextChannel.class);
         when(panelChannel.getId()).thenReturn(PANEL_CHANNEL_ID);
@@ -281,8 +325,9 @@ class DiscordTicketTest {
         when(guild.getTextChannelById(LOG_CHANNEL_ID)).thenReturn(logChannel);
         when(guild.getTextChannelById(PANEL_CHANNEL_ID)).thenReturn(panelChannel);
         when(guild.getTextChannelById(TICKET_CHANNEL_1)).thenReturn(ticketChannel);
+        when(guild.getTextChannelById(TICKET_CHANNEL_2)).thenReturn(ticketChannel2);
         when(guild.getCategories()).thenReturn(List.of(category));
-        when(guild.getTextChannels()).thenReturn(List.of(panelChannel, logChannel, ticketChannel));
+        when(guild.getTextChannels()).thenReturn(List.of(panelChannel, logChannel, ticketChannel, ticketChannel2));
         when(guild.getRoles()).thenReturn(List.of(publicRole, supportRole));
         return guild;
     }
@@ -356,17 +401,21 @@ class DiscordTicketTest {
     private static void wireHook(InteractionHook hook, CompletableFuture<ReplyResult> result) {
         WebhookMessageEditAction<Message> textAction = mock(RETURNS_SELF);
         var textRef = new AtomicReference<String>();
+        var embedRef = new AtomicReference<MessageEmbed>();
         when(hook.editOriginal(anyString())).thenAnswer(call -> {
             textRef.set(call.getArgument(0));
             return textAction;
         });
+        when(textAction.setEmbeds(any(MessageEmbed.class))).thenAnswer(call -> {
+            embedRef.set(call.getArgument(0));
+            return textAction;
+        });
         when(textAction.submit()).thenAnswer(_ -> {
-            result.complete(new ReplyResult(textRef.get(), null));
+            result.complete(new ReplyResult(textRef.get(), embedRef.get()));
             return CompletableFuture.completedFuture(null);
         });
 
         WebhookMessageEditAction<Message> embedAction = mock(RETURNS_SELF);
-        var embedRef = new AtomicReference<MessageEmbed>();
         when(hook.editOriginalEmbeds(any(MessageEmbed.class))).thenAnswer(call -> {
             embedRef.set(call.getArgument(0));
             return embedAction;

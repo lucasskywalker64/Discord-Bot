@@ -149,24 +149,36 @@ public class TicketRepository {
                 correlationId, inFlightUntil, createdAt, null, null, null);
     }
 
-    public void updateReservationLease(UUID ticketId, @Nullable Instant inFlightUntil) {
+    public void renewReservationLease(UUID ticketId, Instant inFlightUntil) {
         db.update("UPDATE ticket SET in_flight_until = ? WHERE id = ? AND status = 'CREATING'",
-                inFlightUntil == null ? null : Timestamp.from(inFlightUntil), ticketId);
+                Timestamp.from(inFlightUntil), ticketId);
     }
 
-    public boolean deleteCreatingReservation(UUID ticketId) {
-        return db.update("DELETE FROM ticket WHERE id = ? AND status = 'CREATING'", ticketId) == 1;
+    public void clearReservationLease(UUID ticketId, Instant expectedInFlightUntil) {
+        db.update("""
+                UPDATE ticket
+                SET in_flight_until = NULL
+                WHERE id = ? AND status = 'CREATING' AND in_flight_until = ?
+                """, ticketId, Timestamp.from(expectedInFlightUntil));
     }
 
-    public Optional<TicketRecord> completeReservationToPending(UUID ticketId, String channelId,
-                                                               Instant firstReplyDeadlineAt) {
+    public boolean deleteCreatingReservation(UUID ticketId, Instant expectedInFlightUntil) {
+        return db.update("""
+                DELETE FROM ticket
+                WHERE id = ? AND status = 'CREATING' AND in_flight_until = ?
+                """, ticketId, Timestamp.from(expectedInFlightUntil)) == 1;
+    }
+
+    public Optional<TicketRecord> completeReservationToPending(UUID ticketId, Instant expectedInFlightUntil,
+                                                               String channelId, Instant firstReplyDeadlineAt) {
         return db.query("""
                 UPDATE ticket
                 SET channel_id = ?, status = 'PENDING', in_flight_until = NULL, first_reply_deadline_at = ?
-                WHERE id = ? AND status = 'CREATING'
+                WHERE id = ? AND status = 'CREATING' AND in_flight_until = ?
                 RETURNING id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id,
                           in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at
-                """, TICKET_MAPPER, channelId, Timestamp.from(firstReplyDeadlineAt), ticketId).stream().findFirst();
+                """, TICKET_MAPPER, channelId, Timestamp.from(firstReplyDeadlineAt),
+                ticketId, Timestamp.from(expectedInFlightUntil)).stream().findFirst();
     }
 
     public boolean markOpenedIfPending(String guildId, String channelId, String openerId, Instant openedAt) {

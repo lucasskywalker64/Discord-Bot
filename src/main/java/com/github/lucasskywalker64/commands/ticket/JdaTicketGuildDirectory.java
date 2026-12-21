@@ -31,6 +31,14 @@ public final class JdaTicketGuildDirectory implements TicketGuildDirectory {
             Permission.MESSAGE_SEND,
             Permission.MESSAGE_ATTACH_FILES
     );
+    static final EnumSet<Permission> BOT_CATEGORY_PERMISSIONS = EnumSet.of(
+            Permission.VIEW_CHANNEL,
+            Permission.MANAGE_CHANNEL,
+            Permission.MESSAGE_SEND,
+            Permission.MESSAGE_HISTORY,
+            Permission.MESSAGE_ATTACH_FILES,
+            Permission.MESSAGE_EMBED_LINKS
+    );
 
     private final Guild guild;
     private final @Nullable Member invokingMember;
@@ -62,10 +70,14 @@ public final class JdaTicketGuildDirectory implements TicketGuildDirectory {
     public ResourceResult createCategory(String guildId, @Nullable String expectedApplicationId, String name,
                                          String supportRoleId) {
         try {
-            Category category = guild.createCategory(name)
+            var action = guild.createCategory(name)
                     .addPermissionOverride(guild.getPublicRole(), null, EnumSet.of(Permission.VIEW_CHANNEL))
-                    .addRolePermissionOverride(Long.parseUnsignedLong(supportRoleId), SUPPORT_PERMISSIONS, null)
-                    .complete();
+                    .addRolePermissionOverride(Long.parseUnsignedLong(supportRoleId), SUPPORT_PERMISSIONS, null);
+            Member self = guild.getSelfMember();
+            if (self != null) {
+                action = action.addMemberPermissionOverride(self.getIdLong(), BOT_CATEGORY_PERMISSIONS, null);
+            }
+            Category category = action.complete();
             return new ResourceResult.Created(category.getId());
         } catch (RuntimeException failure) {
             return mapFailure(failure);

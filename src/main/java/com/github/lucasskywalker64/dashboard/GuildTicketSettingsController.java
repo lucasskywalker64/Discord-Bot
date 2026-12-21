@@ -42,17 +42,18 @@ class GuildTicketSettingsController {
 
     @GetMapping
     ResponseEntity<?> get(@AuthenticationPrincipal Principal principal, @PathVariable String guildId) {
-        return respondSettings(handler.get(new GetTicketSettingsQuery(actor(principal), guildId), directory));
+        return respond(handler.get(new GetTicketSettingsQuery(actor(principal), guildId), directory),
+                GuildTicketSettingsController::toSettingsResponse);
     }
 
     @PostMapping("/setup")
     ResponseEntity<?> setup(@AuthenticationPrincipal Principal principal, @PathVariable String guildId,
-                            @RequestBody SetupRequest request) {
+                            @RequestBody ConfigRequest request) {
         if (request == null || request.enrollment() == null) {
             return ResponseEntity.badRequest()
                     .body(new ErrorBody("invalid_request", "Enrollment is required."));
         }
-        return respondSettings(handler.setup(new SetupTicketSettingsCommand(
+        return respond(handler.setup(new SetupTicketSettingsCommand(
                 actor(principal),
                 guildId,
                 request.enrollment(),
@@ -63,12 +64,12 @@ class GuildTicketSettingsController {
                 request.autoCloseAfterHours(),
                 request.introMessage(),
                 request.panelTitle(),
-                request.panelDescription()), directory));
+                request.panelDescription()), directory), GuildTicketSettingsController::toSettingsResponse);
     }
 
     @PutMapping
     ResponseEntity<?> update(@AuthenticationPrincipal Principal principal, @PathVariable String guildId,
-                             @RequestBody UpdateRequest request) {
+                             @RequestBody ConfigRequest request) {
         if (request == null || request.enrollment() == null) {
             return ResponseEntity.badRequest()
                     .body(new ErrorBody("invalid_request", "Enrollment is required."));
@@ -79,7 +80,7 @@ class GuildTicketSettingsController {
                     .body(new ErrorBody("invalid_request",
                             "Category, support role, log channel, and ticket limits are required."));
         }
-        return respondSettings(handler.update(new UpdateTicketSettingsCommand(
+        return respond(handler.update(new UpdateTicketSettingsCommand(
                 actor(principal),
                 guildId,
                 request.enrollment(),
@@ -90,7 +91,7 @@ class GuildTicketSettingsController {
                 request.autoCloseAfterHours(),
                 true, request.introMessage(),
                 true, request.panelTitle(),
-                true, request.panelDescription()), directory));
+                true, request.panelDescription()), directory), GuildTicketSettingsController::toSettingsResponse);
     }
 
     @PostMapping("/panel")
@@ -100,13 +101,14 @@ class GuildTicketSettingsController {
             return ResponseEntity.badRequest()
                     .body(new ErrorBody("invalid_request", "Enrollment and target channel are required."));
         }
-        return respondPanel(handler.postPanel(new PostTicketPanelCommand(
+        return respond(handler.postPanel(new PostTicketPanelCommand(
                 actor(principal),
                 guildId,
                 request.enrollment(),
                 request.channelId(),
                 request.title(),
-                request.description()), directory));
+                request.description()), directory),
+                posted -> new PanelResponse(posted.guildId(), posted.channelId(), posted.messageId()));
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
@@ -120,30 +122,10 @@ class GuildTicketSettingsController {
                 principal.accountId(), principal.discord().id(), principal.sessionId(), principal.loginVersion());
     }
 
-    private static ResponseEntity<?> respondSettings(GuildOperationOutcome<TicketSettingsView> outcome) {
+    private static <T> ResponseEntity<?> respond(GuildOperationOutcome<T> outcome,
+                                                 java.util.function.Function<T, Object> onSuccess) {
         return switch (outcome) {
-            case GuildOperationOutcome.Success(var view) -> {
-                var c = view.configuration();
-                yield ResponseEntity.ok(new SettingsResponse(
-                        view.guildId(),
-                        view.enrollment(),
-                        view.configured(),
-                        c == null ? null : new ConfigResponse(
-                                c.categoryId(),
-                                c.supportRoleId(),
-                                c.logChannelId(),
-                                c.maxOpenTicketsPerUser(),
-                                c.autoCloseAfterHours(),
-                                c.introMessage(),
-                                c.panelTitle(),
-                                c.panelDescription()),
-                        view.categoryMissing(),
-                        view.supportRoleMissing(),
-                        view.logChannelMissing(),
-                        view.categories().stream().map(x -> new ResourceItem(x.id(), x.name())).toList(),
-                        view.textChannels().stream().map(x -> new ResourceItem(x.id(), x.name())).toList(),
-                        view.roles().stream().map(x -> new ResourceItem(x.id(), x.name())).toList()));
-            }
+            case GuildOperationOutcome.Success(var value) -> ResponseEntity.ok(onSuccess.apply(value));
             case GuildOperationOutcome.ValidationFailed(var code, var message) ->
                     ResponseEntity.status(HttpStatus.BAD_REQUEST).body(new ErrorBody(code, message));
             case GuildOperationOutcome.Unauthenticated(var code, var message) ->
@@ -157,36 +139,30 @@ class GuildTicketSettingsController {
         };
     }
 
-    private static ResponseEntity<?> respondPanel(GuildOperationOutcome<PostedPanelView> outcome) {
-        return switch (outcome) {
-            case GuildOperationOutcome.Success(var posted) ->
-                    ResponseEntity.ok(new PanelResponse(posted.guildId(), posted.channelId(), posted.messageId()));
-            case GuildOperationOutcome.ValidationFailed(var code, var message) ->
-                    ResponseEntity.status(HttpStatus.BAD_REQUEST).body(new ErrorBody(code, message));
-            case GuildOperationOutcome.Unauthenticated(var code, var message) ->
-                    ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(new ErrorBody(code, message));
-            case GuildOperationOutcome.Forbidden(_, var code, var message) ->
-                    ResponseEntity.status(HttpStatus.FORBIDDEN).body(new ErrorBody(code, message));
-            case GuildOperationOutcome.Conflict(_, var code, var message) ->
-                    ResponseEntity.status(HttpStatus.CONFLICT).body(new ErrorBody(code, message));
-            case GuildOperationOutcome.Unavailable(_, var code, var message) ->
-                    ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(new ErrorBody(code, message));
-        };
+    private static SettingsResponse toSettingsResponse(TicketSettingsView view) {
+        var c = view.configuration();
+        return new SettingsResponse(
+                view.guildId(),
+                view.enrollment(),
+                view.configured(),
+                c == null ? null : new ConfigResponse(
+                        c.categoryId(),
+                        c.supportRoleId(),
+                        c.logChannelId(),
+                        c.maxOpenTicketsPerUser(),
+                        c.autoCloseAfterHours(),
+                        c.introMessage(),
+                        c.panelTitle(),
+                        c.panelDescription()),
+                view.categoryMissing(),
+                view.supportRoleMissing(),
+                view.logChannelMissing(),
+                view.categories().stream().map(x -> new ResourceItem(x.id(), x.name())).toList(),
+                view.textChannels().stream().map(x -> new ResourceItem(x.id(), x.name())).toList(),
+                view.roles().stream().map(x -> new ResourceItem(x.id(), x.name())).toList());
     }
 
-    record SetupRequest(
-            @Nullable UUID enrollment,
-            @Nullable String categoryId,
-            @Nullable String supportRoleId,
-            @Nullable String logChannelId,
-            @Nullable Integer maxOpenTicketsPerUser,
-            @Nullable Integer autoCloseAfterHours,
-            @Nullable String introMessage,
-            @Nullable String panelTitle,
-            @Nullable String panelDescription
-    ) {}
-
-    record UpdateRequest(
+    record ConfigRequest(
             @Nullable UUID enrollment,
             @Nullable String categoryId,
             @Nullable String supportRoleId,

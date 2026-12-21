@@ -203,6 +203,14 @@ class TicketConfigurationHandlerTest {
             assertTrue(context.getBean(TicketRepository.class).findConfiguration(GUILD_A).isEmpty());
             directory.failLogCreation = false;
 
+            // Missing selected category during default log creation -> ValidationFailed (not bot_absent).
+            directory.logNotFound = true;
+            var missingSelectedCat = assertInstanceOf(GuildOperationOutcome.ValidationFailed.class, handler.setup(
+                    new SetupTicketSettingsCommand(fixtures.dashboardA(), GUILD_A, fixtures.enrollmentA(),
+                            CAT_1, ROLE_1, null, 3, 72, null, null, null), directory));
+            assertEquals("invalid_category", missingSelectedCat.code());
+            directory.logNotFound = false;
+
             // After Discord ownership transfer: browser owner is blocked, Discord admin still succeeds.
             var transferred = new FakeTicketDirectory(OWNER_B, Set.of(ADMIN_DISCORD_ONLY));
             var browserBlocked = assertInstanceOf(GuildOperationOutcome.Forbidden.class,
@@ -280,6 +288,7 @@ class TicketConfigurationHandlerTest {
         final List<String> deletedChannels = new ArrayList<>();
         final List<String> postedPanels = new ArrayList<>();
         boolean failLogCreation;
+        boolean logNotFound;
 
         FakeTicketDirectory(String ownerId, Set<String> admins) {
             this.ownerId = ownerId;
@@ -342,6 +351,9 @@ class TicketConfigurationHandlerTest {
         @Override
         public ResourceResult createLogChannel(String guildId, @Nullable String expectedApplicationId, String categoryId,
                                                String name) {
+            if (logNotFound) {
+                return new ResourceResult.NotFound();
+            }
             if (failLogCreation) {
                 return new ResourceResult.MissingPermissions();
             }

@@ -33,6 +33,7 @@ public class TicketList implements SubcommandModule {
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture
                 .supplyAsync(() -> ticketService.listOpenerTickets(
                         context.guildId(), context.actorId(), 1, gateway), executor)
-                .thenCompose(outcome -> TicketInteractionHandler.replyTicketList(hook, context.actorId(), outcome)));
+                .thenCompose(outcome -> TicketInteractionHandler.replyTicketList(
+                        hook, context.guildId(), context.actorId(), outcome)));
     }
 }

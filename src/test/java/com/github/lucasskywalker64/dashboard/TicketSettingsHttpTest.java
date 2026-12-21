@@ -208,6 +208,10 @@ class TicketSettingsHttpTest {
             assertFalse(setupBody.path("supportRoleMissing").asBoolean());
             assertFalse(setupBody.path("logChannelMissing").asBoolean());
             assertEquals(3, providers.discordMutations().size());
+            // Verify default category creation grants explicit access to the bot itself (non-admin bot safety).
+            String categoryBody = providers.discordMutations().get(1).body();
+            assertTrue(categoryBody.contains("\"id\":\"test-client\""), categoryBody);
+            assertTrue(categoryBody.contains("\"allow\":\"117776\""), categoryBody);
 
             // Browser PUT updates to existing guild resources + custom panel text.
             var putResp = ownerA.putJson("/dashboard/api/guilds/" + GUILD_A + "/settings/tickets",

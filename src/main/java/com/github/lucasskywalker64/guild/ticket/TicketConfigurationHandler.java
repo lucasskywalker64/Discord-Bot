@@ -130,7 +130,7 @@ public class TicketConfigurationHandler {
                 var roleResult = directory.createSupportRole(
                         command.guildId(), expectedAppId, TicketConstants.DEFAULT_SUPPORT_ROLE_NAME);
                 if (!(roleResult instanceof TicketGuildDirectory.ResourceResult.Created(var id))) {
-                    return mapResourceFailure(roleResult, "Unable to create the default support role in Discord.");
+                    return mapResourceFailure(roleResult, "Unable to create the default support role in Discord.", null, null);
                 }
                 supportRoleId = id;
                 createdRoleId = id;
@@ -142,7 +142,10 @@ public class TicketConfigurationHandler {
                         command.guildId(), expectedAppId, TicketConstants.DEFAULT_CATEGORY_NAME, supportRoleId);
                 if (!(categoryResult instanceof TicketGuildDirectory.ResourceResult.Created(var id))) {
                     cleanupDefaults(directory, command.guildId(), expectedAppId, null, null, createdRoleId);
-                    return mapResourceFailure(categoryResult, "Unable to create the default ticket category in Discord.");
+                    return mapResourceFailure(categoryResult,
+                            "Unable to create the default ticket category in Discord.",
+                            "invalid_support_role",
+                            "Choose an existing assignable role in this guild.");
                 }
                 categoryId = id;
                 createdCategoryId = id;
@@ -154,7 +157,10 @@ public class TicketConfigurationHandler {
                         command.guildId(), expectedAppId, categoryId, TicketConstants.DEFAULT_LOG_CHANNEL_NAME);
                 if (!(logResult instanceof TicketGuildDirectory.ResourceResult.Created(var id))) {
                     cleanupDefaults(directory, command.guildId(), expectedAppId, null, createdCategoryId, createdRoleId);
-                    return mapResourceFailure(logResult, "Unable to create the default ticket log channel in Discord.");
+                    return mapResourceFailure(logResult,
+                            "Unable to create the default ticket log channel in Discord.",
+                            "invalid_category",
+                            "Choose an existing category in this guild.");
                 }
                 logChannelId = id;
                 createdLogChannelId = id;
@@ -657,7 +663,10 @@ public class TicketConfigurationHandler {
     }
 
     private static GuildOperationOutcome<TicketSettingsView> mapResourceFailure(
-            TicketGuildDirectory.ResourceResult result, String permissionMessage) {
+            TicketGuildDirectory.ResourceResult result,
+            String permissionMessage,
+            @Nullable String notFoundCode,
+            @Nullable String notFoundMessage) {
         return switch (result) {
             case TicketGuildDirectory.ResourceResult.Created _ ->
                     throw new IllegalStateException("Unexpected Created result");
@@ -665,8 +674,10 @@ public class TicketConfigurationHandler {
                     GuildOperationOutcome.Conflict.Reason.DISCORD_PERMISSION_DENIED,
                     "discord_permission_denied",
                     permissionMessage + " Check the bot's Discord permissions.");
-            case TicketGuildDirectory.ResourceResult.NotFound _,
-                 TicketGuildDirectory.ResourceResult.Absent _ -> botAbsent();
+            case TicketGuildDirectory.ResourceResult.NotFound _ -> notFoundCode != null && notFoundMessage != null
+                    ? new GuildOperationOutcome.ValidationFailed<>(notFoundCode, notFoundMessage)
+                    : botAbsent();
+            case TicketGuildDirectory.ResourceResult.Absent _ -> botAbsent();
             case TicketGuildDirectory.ResourceResult.Unavailable _ -> discordUnavailable();
         };
     }

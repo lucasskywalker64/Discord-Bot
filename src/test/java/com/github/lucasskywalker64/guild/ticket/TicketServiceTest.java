@@ -138,7 +138,7 @@ class TicketServiceTest {
                 enteredCreate.countDown();
                 try {
                     assertTrue(releaseCreate.await(5, TimeUnit.SECONDS));
-                } catch (InterruptedException e) {
+                } catch (InterruptedException _) {
                     Thread.currentThread().interrupt();
                 }
             };
@@ -163,15 +163,78 @@ class TicketServiceTest {
                     service.listOpenerTickets(GUILD_A, OPENER, 1, gateway));
             assertEquals(0, listedDuringCreating.totalCount());
 
+            // Advance clock before retry to verify first_reply_deadline_at stays anchored to created_at.
+            Instant originalCreatedAt = clock.instant();
+            clock.advance(Duration.ofSeconds(10));
+
             // Retry recovers the existing correlated channel instead of creating a second channel!
             gateway.onCreateChannel = () -> {};
             var retried = assertInstanceOf(TicketService.CreationOutcome.Created.class,
                     service.createTicket(GUILD_A, OPENER, gateway));
             assertTrue(retried.recovered());
             assertEquals(1, retried.ticket().ticketNumber());
+            assertEquals(originalCreatedAt.plus(Duration.ofHours(72)), retried.ticket().firstReplyDeadlineAt());
             assertEquals(1, gateway.createdChannels.size());
             assertEquals(gateway.createdChannels.keySet().iterator().next(), retried.ticket().channelId());
             assertEquals(1, gateway.introPostCounts.getOrDefault(retried.ticket().channelId(), 0));
+        }
+    }
+
+    @Test
+    void fencesStaleLeaseDeletionAndLeaseClearingWhenRetryTakesOverAfterExpiry() throws Exception {
+        try (var context = startApplication(); var pool = Executors.newFixedThreadPool(2)) {
+            seedGuildsAndConfigs(context, 3, 3);
+            var service = context.getBean(TicketService.class);
+            var gateway = new FakeTicketGateway(CAT_A, ROLE_A, 8500);
+
+            // Case A: Thread 1 stalls past 30s lease, Thread 2 takes over, Thread 1 fails with DefiniteFailure
+            // and MUST NOT delete Thread 2's renewed reservation.
+            var t1Entered = new CountDownLatch(1);
+            var t1Release = new CountDownLatch(1);
+            var t2Entered = new CountDownLatch(1);
+            var t2Release = new CountDownLatch(1);
+            var callCount = new AtomicInteger(0);
+            gateway.customCreate = () -> {
+                int call = callCount.incrementAndGet();
+                if (call == 1) {
+                    t1Entered.countDown();
+                    try {
+                        assertTrue(t1Release.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException _) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return new TicketDiscordGateway.ChannelCreateResult.DefiniteFailure("Stale definite error");
+                }
+                t2Entered.countDown();
+                try {
+                    assertTrue(t2Release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException _) {
+                    Thread.currentThread().interrupt();
+                }
+                return new TicketDiscordGateway.ChannelCreateResult.Created("8501");
+            };
+
+            var t1 = CompletableFuture.supplyAsync(() -> service.createTicket(GUILD_A, OPENER, gateway), pool);
+            assertTrue(t1Entered.await(5, TimeUnit.SECONDS));
+
+            // Advance clock past 30s lease so Thread 2 can take over the reservation.
+            clock.advance(Duration.ofSeconds(31));
+            var t2 = CompletableFuture.supplyAsync(() -> service.createTicket(GUILD_A, OPENER, gateway), pool);
+            assertTrue(t2Entered.await(5, TimeUnit.SECONDS));
+
+            // Thread 1 finishes with DefiniteFailure while Thread 2 holds the renewed lease.
+            t1Release.countDown();
+            assertInstanceOf(TicketService.CreationOutcome.ResourcesMissing.class, t1.get(5, TimeUnit.SECONDS));
+
+            // Concurrent third click must still see Thread 2's active lease -> InProgress!
+            assertInstanceOf(TicketService.CreationOutcome.InProgress.class,
+                    service.createTicket(GUILD_A, OPENER, gateway));
+
+            // Thread 2 completes cleanly -> reservation was NOT deleted by Thread 1.
+            t2Release.countDown();
+            var t2Result = assertInstanceOf(TicketService.CreationOutcome.Created.class, t2.get(5, TimeUnit.SECONDS));
+            assertEquals("8501", t2Result.ticket().channelId());
+            assertEquals(1, t2Result.ticket().ticketNumber());
         }
     }
 
@@ -282,6 +345,7 @@ class TicketServiceTest {
         final List<Integer> loggedTicketNumbers = new ArrayList<>();
         volatile boolean loseNextCreateResponse;
         volatile Runnable onCreateChannel = () -> {};
+        volatile java.util.function.Supplier<ChannelCreateResult> customCreate;
 
         FakeTicketGateway(String existingCategoryId, String existingSupportRoleId, int startChannelId) {
             this.existingCategoryId = existingCategoryId;
@@ -311,6 +375,14 @@ class TicketServiceTest {
         @Override
         public ChannelCreateResult createTicketChannel(String categoryId, String channelName,
                                                        UUID correlationId, String openerId, String supportRoleId) {
+            if (customCreate != null) {
+                var result = customCreate.get();
+                if (result instanceof ChannelCreateResult.Created(var id)) {
+                    createdChannels.put(id, new CreatedChannel(id, categoryId, channelName,
+                            TicketConstants.correlationTopic(correlationId), openerId));
+                }
+                return result;
+            }
             onCreateChannel.run();
             String id = String.valueOf(channelSeq.incrementAndGet());
             createdChannels.put(id, new CreatedChannel(id, categoryId, channelName,

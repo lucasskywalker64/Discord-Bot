@@ -13,6 +13,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -61,6 +62,7 @@ public class TicketService {
         var reserved = (ReservationStep.Acquired) step;
         var reservation = reserved.reservation();
         var config = reserved.configuration();
+        Instant leaseUntil = Objects.requireNonNull(reservation.inFlightUntil(), "inFlightUntil");
         String expectedChannelName = TicketConstants.channelName(reservation.ticketNumber());
 
         String channelId = null;
@@ -76,21 +78,21 @@ public class TicketService {
             } catch (RuntimeException failure) {
                 log.warn("Failed searching Discord for correlated ticket channel guildId={} ticketNumber={}",
                         guildId, reservation.ticketNumber(), failure);
-                clearLeaseBestEffort(reservation.id());
+                clearLeaseBestEffort(reservation.id(), leaseUntil);
                 return new CreationOutcome.DiscordUnavailable();
             }
         }
 
         if (channelId == null) {
             if (!gateway.hasCategory(config.categoryId())) {
-                releaseReservationBestEffort(reservation.id());
+                releaseReservationBestEffort(reservation.id(), leaseUntil);
                 return new CreationOutcome.ResourcesMissing(
-                        "The configured ticket category is no longer available. Ask a server administrator to update ticket settings.");
+                        "The configured ticket category is no longer available. Ask a Discord administrator to update ticket settings.");
             }
             if (!gateway.hasSupportRole(config.supportRoleId())) {
-                releaseReservationBestEffort(reservation.id());
+                releaseReservationBestEffort(reservation.id(), leaseUntil);
                 return new CreationOutcome.ResourcesMissing(
-                        "The configured support role is no longer available. Ask a server administrator to update ticket settings.");
+                        "The configured support role is no longer available. Ask a Discord administrator to update ticket settings.");
             }
 
             TicketDiscordGateway.ChannelCreateResult created;
@@ -101,18 +103,18 @@ public class TicketService {
             } catch (RuntimeException failure) {
                 log.warn("Unexpected error creating Discord ticket channel guildId={} ticketNumber={}",
                         guildId, reservation.ticketNumber(), failure);
-                clearLeaseBestEffort(reservation.id());
+                clearLeaseBestEffort(reservation.id(), leaseUntil);
                 return new CreationOutcome.DiscordUnavailable();
             }
 
             switch (created) {
                 case TicketDiscordGateway.ChannelCreateResult.Created(var id) -> channelId = id;
                 case TicketDiscordGateway.ChannelCreateResult.DefiniteFailure(var message) -> {
-                    releaseReservationBestEffort(reservation.id());
+                    releaseReservationBestEffort(reservation.id(), leaseUntil);
                     return new CreationOutcome.ResourcesMissing(message);
                 }
                 case TicketDiscordGateway.ChannelCreateResult.AmbiguousFailure _ -> {
-                    clearLeaseBestEffort(reservation.id());
+                    clearLeaseBestEffort(reservation.id(), leaseUntil);
                     return new CreationOutcome.DiscordUnavailable();
                 }
             }
@@ -128,15 +130,15 @@ public class TicketService {
             introPosted = false;
         }
         if (!introPosted) {
-            clearLeaseBestEffort(reservation.id());
+            clearLeaseBestEffort(reservation.id(), leaseUntil);
             return new CreationOutcome.DiscordUnavailable();
         }
 
         String finalChannelId = channelId;
         boolean finalRecovered = recovered;
-        Instant deadline = clock.instant().plus(Duration.ofHours(config.autoCloseAfterHours()));
+        Instant deadline = reservation.createdAt().plus(Duration.ofHours(config.autoCloseAfterHours()));
         CreationOutcome finalized = runBounded(writeTransactions, () -> tickets
-                .completeReservationToPending(reservation.id(), finalChannelId, deadline)
+                .completeReservationToPending(reservation.id(), leaseUntil, finalChannelId, deadline)
                 .<CreationOutcome>map(ticket -> new CreationOutcome.Created(ticket, finalRecovered))
                 .orElseGet(CreationOutcome.StorageUnavailable::new),
                 CreationOutcome.StorageUnavailable::new);
@@ -200,7 +202,8 @@ public class TicketService {
         }
         var config = configOpt.get();
         int lockedCounter = tickets.lockGuildCounter(guildId);
-        Instant now = clock.instant();
+        // Truncate to PostgreSQL TIMESTAMPTZ microsecond precision so lease-fenced updates match exactly.
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
         Instant leaseUntil = now.plus(TicketConstants.RESERVATION_LEASE);
 
         var existingCreating = tickets.findCreatingReservation(guildId, openerId);
@@ -209,7 +212,7 @@ public class TicketService {
             if (existing.inFlightUntil() != null && existing.inFlightUntil().isAfter(now)) {
                 return new ReservationStep.Failed(new CreationOutcome.InProgress());
             }
-            tickets.updateReservationLease(existing.id(), leaseUntil);
+            tickets.renewReservationLease(existing.id(), leaseUntil);
             var renewed = new TicketRecord(
                     existing.id(), existing.guildId(), existing.ticketNumber(), existing.openerId(),
                     existing.channelId(), existing.status(), existing.correlationId(), leaseUntil,
@@ -228,17 +231,17 @@ public class TicketService {
         return new ReservationStep.Acquired(inserted, config, false);
     }
 
-    private void clearLeaseBestEffort(UUID ticketId) {
+    private void clearLeaseBestEffort(UUID ticketId, Instant expectedInFlightUntil) {
         try {
-            writeTransactions.executeWithoutResult(_ -> tickets.updateReservationLease(ticketId, null));
+            writeTransactions.executeWithoutResult(_ -> tickets.clearReservationLease(ticketId, expectedInFlightUntil));
         } catch (DataAccessException | TransactionException | PersistenceException failure) {
             log.warn("Failed clearing in-flight lease for ticket reservation {}", ticketId, failure);
         }
     }
 
-    private void releaseReservationBestEffort(UUID ticketId) {
+    private void releaseReservationBestEffort(UUID ticketId, Instant expectedInFlightUntil) {
         try {
-            writeTransactions.executeWithoutResult(_ -> tickets.deleteCreatingReservation(ticketId));
+            writeTransactions.executeWithoutResult(_ -> tickets.deleteCreatingReservation(ticketId, expectedInFlightUntil));
         } catch (DataAccessException | TransactionException | PersistenceException failure) {
             log.warn("Failed releasing ticket reservation {}", ticketId, failure);
         }

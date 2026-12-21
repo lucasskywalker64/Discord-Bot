@@ -25,6 +25,7 @@ import java.util.UUID;
 public final class JdaTicketGateway implements TicketDiscordGateway {
 
     private static final Logger log = LoggerFactory.getLogger(JdaTicketGateway.class);
+    private static final int INTRO_HISTORY_LOOKBACK = 5;
     static final EnumSet<Permission> PARTICIPANT_PERMISSIONS = EnumSet.of(
             Permission.VIEW_CHANNEL,
             Permission.MESSAGE_HISTORY,
@@ -33,11 +34,11 @@ public final class JdaTicketGateway implements TicketDiscordGateway {
     );
     static final EnumSet<Permission> BOT_PERMISSIONS = EnumSet.of(
             Permission.VIEW_CHANNEL,
+            Permission.MANAGE_CHANNEL,
             Permission.MESSAGE_HISTORY,
             Permission.MESSAGE_SEND,
             Permission.MESSAGE_ATTACH_FILES,
-            Permission.MANAGE_CHANNEL,
-            Permission.MANAGE_PERMISSIONS
+            Permission.MESSAGE_EMBED_LINKS
     );
 
     private final Guild guild;
@@ -97,7 +98,7 @@ public final class JdaTicketGateway implements TicketDiscordGateway {
         Category category = guild.getCategoryById(categoryId);
         if (category == null) {
             return new ChannelCreateResult.DefiniteFailure(
-                    "The configured ticket category is no longer available. Ask a server administrator to update ticket settings.");
+                    "The configured ticket category is no longer available. Ask a Discord administrator to update ticket settings.");
         }
         try {
             var action = category.createTextChannel(channelName)
@@ -113,7 +114,7 @@ public final class JdaTicketGateway implements TicketDiscordGateway {
             return new ChannelCreateResult.Created(created.getId());
         } catch (InsufficientPermissionException _) {
             return new ChannelCreateResult.DefiniteFailure(
-                    "The bot lacks Discord permissions to create ticket channels. Ask a server administrator to check permissions.");
+                    "The bot lacks Discord permissions to create ticket channels. Ask a Discord administrator to check permissions.");
         } catch (ErrorResponseException err) {
             ErrorResponse response = err.getErrorResponse();
             if (response == ErrorResponse.MISSING_PERMISSIONS
@@ -123,7 +124,7 @@ public final class JdaTicketGateway implements TicketDiscordGateway {
                     || response == ErrorResponse.MAX_CHANNELS
                     || response == ErrorResponse.INVALID_FORM_BODY) {
                 return new ChannelCreateResult.DefiniteFailure(
-                        "Unable to create the ticket channel due to Discord permissions or channel limits. Ask a server administrator to check ticket settings.");
+                        "Unable to create the ticket channel due to Discord permissions or channel limits. Ask a Discord administrator to check ticket settings.");
             }
             log.warn("Ambiguous Discord error creating ticket channel guildId={} name={}",
                     guild.getId(), channelName, err);
@@ -145,7 +146,7 @@ public final class JdaTicketGateway implements TicketDiscordGateway {
             Member self = guild.getSelfMember();
             long selfId = self == null ? -1L : self.getIdLong();
             if (selfId != -1L && channel.getHistory() != null) {
-                List<Message> recent = channel.getHistory().retrievePast(5).complete();
+                List<Message> recent = channel.getHistory().retrievePast(INTRO_HISTORY_LOOKBACK).complete();
                 boolean alreadyPosted = recent.stream().anyMatch(msg ->
                         msg.getAuthor() != null
                                 && msg.getAuthor().getIdLong() == selfId
