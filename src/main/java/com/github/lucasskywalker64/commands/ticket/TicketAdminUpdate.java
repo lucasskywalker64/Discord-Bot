@@ -79,7 +79,7 @@ public class TicketAdminUpdate implements SubcommandModule {
         var actor = new GuildActor.Discord(context.actorId(), context.enrollment());
         var directory = new JdaTicketGuildDirectory(guild, event.getMember());
         var command = new UpdateTicketSettingsCommand(
-                actor, context.guildId(), context.enrollment(),
+                actor, context.guildId(), context.enrollment(), null,
                 categoryId, supportRoleId, logChannelId, maxOpen, autoClose,
                 introSpecified, introMessage, false, null, false, null);
 

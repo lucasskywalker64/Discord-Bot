@@ -59,7 +59,9 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/discord/oauth2/applications/@me", request -> {
             if (!bot(request)) return;
             boolean other = "Bot other-token".equals(request.getRequestHeaders().getFirst("Authorization"));
-            respond(request, other ? "{\"id\":\"other-client\"}" : "{\"id\":\"test-client\"}");
+            respond(request, other
+                    ? "{\"id\":\"other-client\",\"bot\":{\"id\":\"other-bot-user\"}}"
+                    : "{\"id\":\"test-client\",\"bot\":{\"id\":\"test-bot-user\"}}");
         });
         server.createContext("/discord/guilds/", request -> {
             if (!bot(request)) return;

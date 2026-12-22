@@ -122,14 +122,14 @@ public class TicketService {
 
         String introDescription = TicketConstants.formatIntroDescription(
                 config.introMessage(), config.autoCloseAfterHours());
-        boolean introPosted;
+        TicketDiscordGateway.IntroPostResult introResult;
         try {
-            introPosted = gateway.ensureIntroPosted(channelId, config.supportRoleId(), introDescription);
+            introResult = gateway.ensureIntroPosted(channelId, openerId, config.supportRoleId(), introDescription);
         } catch (RuntimeException failure) {
             log.warn("Failed posting ticket intro message guildId={} channelId={}", guildId, channelId, failure);
-            introPosted = false;
+            introResult = new TicketDiscordGateway.IntroPostResult.Failed();
         }
-        if (!introPosted) {
+        if (!(introResult instanceof TicketDiscordGateway.IntroPostResult.Posted(var openerAlreadyMessaged))) {
             clearLeaseBestEffort(reservation.id(), leaseUntil);
             return new CreationOutcome.DiscordUnavailable();
         }
@@ -137,21 +137,36 @@ public class TicketService {
         String finalChannelId = channelId;
         boolean finalRecovered = recovered;
         Instant deadline = reservation.createdAt().plus(Duration.ofHours(config.autoCloseAfterHours()));
-        CreationOutcome finalized = runBounded(writeTransactions, () -> tickets
-                .completeReservationToPending(reservation.id(), leaseUntil, finalChannelId, deadline)
-                .<CreationOutcome>map(ticket -> new CreationOutcome.Created(ticket, finalRecovered))
-                .orElseGet(CreationOutcome.StorageUnavailable::new),
-                CreationOutcome.StorageUnavailable::new);
-
-        if (finalized instanceof CreationOutcome.Created(var ticket, _)) {
-            try {
-                gateway.logTicketCreated(config.logChannelId(), ticket.ticketNumber(), openerId);
-            } catch (RuntimeException failure) {
-                log.warn("Failed logging ticket creation guildId={} ticketNumber={}",
-                        guildId, ticket.ticketNumber(), failure);
+        Instant openedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        FinalizationStep finalization = runBounded(writeTransactions, () -> {
+            var completed = openerAlreadyMessaged
+                    ? tickets.completeReservationToOpen(reservation.id(), leaseUntil, finalChannelId, openedAt)
+                    : tickets.completeReservationToPending(reservation.id(), leaseUntil, finalChannelId, deadline);
+            if (completed.isPresent()) {
+                return new FinalizationStep.Completed(completed.get());
             }
+            boolean channelAdopted = tickets.findById(reservation.id())
+                    .map(existing -> finalChannelId.equals(existing.channelId()))
+                    .orElse(false);
+            return new FinalizationStep.LeaseLost(!finalRecovered && !channelAdopted);
+        }, FinalizationStep.StorageFailure::new);
+
+        if (finalization instanceof FinalizationStep.LeaseLost(var deleteDuplicate)) {
+            if (deleteDuplicate) {
+                gateway.deleteChannelBestEffort(finalChannelId);
+            }
+            return new CreationOutcome.StorageUnavailable();
         }
-        return finalized;
+        if (!(finalization instanceof FinalizationStep.Completed(var ticket))) {
+            return new CreationOutcome.StorageUnavailable();
+        }
+        try {
+            gateway.logTicketCreated(config.logChannelId(), ticket.ticketNumber(), openerId);
+        } catch (RuntimeException failure) {
+            log.warn("Failed logging ticket creation guildId={} ticketNumber={}",
+                    guildId, ticket.ticketNumber(), failure);
+        }
+        return new CreationOutcome.Created(ticket, finalRecovered);
     }
 
     public boolean markOpenedByOpenerMessage(String guildId, String channelId, String authorId) {
@@ -292,5 +307,13 @@ public class TicketService {
                         boolean resuming) implements ReservationStep {}
 
         record Failed(CreationOutcome outcome) implements ReservationStep {}
+    }
+
+    private sealed interface FinalizationStep {
+        record Completed(TicketRecord ticket) implements FinalizationStep {}
+
+        record LeaseLost(boolean deleteUnadoptedChannel) implements FinalizationStep {}
+
+        record StorageFailure() implements FinalizationStep {}
     }
 }

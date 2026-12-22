@@ -54,6 +54,8 @@ class DiscordGuilds implements GuildDirectory {
 
     record Access(String application, @Nullable String owner) {}
 
+    record BotIdentity(String applicationId, @Nullable String botUserId) {}
+
     String application(String token) {
         var application = api.get().uri("/oauth2/applications/@me").header("Authorization", token)
                 .retrieve().body(Application.class);
@@ -61,6 +63,25 @@ class DiscordGuilds implements GuildDirectory {
             throw new RestClientException("Invalid Discord application");
         }
         return application.id();
+    }
+
+    BotIdentity botIdentity(String token) {
+        var application = api.get().uri("/oauth2/applications/@me").header("Authorization", token)
+                .retrieve().body(Application.class);
+        if (application == null || application.id() == null || application.id().isBlank()) {
+            throw new RestClientException("Invalid Discord application");
+        }
+        String botUserId = application.bot() != null && application.bot().id() != null
+                && !application.bot().id().isBlank()
+                ? application.bot().id()
+                : selfUserId(token);
+        return new BotIdentity(application.id(), botUserId);
+    }
+
+    private @Nullable String selfUserId(String token) {
+        var user = api.get().uri("/users/@me").header("Authorization", token)
+                .retrieve().body(BotUser.class);
+        return user == null || user.id() == null || user.id().isBlank() ? null : user.id();
     }
 
     Access lookup(String guild) {
@@ -160,7 +181,8 @@ class DiscordGuilds implements GuildDirectory {
         }
     }
 
-    private record Application(String id) {}
+    private record Application(String id, @Nullable BotUser bot) {}
+    private record BotUser(@Nullable String id) {}
     private record DiscordError(int code) {}
     private record Membership(String id, @JsonProperty("owner_id") String owner) {}
     private record DiscordChannel(String id, @JsonProperty("guild_id") @Nullable String guildId, int type,

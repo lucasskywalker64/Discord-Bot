@@ -175,32 +175,42 @@ public class TicketConfigurationHandler {
                     autoClose,
                     normalizeOptionalText(command.introMessage()),
                     normalizeOptionalText(command.panelTitle()),
-                    normalizeOptionalText(command.panelDescription())
+                    normalizeOptionalText(command.panelDescription()),
+                    1
             );
 
             String finalCreatedCategory = createdCategoryId;
             String finalCreatedRole = createdRoleId;
             String finalCreatedLog = createdLogChannelId;
-            GuildOperationOutcome<TicketSettingsView> outcome = runBounded(writeTransactions, () -> {
+            SetupCommit commit = runBounded(writeTransactions, () -> {
                 TxAuth verified = verifyInTransaction(
                         command.actor(), command.guildId(), command.expectedEnrollment(), true);
                 if (verified instanceof TxAuth.Rejected(var rejected)) {
-                    return propagateFailure(rejected);
+                    return new SetupCommit.Failed(propagateFailure(rejected), null);
                 }
                 UUID enrollment = ((TxAuth.Valid) verified).enrollment();
                 if (!tickets.insertConfigurationIfAbsent(config)) {
-                    return alreadyConfigured();
+                    var winning = tickets.findConfiguration(command.guildId()).orElse(null);
+                    return new SetupCommit.Failed(alreadyConfigured(), winning);
                 }
-                return new GuildOperationOutcome.Success<>(buildView(
+                return new SetupCommit.Succeeded(buildView(
                         command.guildId(), enrollment, config, guildView,
                         finalCreatedCategory, finalCreatedRole, finalCreatedLog));
-            }, TicketConfigurationHandler::storageUnavailable);
+            }, () -> new SetupCommit.Failed(storageUnavailable(), null));
 
-            if (!(outcome instanceof GuildOperationOutcome.Success<TicketSettingsView>)) {
-                cleanupDefaults(directory, command.guildId(), expectedAppId,
-                        createdLogChannelId, createdCategoryId, createdRoleId);
+            if (commit instanceof SetupCommit.Succeeded(var view)) {
+                return new GuildOperationOutcome.Success<>(view);
             }
-            return outcome;
+            var failed = (SetupCommit.Failed) commit;
+            var winning = failed.winningConfiguration();
+            String cleanupLog = winning != null && Objects.equals(createdLogChannelId, winning.logChannelId())
+                    ? null : createdLogChannelId;
+            String cleanupCategory = winning != null && Objects.equals(createdCategoryId, winning.categoryId())
+                    ? null : createdCategoryId;
+            String cleanupRole = winning != null && Objects.equals(createdRoleId, winning.supportRoleId())
+                    ? null : createdRoleId;
+            cleanupDefaults(directory, command.guildId(), expectedAppId, cleanupLog, cleanupCategory, cleanupRole);
+            return failed.outcome();
         } catch (DataAccessException | TransactionException | PersistenceException failure) {
             log.warn("Ticket setup storage failure", failure);
             cleanupDefaults(directory, command.guildId(), expectedAppId,
@@ -258,6 +268,9 @@ public class TicketConfigurationHandler {
                 return notConfigured();
             }
             var existing = existingOpt.get();
+            if (command.expectedVersion() != null && command.expectedVersion() != existing.version()) {
+                return staleSettings();
+            }
             var updated = new TicketConfiguration(
                     command.guildId(),
                     command.categoryId() != null ? command.categoryId() : existing.categoryId(),
@@ -277,13 +290,17 @@ public class TicketConfigurationHandler {
                             : existing.panelTitle(),
                     command.panelDescriptionSpecified()
                             ? normalizeOptionalText(command.panelDescription())
-                            : existing.panelDescription()
+                            : existing.panelDescription(),
+                    existing.version()
             );
-            if (!tickets.updateConfiguration(updated)) {
-                return notConfigured();
+            var saved = tickets.updateConfiguration(updated, command.expectedVersion());
+            if (saved.isEmpty()) {
+                return tickets.findConfiguration(command.guildId()).isPresent()
+                        ? staleSettings()
+                        : notConfigured();
             }
             return new GuildOperationOutcome.Success<>(buildView(
-                    command.guildId(), enrollment, updated, guildView, null, null, null));
+                    command.guildId(), enrollment, saved.get(), guildView, null, null, null));
         }, TicketConfigurationHandler::storageUnavailable);
     }
 
@@ -744,6 +761,13 @@ public class TicketConfigurationHandler {
                 "Guild enrollment changed. Reload and try again.");
     }
 
+    private static <T> GuildOperationOutcome.Conflict<T> staleSettings() {
+        return new GuildOperationOutcome.Conflict<>(
+                GuildOperationOutcome.Conflict.Reason.STALE_SETTINGS,
+                "stale_settings",
+                "Ticket settings changed since you loaded them. Refresh and try again.");
+    }
+
     private static <T> GuildOperationOutcome.Conflict<T> alreadyConfigured() {
         return new GuildOperationOutcome.Conflict<>(
                 GuildOperationOutcome.Conflict.Reason.ALREADY_CONFIGURED,
@@ -802,5 +826,12 @@ public class TicketConfigurationHandler {
         record Valid(GuildConfigurationRepository.ClaimInfo claim) implements ClaimCheck {}
 
         record Rejected(GuildOperationOutcome<Void> outcome) implements ClaimCheck {}
+    }
+
+    private sealed interface SetupCommit {
+        record Succeeded(TicketSettingsView view) implements SetupCommit {}
+
+        record Failed(GuildOperationOutcome<TicketSettingsView> outcome,
+                      @Nullable TicketConfiguration winningConfiguration) implements SetupCommit {}
     }
 }

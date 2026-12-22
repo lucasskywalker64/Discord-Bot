@@ -209,6 +209,7 @@ class GuildEnrollments {
     void leave(UUID account, Claim current, @Nullable String destination, String action) {
         db.update("UPDATE guild_claim SET state='LEAVING' WHERE enrollment=?", current.enrollment());
         db.update("DELETE FROM guild_configuration WHERE guild_id=?", current.id());
+        db.update("DELETE FROM ticket WHERE guild_id=? AND status='CREATING'", current.id());
         db.update("DELETE FROM guild_preparation WHERE account_id=?", account);
         audit(account, current.id(), destination, action, "LEAVING");
     }

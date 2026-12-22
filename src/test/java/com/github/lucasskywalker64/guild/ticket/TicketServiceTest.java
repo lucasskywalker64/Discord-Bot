@@ -239,6 +239,56 @@ class TicketServiceTest {
     }
 
     @Test
+    void deletesUnadoptedDuplicateChannelOnConfirmedLeaseLossAndFinalizesDirectlyToOpenWhenOpenerAlreadyMessaged()
+            throws Exception {
+        try (var context = startApplication(); var pool = Executors.newFixedThreadPool(2)) {
+            seedGuildsAndConfigs(context, 3, 3);
+            var service = context.getBean(TicketService.class);
+            var gateway = new FakeTicketGateway(CAT_A, ROLE_A, 8600);
+
+            // Thread 1 stalls past 30s lease and later creates duplicate channel "8601";
+            // Thread 2 takes over, creates "8602", and finalizes first.
+            // Thread 1 must detect confirmed lease loss and delete unadopted duplicate "8601".
+            var t1Entered = new CountDownLatch(1);
+            var t1Release = new CountDownLatch(1);
+            var callCount = new AtomicInteger(0);
+            gateway.customCreate = () -> {
+                if (callCount.incrementAndGet() == 1) {
+                    t1Entered.countDown();
+                    try {
+                        assertTrue(t1Release.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException _) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return new TicketDiscordGateway.ChannelCreateResult.Created("8601");
+                }
+                return new TicketDiscordGateway.ChannelCreateResult.Created("8602");
+            };
+
+            var t1 = CompletableFuture.supplyAsync(() -> service.createTicket(GUILD_A, OPENER, gateway), pool);
+            assertTrue(t1Entered.await(5, TimeUnit.SECONDS));
+
+            clock.advance(Duration.ofSeconds(31));
+            var t2Result = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, gateway));
+            assertEquals("8602", t2Result.ticket().channelId());
+
+            t1Release.countDown();
+            assertInstanceOf(TicketService.CreationOutcome.StorageUnavailable.class, t1.get(5, TimeUnit.SECONDS));
+            assertEquals(List.of("8601"), gateway.deletedChannels);
+
+            // Opener already sent a message before finalization -> ticket finalizes directly to OPEN with null deadline.
+            gateway.customCreate = null;
+            gateway.openerAlreadyMessagedNext = true;
+            var openedImmediately = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, gateway));
+            assertEquals(TicketStatus.OPEN, openedImmediately.ticket().status());
+            assertNotNull(openedImmediately.ticket().openedAt());
+            assertNull(openedImmediately.ticket().firstReplyDeadlineAt());
+        }
+    }
+
+    @Test
     void releasesReservationOnMissingResourcesAndListsPaginatedTicketsWithoutActiveConfig() {
         try (var context = startApplication()) {
             seedGuildsAndConfigs(context, 1, 3);
@@ -343,7 +393,9 @@ class TicketServiceTest {
         final Set<String> existingTextChannels = ConcurrentHashMap.newKeySet();
         final Map<String, Integer> introPostCounts = new ConcurrentHashMap<>();
         final List<Integer> loggedTicketNumbers = new ArrayList<>();
+        final List<String> deletedChannels = new ArrayList<>();
         volatile boolean loseNextCreateResponse;
+        volatile boolean openerAlreadyMessagedNext;
         volatile Runnable onCreateChannel = () -> {};
         volatile java.util.function.Supplier<ChannelCreateResult> customCreate;
 
@@ -395,9 +447,17 @@ class TicketServiceTest {
         }
 
         @Override
-        public boolean ensureIntroPosted(String channelId, String supportRoleId, String introDescription) {
+        public IntroPostResult ensureIntroPosted(String channelId, String openerId,
+                                                 String supportRoleId, String introDescription) {
             introPostCounts.merge(channelId, 1, Integer::sum);
-            return true;
+            boolean alreadyMessaged = openerAlreadyMessagedNext;
+            openerAlreadyMessagedNext = false;
+            return new IntroPostResult.Posted(alreadyMessaged);
+        }
+
+        @Override
+        public void deleteChannelBestEffort(String channelId) {
+            deletedChannels.add(channelId);
         }
 
         @Override

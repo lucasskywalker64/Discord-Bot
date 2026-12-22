@@ -7,7 +7,8 @@ CREATE TABLE ticket_configuration (
     auto_close_after_hours INTEGER NOT NULL CHECK (auto_close_after_hours BETWEEN 1 AND 720),
     intro_message TEXT,
     panel_title VARCHAR(256),
-    panel_description TEXT
+    panel_description TEXT,
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)
 );
 
 CREATE TABLE ticket_counter (

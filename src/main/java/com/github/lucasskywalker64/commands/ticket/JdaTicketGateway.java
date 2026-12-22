@@ -21,11 +21,12 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 public final class JdaTicketGateway implements TicketDiscordGateway {
 
     private static final Logger log = LoggerFactory.getLogger(JdaTicketGateway.class);
-    private static final int INTRO_HISTORY_LOOKBACK = 5;
+    private static final int INTRO_HISTORY_LOOKBACK = 25;
     static final EnumSet<Permission> PARTICIPANT_PERMISSIONS = EnumSet.of(
             Permission.VIEW_CHANNEL,
             Permission.MESSAGE_HISTORY,
@@ -102,6 +103,7 @@ public final class JdaTicketGateway implements TicketDiscordGateway {
         }
         try {
             var action = category.createTextChannel(channelName)
+                    .clearPermissionOverrides()
                     .setTopic(TicketConstants.correlationTopic(correlationId))
                     .addPermissionOverride(guild.getPublicRole(), null, EnumSet.of(Permission.VIEW_CHANNEL))
                     .addMemberPermissionOverride(Long.parseUnsignedLong(openerId), PARTICIPANT_PERMISSIONS, null)
@@ -110,7 +112,9 @@ public final class JdaTicketGateway implements TicketDiscordGateway {
             if (self != null) {
                 action = action.addMemberPermissionOverride(self.getIdLong(), BOT_PERMISSIONS, null);
             }
-            TextChannel created = action.complete();
+            TextChannel created = action
+                    .timeout(TicketConstants.CHANNEL_CREATE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                    .complete();
             return new ChannelCreateResult.Created(created.getId());
         } catch (InsufficientPermissionException _) {
             return new ChannelCreateResult.DefiniteFailure(
@@ -137,35 +141,62 @@ public final class JdaTicketGateway implements TicketDiscordGateway {
     }
 
     @Override
-    public boolean ensureIntroPosted(String channelId, String supportRoleId, String introDescription) {
+    public IntroPostResult ensureIntroPosted(String channelId, String openerId,
+                                             String supportRoleId, String introDescription) {
         TextChannel channel = guild.getTextChannelById(channelId);
         if (channel == null) {
-            return false;
+            return new IntroPostResult.Failed();
         }
         try {
             Member self = guild.getSelfMember();
             long selfId = self == null ? -1L : self.getIdLong();
-            if (selfId != -1L && channel.getHistory() != null) {
-                List<Message> recent = channel.getHistory().retrievePast(INTRO_HISTORY_LOOKBACK).complete();
-                boolean alreadyPosted = recent.stream().anyMatch(msg ->
-                        msg.getAuthor() != null
-                                && msg.getAuthor().getIdLong() == selfId
-                                && !msg.getEmbeds().isEmpty());
-                if (alreadyPosted) {
-                    return true;
+            long openerIdLong = Long.parseUnsignedLong(openerId);
+            boolean alreadyPosted = false;
+            boolean openerMessaged = false;
+            var historyAction = channel.getHistoryFromBeginning(INTRO_HISTORY_LOOKBACK);
+            if (historyAction != null) {
+                var history = historyAction.complete();
+                List<Message> initial = history == null ? List.of() : history.getRetrievedHistory();
+                for (Message msg : initial) {
+                    var author = msg.getAuthor();
+                    if (author == null) {
+                        continue;
+                    }
+                    if (selfId != -1L && author.getIdLong() == selfId && !msg.getEmbeds().isEmpty()) {
+                        alreadyPosted = true;
+                    }
+                    if (!author.isBot() && !msg.isWebhookMessage() && author.getIdLong() == openerIdLong) {
+                        openerMessaged = true;
+                    }
                 }
             }
-            var embed = new EmbedBuilder()
-                    .setColor(TicketConstants.TICKET_EMBED_COLOR)
-                    .setDescription(introDescription)
-                    .build();
-            channel.sendMessage("-# ||<@&" + supportRoleId + ">||")
-                    .setEmbeds(embed)
-                    .complete();
-            return true;
+            if (!alreadyPosted) {
+                var embed = new EmbedBuilder()
+                        .setColor(TicketConstants.TICKET_EMBED_COLOR)
+                        .setDescription(introDescription)
+                        .build();
+                channel.sendMessage("-# ||<@&" + supportRoleId + ">||")
+                        .setEmbeds(embed)
+                        .complete();
+            }
+            return new IntroPostResult.Posted(openerMessaged);
         } catch (RuntimeException failure) {
             log.warn("Failed posting ticket intro guildId={} channelId={}", guild.getId(), channelId, failure);
-            return false;
+            return new IntroPostResult.Failed();
+        }
+    }
+
+    @Override
+    public void deleteChannelBestEffort(String channelId) {
+        TextChannel channel = guild.getTextChannelById(channelId);
+        if (channel == null) {
+            return;
+        }
+        try {
+            channel.delete().complete();
+        } catch (RuntimeException failure) {
+            log.warn("Best-effort cleanup failed for duplicate ticket channel guildId={} channelId={}",
+                    guild.getId(), channelId, failure);
         }
     }
 

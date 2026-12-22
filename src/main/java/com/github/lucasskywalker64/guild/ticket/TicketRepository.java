@@ -23,7 +23,8 @@ public class TicketRepository {
             rs.getInt("auto_close_after_hours"),
             rs.getString("intro_message"),
             rs.getString("panel_title"),
-            rs.getString("panel_description")
+            rs.getString("panel_description"),
+            rs.getInt("version")
     );
 
     private static final RowMapper<TicketRecord> TICKET_MAPPER = (rs, _) -> new TicketRecord(
@@ -51,7 +52,7 @@ public class TicketRepository {
         return db.query("""
                 SELECT guild_id, category_id, support_role_id, log_channel_id,
                        max_open_tickets_per_user, auto_close_after_hours,
-                       intro_message, panel_title, panel_description
+                       intro_message, panel_title, panel_description, version
                 FROM ticket_configuration
                 WHERE guild_id = ?
                 """, CONFIG_MAPPER, guildId).stream().findFirst();
@@ -82,19 +83,40 @@ public class TicketRepository {
         return inserted == 1;
     }
 
-    public boolean updateConfiguration(TicketConfiguration config) {
-        int updated = db.update("""
+    public Optional<TicketConfiguration> updateConfiguration(TicketConfiguration config,
+                                                             @Nullable Integer expectedVersion) {
+        if (expectedVersion != null) {
+            return db.query("""
+                    UPDATE ticket_configuration
+                    SET category_id = ?, support_role_id = ?, log_channel_id = ?,
+                        max_open_tickets_per_user = ?, auto_close_after_hours = ?,
+                        intro_message = ?, panel_title = ?, panel_description = ?,
+                        version = version + 1
+                    WHERE guild_id = ? AND version = ?
+                    RETURNING guild_id, category_id, support_role_id, log_channel_id,
+                              max_open_tickets_per_user, auto_close_after_hours,
+                              intro_message, panel_title, panel_description, version
+                    """, CONFIG_MAPPER,
+                    config.categoryId(), config.supportRoleId(), config.logChannelId(),
+                    config.maxOpenTicketsPerUser(), config.autoCloseAfterHours(),
+                    config.introMessage(), config.panelTitle(), config.panelDescription(),
+                    config.guildId(), expectedVersion).stream().findFirst();
+        }
+        return db.query("""
                 UPDATE ticket_configuration
                 SET category_id = ?, support_role_id = ?, log_channel_id = ?,
                     max_open_tickets_per_user = ?, auto_close_after_hours = ?,
-                    intro_message = ?, panel_title = ?, panel_description = ?
+                    intro_message = ?, panel_title = ?, panel_description = ?,
+                    version = version + 1
                 WHERE guild_id = ?
-                """,
+                RETURNING guild_id, category_id, support_role_id, log_channel_id,
+                          max_open_tickets_per_user, auto_close_after_hours,
+                          intro_message, panel_title, panel_description, version
+                """, CONFIG_MAPPER,
                 config.categoryId(), config.supportRoleId(), config.logChannelId(),
                 config.maxOpenTicketsPerUser(), config.autoCloseAfterHours(),
                 config.introMessage(), config.panelTitle(), config.panelDescription(),
-                config.guildId());
-        return updated == 1;
+                config.guildId()).stream().findFirst();
     }
 
     public int lockGuildCounter(String guildId) {
@@ -169,6 +191,15 @@ public class TicketRepository {
                 """, ticketId, Timestamp.from(expectedInFlightUntil)) == 1;
     }
 
+    public Optional<TicketRecord> findById(UUID ticketId) {
+        return db.query("""
+                SELECT id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id,
+                       in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at
+                FROM ticket
+                WHERE id = ?
+                """, TICKET_MAPPER, ticketId).stream().findFirst();
+    }
+
     public Optional<TicketRecord> completeReservationToPending(UUID ticketId, Instant expectedInFlightUntil,
                                                                String channelId, Instant firstReplyDeadlineAt) {
         return db.query("""
@@ -178,6 +209,19 @@ public class TicketRepository {
                 RETURNING id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id,
                           in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at
                 """, TICKET_MAPPER, channelId, Timestamp.from(firstReplyDeadlineAt),
+                ticketId, Timestamp.from(expectedInFlightUntil)).stream().findFirst();
+    }
+
+    public Optional<TicketRecord> completeReservationToOpen(UUID ticketId, Instant expectedInFlightUntil,
+                                                            String channelId, Instant openedAt) {
+        return db.query("""
+                UPDATE ticket
+                SET channel_id = ?, status = 'OPEN', in_flight_until = NULL,
+                    first_reply_deadline_at = NULL, opened_at = ?
+                WHERE id = ? AND status = 'CREATING' AND in_flight_until = ?
+                RETURNING id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id,
+                          in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at
+                """, TICKET_MAPPER, channelId, Timestamp.from(openedAt),
                 ticketId, Timestamp.from(expectedInFlightUntil)).stream().findFirst();
     }
 

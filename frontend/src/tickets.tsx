@@ -12,6 +12,7 @@ type TicketConfig = {
   introMessage: string | null;
   panelTitle: string | null;
   panelDescription: string | null;
+  version: number;
 };
 type TicketSettings = {
   guildId: string;
@@ -50,6 +51,8 @@ function errorMessage(status: number, body: ErrorBody, fallback: string): string
       return "No active enrolled guild is available. Review your guild enrollment first.";
     case "stale_enrollment":
       return "Guild enrollment changed. Reload ticket settings before saving again.";
+    case "stale_settings":
+      return "Ticket settings changed since you loaded them. Refresh resources and try again.";
     case "already_configured":
       return "Ticket settings are already configured. Refresh to edit them.";
     case "not_configured":
@@ -210,8 +213,8 @@ export function TicketsSettingsPanel({ csrf, onManageGuild, onBusyChange }: {
   async function submitConfig(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!settings) return;
-    const parsedMax = Number.parseInt(maxOpenTickets, 10);
-    const parsedHours = Number.parseInt(autoCloseHours, 10);
+    const parsedMax = Number(maxOpenTickets);
+    const parsedHours = Number(autoCloseHours);
     if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 25) {
       setSaveError("Maximum active tickets per user must be between 1 and 25.");
       return;
@@ -238,6 +241,7 @@ export function TicketsSettingsPanel({ csrf, onManageGuild, onBusyChange }: {
         },
         body: JSON.stringify({
           enrollment: settings.enrollment,
+          version: settings.configuration?.version ?? null,
           categoryId: categoryId === "" ? null : categoryId,
           supportRoleId: supportRoleId === "" ? null : supportRoleId,
           logChannelId: logChannelId === "" ? null : logChannelId,

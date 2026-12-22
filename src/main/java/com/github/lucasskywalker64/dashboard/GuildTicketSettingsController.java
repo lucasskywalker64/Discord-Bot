@@ -75,15 +75,17 @@ class GuildTicketSettingsController {
                     .body(new ErrorBody("invalid_request", "Enrollment is required."));
         }
         if (request.categoryId() == null || request.supportRoleId() == null || request.logChannelId() == null
-                || request.maxOpenTicketsPerUser() == null || request.autoCloseAfterHours() == null) {
+                || request.maxOpenTicketsPerUser() == null || request.autoCloseAfterHours() == null
+                || request.version() == null) {
             return ResponseEntity.badRequest()
                     .body(new ErrorBody("invalid_request",
-                            "Category, support role, log channel, and ticket limits are required."));
+                            "Category, support role, log channel, ticket limits, and version are required."));
         }
         return respond(handler.update(new UpdateTicketSettingsCommand(
                 actor(principal),
                 guildId,
                 request.enrollment(),
+                request.version(),
                 request.categoryId(),
                 request.supportRoleId(),
                 request.logChannelId(),
@@ -153,7 +155,8 @@ class GuildTicketSettingsController {
                         c.autoCloseAfterHours(),
                         c.introMessage(),
                         c.panelTitle(),
-                        c.panelDescription()),
+                        c.panelDescription(),
+                        c.version()),
                 view.categoryMissing(),
                 view.supportRoleMissing(),
                 view.logChannelMissing(),
@@ -164,6 +167,7 @@ class GuildTicketSettingsController {
 
     record ConfigRequest(
             @Nullable UUID enrollment,
+            @Nullable Integer version,
             @Nullable String categoryId,
             @Nullable String supportRoleId,
             @Nullable String logChannelId,
@@ -202,7 +206,8 @@ class GuildTicketSettingsController {
             int autoCloseAfterHours,
             @Nullable String introMessage,
             @Nullable String panelTitle,
-            @Nullable String panelDescription
+            @Nullable String panelDescription,
+            int version
     ) {}
 
     record ResourceItem(String id, String name) {}

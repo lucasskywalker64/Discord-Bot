@@ -82,21 +82,30 @@ class DiscordTicketDirectory implements TicketGuildDirectory {
     @Override
     public ResourceResult createCategory(String guildId, @Nullable String expectedApplicationId, String name,
                                          String supportRoleId) {
-        var overwrites = new ArrayList<Map<String, Object>>();
-        overwrites.add(Map.of(
-                "id", guildId, "type", OVERWRITE_ROLE_TYPE, "allow", "0", "deny", VIEW_CHANNEL_BIT));
-        overwrites.add(Map.of(
-                "id", supportRoleId, "type", OVERWRITE_ROLE_TYPE, "allow", SUPPORT_ROLE_BITS, "deny", "0"));
-        if (expectedApplicationId != null && !expectedApplicationId.isBlank()) {
+        try {
+            var verified = verifiedBot(expectedApplicationId);
+            if (verified == null) {
+                return new ResourceResult.Unavailable();
+            }
+            var overwrites = new ArrayList<Map<String, Object>>();
             overwrites.add(Map.of(
-                    "id", expectedApplicationId, "type", OVERWRITE_MEMBER_TYPE, "allow", BOT_CATEGORY_BITS, "deny", "0"));
+                    "id", guildId, "type", OVERWRITE_ROLE_TYPE, "allow", "0", "deny", VIEW_CHANNEL_BIT));
+            overwrites.add(Map.of(
+                    "id", supportRoleId, "type", OVERWRITE_ROLE_TYPE, "allow", SUPPORT_ROLE_BITS, "deny", "0"));
+            if (verified.botUserId() != null) {
+                overwrites.add(Map.of(
+                        "id", verified.botUserId(), "type", OVERWRITE_MEMBER_TYPE,
+                        "allow", BOT_CATEGORY_BITS, "deny", "0"));
+            }
+            var payload = Map.of(
+                    "name", name,
+                    "type", GUILD_CATEGORY_TYPE,
+                    "permission_overwrites", overwrites
+            );
+            return postDiscordResourceWithToken(verified.token(), "/guilds/{id}/channels", payload, false, guildId);
+        } catch (RestClientException _) {
+            return new ResourceResult.Unavailable();
         }
-        var payload = Map.of(
-                "name", name,
-                "type", GUILD_CATEGORY_TYPE,
-                "permission_overwrites", overwrites
-        );
-        return postDiscordResource(expectedApplicationId, "/guilds/{id}/channels", payload, false, guildId);
     }
 
     @Override
@@ -169,6 +178,15 @@ class DiscordTicketDirectory implements TicketGuildDirectory {
             if (token == null) {
                 return new ResourceResult.Unavailable();
             }
+            return postDiscordResourceWithToken(token, uriTemplate, payload, channelScoped, uriVars);
+        } catch (RestClientException _) {
+            return new ResourceResult.Unavailable();
+        }
+    }
+
+    private ResourceResult postDiscordResourceWithToken(String token, String uriTemplate,
+                                                        Object payload, boolean channelScoped, Object... uriVars) {
+        try {
             var created = discord.api().post().uri(uriTemplate, uriVars)
                     .header("Authorization", token)
                     .contentType(MediaType.APPLICATION_JSON)
@@ -183,6 +201,18 @@ class DiscordTicketDirectory implements TicketGuildDirectory {
         } catch (RestClientException _) {
             return new ResourceResult.Unavailable();
         }
+    }
+
+    private @Nullable VerifiedBot verifiedBot(@Nullable String expectedApplicationId) {
+        String token = discord.authorization();
+        if (expectedApplicationId == null) {
+            return null;
+        }
+        var identity = discord.botIdentity(token);
+        if (!identity.applicationId().equals(expectedApplicationId)) {
+            return null;
+        }
+        return new VerifiedBot(token, identity.botUserId());
     }
 
     private @Nullable String verifiedToken(@Nullable String expectedApplicationId) {
@@ -319,6 +349,7 @@ class DiscordTicketDirectory implements TicketGuildDirectory {
         }
     }
 
+    private record VerifiedBot(String token, @Nullable String botUserId) {}
     private record IdResponse(@Nullable String id) {}
     private record DiscordError(@Nullable Integer code) {}
     private record DiscordChannel(@Nullable String id, @JsonProperty("guild_id") @Nullable String guildId,

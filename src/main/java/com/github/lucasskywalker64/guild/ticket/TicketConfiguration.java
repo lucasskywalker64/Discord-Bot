@@ -13,7 +13,8 @@ public record TicketConfiguration(
         int autoCloseAfterHours,
         @Nullable String introMessage,
         @Nullable String panelTitle,
-        @Nullable String panelDescription
+        @Nullable String panelDescription,
+        int version
 ) {
     public TicketConfiguration {
         Objects.requireNonNull(guildId, "guildId");

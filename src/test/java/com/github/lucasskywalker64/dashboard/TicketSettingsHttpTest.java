@@ -34,6 +34,7 @@ import org.springframework.boot.tomcat.TomcatWebServer;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -208,19 +209,22 @@ class TicketSettingsHttpTest {
             assertFalse(setupBody.path("supportRoleMissing").asBoolean());
             assertFalse(setupBody.path("logChannelMissing").asBoolean());
             assertEquals(3, providers.discordMutations().size());
-            // Verify default category creation grants explicit access to the bot itself (non-admin bot safety).
+            // Verify default category creation grants explicit access to the bot user ID (not application ID).
             String categoryBody = providers.discordMutations().get(1).body();
-            assertTrue(categoryBody.contains("\"id\":\"test-client\""), categoryBody);
+            assertTrue(categoryBody.contains("\"id\":\"test-bot-user\""), categoryBody);
+            assertFalse(categoryBody.contains("\"id\":\"test-client\""), categoryBody);
             assertTrue(categoryBody.contains("\"allow\":\"117776\""), categoryBody);
+            assertEquals(1, setupBody.path("configuration").path("version").asInt());
 
             // Browser PUT updates to existing guild resources + custom panel text.
             var putResp = ownerA.putJson("/dashboard/api/guilds/" + GUILD_A + "/settings/tickets",
                     """
-                    {"enrollment":"%s","categoryId":"%s","supportRoleId":"%s","logChannelId":"%s",
+                    {"enrollment":"%s","version":1,"categoryId":"%s","supportRoleId":"%s","logChannelId":"%s",
                      "maxOpenTicketsPerUser":5,"autoCloseAfterHours":24,
                      "introMessage":"Updated intro","panelTitle":"Support Desk","panelDescription":"Click below."}
                     """.formatted(enrollmentA, CAT_1, ROLE_1, TEXT_1));
             assertEquals(200, putResp.statusCode(), putResp::body);
+            assertEquals(2, JSON.readTree(putResp.body()).path("configuration").path("version").asInt());
 
             // Browser POST /panel posts embed + createTicket button to Discord text channel.
             providers.clearDiscordMutations();
@@ -234,7 +238,7 @@ class TicketSettingsHttpTest {
             assertTrue(panelBody.contains("Support Desk"), panelBody);
             assertTrue(panelBody.contains("createTicket"), panelBody);
 
-            // Discord /ticket-admin update changes max-open-tickets-per-user and browser GET sees the exact change.
+            // Discord /ticket-admin update changes max-open-tickets-per-user and increments version to 3.
             var maxOpt = mock(OptionMapping.class);
             when(maxOpt.getName()).thenReturn("max-open-tickets-per-user");
             when(maxOpt.getAsInt()).thenReturn(7);
@@ -243,13 +247,23 @@ class TicketSettingsHttpTest {
 
             var afterDiscord = JSON.readTree(ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/tickets").body());
             assertEquals(7, afterDiscord.path("configuration").path("maxOpenTicketsPerUser").asInt());
+            assertEquals(3, afterDiscord.path("configuration").path("version").asInt());
             assertEquals(CAT_1, afterDiscord.path("configuration").path("categoryId").asString());
             assertEquals("Support Desk", afterDiscord.path("configuration").path("panelTitle").asString());
+
+            // Stale browser PUT with version 2 (loaded before Discord admin's update) -> 409 stale_settings.
+            var staleSettingsPut = ownerA.putJson("/dashboard/api/guilds/" + GUILD_A + "/settings/tickets",
+                    """
+                    {"enrollment":"%s","version":2,"categoryId":"%s","supportRoleId":"%s","logChannelId":"%s",
+                     "maxOpenTicketsPerUser":5,"autoCloseAfterHours":24}
+                    """.formatted(enrollmentA, CAT_1, ROLE_1, TEXT_1));
+            assertEquals(409, staleSettingsPut.statusCode());
+            assertEquals("stale_settings", JSON.readTree(staleSettingsPut.body()).path("code").asString());
 
             // Stale enrollment -> 409 stale_enrollment.
             var stalePut = ownerA.putJson("/dashboard/api/guilds/" + GUILD_A + "/settings/tickets",
                     """
-                    {"enrollment":"%s","categoryId":"%s","supportRoleId":"%s","logChannelId":"%s",
+                    {"enrollment":"%s","version":3,"categoryId":"%s","supportRoleId":"%s","logChannelId":"%s",
                      "maxOpenTicketsPerUser":5,"autoCloseAfterHours":24}
                     """.formatted(java.util.UUID.randomUUID(), CAT_1, ROLE_1, TEXT_1));
             assertEquals(409, stalePut.statusCode());
@@ -263,6 +277,20 @@ class TicketSettingsHttpTest {
                     """.formatted(enrollmentA, TEXT_2));
             assertEquals(409, deniedPanel.statusCode());
             assertEquals("discord_permission_denied", JSON.readTree(deniedPanel.body()).path("code").asString());
+
+            // Guild detachment revokes transient CREATING ticket reservations while retaining historical tickets.
+            var jdbc = application.getBean(JdbcTemplate.class);
+            jdbc.update("""
+                    INSERT INTO ticket(id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id, created_at)
+                    VALUES (gen_random_uuid(), ?, 1, '8001', NULL, 'CREATING', gen_random_uuid(), now()),
+                           (gen_random_uuid(), ?, 2, '8001', '77002', 'OPEN', gen_random_uuid(), now())
+                    """, GUILD_A, GUILD_A);
+            ownerA.reauthenticateAs(OWNER_A);
+            assertEquals(204, ownerA.postEmpty("/dashboard/api/guilds/detach?id=" + GUILD_A + "&enrollment=" + enrollmentA));
+            assertEquals(0, jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM ticket WHERE guild_id = ? AND status = 'CREATING'", Integer.class, GUILD_A));
+            assertEquals(1, jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM ticket WHERE guild_id = ? AND status = 'OPEN'", Integer.class, GUILD_A));
         }
     }
 
@@ -421,7 +449,15 @@ class TicketSettingsHttpTest {
         }
 
         void signInAs(String discordUserId) throws Exception {
-            var start = postForm("/dashboard/api/sign-in", Map.of());
+            oauthFlow("/dashboard/api/sign-in", discordUserId);
+        }
+
+        void reauthenticateAs(String discordUserId) throws Exception {
+            oauthFlow("/dashboard/api/reauthenticate", discordUserId);
+        }
+
+        private void oauthFlow(String startPath, String discordUserId) throws Exception {
+            var start = postForm(startPath, Map.of());
             assertEquals(303, start.statusCode());
             String location = start.headers().firstValue("Location").orElseThrow();
             String query = URI.create(location).getRawQuery();

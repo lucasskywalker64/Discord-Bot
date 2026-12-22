@@ -39,6 +39,7 @@ public final class TicketConstants {
     public static final int TICKET_EMBED_COLOR = 3066992;
 
     public static final Duration RESERVATION_LEASE = Duration.ofSeconds(30);
+    public static final Duration CHANNEL_CREATE_TIMEOUT = Duration.ofSeconds(20);
     public static final int LIST_PAGE_SIZE = 10;
     public static final String TOPIC_CORRELATION_PREFIX = "ticket-ref:";
 

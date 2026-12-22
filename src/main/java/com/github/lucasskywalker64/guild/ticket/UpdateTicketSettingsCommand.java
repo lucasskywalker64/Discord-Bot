@@ -10,6 +10,7 @@ public record UpdateTicketSettingsCommand(
         GuildActor actor,
         String guildId,
         UUID expectedEnrollment,
+        @Nullable Integer expectedVersion,
         @Nullable String categoryId,
         @Nullable String supportRoleId,
         @Nullable String logChannelId,

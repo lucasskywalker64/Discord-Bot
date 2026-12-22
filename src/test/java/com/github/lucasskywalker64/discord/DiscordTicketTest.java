@@ -1,7 +1,9 @@
 package com.github.lucasskywalker64.discord;
 
 import com.github.lucasskywalker64.DiscordBotApplication;
+import com.github.lucasskywalker64.commands.ticket.JdaTicketGateway;
 import com.github.lucasskywalker64.guild.ticket.TicketConstants;
+import com.github.lucasskywalker64.guild.ticket.TicketDiscordGateway;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.DiscordUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.SecretUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
@@ -31,7 +33,6 @@ import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
 import net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction;
 import net.dv8tion.jda.api.interactions.components.buttons.ButtonInteraction;
-import net.dv8tion.jda.api.requests.RestAction;
 import net.dv8tion.jda.api.requests.restaction.ChannelAction;
 import net.dv8tion.jda.api.requests.restaction.MessageCreateAction;
 import net.dv8tion.jda.api.requests.restaction.RoleAction;
@@ -65,6 +66,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -75,6 +77,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -144,10 +147,14 @@ class DiscordTicketTest {
             assertEquals("Ticket Created", slashCreated.getTitle());
             assertEquals("Opened a new ticket: <#" + TICKET_CHANNEL_2 + ">", slashCreated.getDescription());
 
-            // Verify explicit channel creation calls.
+            // Verify explicit channel creation calls clear inherited overrides and apply a bounded timeout.
             var category = guild.getCategoryById(CATEGORY_ID);
-            verify(category).createTextChannel("ticket-1");
-            verify(category).createTextChannel("ticket-2");
+            var action1 = category.createTextChannel("ticket-1");
+            var action2 = category.createTextChannel("ticket-2");
+            verify(action1).clearPermissionOverrides();
+            verify(action1).timeout(TicketConstants.CHANNEL_CREATE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            verify(action2).clearPermissionOverrides();
+            verify(action2).timeout(TicketConstants.CHANNEL_CREATE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
             // Opener sends first message in ticket-1 -> PENDING transitions to OPEN (synchronized without sleep).
             var msgEvent = mockGuildMessage(guild, TICKET_CHANNEL_1, MEMBER_USER, false);
@@ -245,6 +252,38 @@ class DiscordTicketTest {
         }
     }
 
+    @Test
+    void introRecoveryInspectsHistoryFromBeginningAndDetectsOpenerMessageWithoutReposting() {
+        var guild = mockGuild();
+        var channel = guild.getTextChannelById(TICKET_CHANNEL_1);
+        var botUser = mock(User.class);
+        when(botUser.getIdLong()).thenReturn(Long.parseUnsignedLong(BOT_USER));
+        when(botUser.isBot()).thenReturn(true);
+        var botIntro = mock(Message.class);
+        when(botIntro.getAuthor()).thenReturn(botUser);
+        when(botIntro.getEmbeds()).thenReturn(List.of(mock(MessageEmbed.class)));
+
+        var openerUser = mock(User.class);
+        when(openerUser.getIdLong()).thenReturn(Long.parseUnsignedLong(MEMBER_USER));
+        when(openerUser.isBot()).thenReturn(false);
+        var openerMsg = mock(Message.class);
+        when(openerMsg.getAuthor()).thenReturn(openerUser);
+        when(openerMsg.isWebhookMessage()).thenReturn(false);
+
+        var history = mock(MessageHistory.class);
+        when(history.getRetrievedHistory()).thenReturn(List.of(botIntro, openerMsg));
+        var retrieveAction = mock(MessageHistory.MessageRetrieveAction.class);
+        when(retrieveAction.complete()).thenReturn(history);
+        when(channel.getHistoryFromBeginning(25)).thenReturn(retrieveAction);
+
+        var gateway = new JdaTicketGateway(guild);
+        var result = assertInstanceOf(TicketDiscordGateway.IntroPostResult.Posted.class,
+                gateway.ensureIntroPosted(TICKET_CHANNEL_1, MEMBER_USER, SUPPORT_ROLE_ID, "Intro"));
+        assertTrue(result.openerAlreadyMessaged());
+        verify(channel).getHistoryFromBeginning(25);
+        verify(channel, never()).sendMessage(anyString());
+    }
+
     private Guild mockGuild() {
         var guild = mock(Guild.class);
         when(guild.getId()).thenReturn(GUILD_A);
@@ -285,10 +324,10 @@ class DiscordTicketTest {
         when(ticketChannel.getId()).thenReturn(TICKET_CHANNEL_1);
         when(ticketChannel.getName()).thenReturn("ticket-1");
         var history = mock(MessageHistory.class);
-        RestAction<List<Message>> historyAction = mock();
-        when(historyAction.complete()).thenReturn(List.of());
-        when(history.retrievePast(5)).thenReturn(historyAction);
-        when(ticketChannel.getHistory()).thenReturn(history);
+        when(history.getRetrievedHistory()).thenReturn(List.of());
+        var historyAction = mock(MessageHistory.MessageRetrieveAction.class);
+        when(historyAction.complete()).thenReturn(history);
+        when(ticketChannel.getHistoryFromBeginning(25)).thenReturn(historyAction);
         var pingSend = mock(MessageCreateAction.class, RETURNS_SELF);
         when(pingSend.complete()).thenReturn(mock(Message.class));
         when(ticketChannel.sendMessage(anyString())).thenReturn(pingSend);
@@ -296,7 +335,7 @@ class DiscordTicketTest {
         var ticketChannel2 = mock(TextChannel.class);
         when(ticketChannel2.getId()).thenReturn(TICKET_CHANNEL_2);
         when(ticketChannel2.getName()).thenReturn("ticket-2");
-        when(ticketChannel2.getHistory()).thenReturn(history);
+        when(ticketChannel2.getHistoryFromBeginning(25)).thenReturn(historyAction);
         when(ticketChannel2.sendMessage(anyString())).thenReturn(pingSend);
 
         ChannelAction<TextChannel> logAction = mock(RETURNS_SELF);

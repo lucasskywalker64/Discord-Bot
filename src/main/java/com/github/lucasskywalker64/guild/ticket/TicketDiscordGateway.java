@@ -17,7 +17,9 @@ public interface TicketDiscordGateway {
     ChannelCreateResult createTicketChannel(String categoryId, String channelName,
                                             UUID correlationId, String openerId, String supportRoleId);
 
-    boolean ensureIntroPosted(String channelId, String supportRoleId, String introDescription);
+    IntroPostResult ensureIntroPosted(String channelId, String openerId, String supportRoleId, String introDescription);
+
+    void deleteChannelBestEffort(String channelId);
 
     void logTicketCreated(String logChannelId, int ticketNumber, String openerId);
 
@@ -27,5 +29,11 @@ public interface TicketDiscordGateway {
         record DefiniteFailure(String message) implements ChannelCreateResult {}
 
         record AmbiguousFailure() implements ChannelCreateResult {}
+    }
+
+    sealed interface IntroPostResult {
+        record Posted(boolean openerAlreadyMessaged) implements IntroPostResult {}
+
+        record Failed() implements IntroPostResult {}
     }
 }

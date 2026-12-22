@@ -48,6 +48,7 @@ public sealed interface GuildOperationOutcome<T> {
             BOT_ABSENT,
             GUILD_NOT_ACTIVE,
             STALE_ENROLLMENT,
+            STALE_SETTINGS,
             ALREADY_CONFIGURED,
             NOT_CONFIGURED,
             DISCORD_PERMISSION_DENIED

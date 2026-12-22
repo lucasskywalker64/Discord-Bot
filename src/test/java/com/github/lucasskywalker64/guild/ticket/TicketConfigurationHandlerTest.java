@@ -106,9 +106,9 @@ class TicketConfigurationHandlerTest {
             assertEquals(autoRole, readView.configuration().supportRoleId());
             assertEquals(autoLog, readView.configuration().logChannelId());
 
-            // Partial update from Discord preserves omitted settings.
+            // Partial update from Discord preserves omitted settings and increments version 1 -> 2.
             var partial = assertInstanceOf(GuildOperationOutcome.Success.class, handler.update(
-                    new UpdateTicketSettingsCommand(discordAdmin, GUILD_A, fixtures.enrollmentA(),
+                    new UpdateTicketSettingsCommand(discordAdmin, GUILD_A, fixtures.enrollmentA(), null,
                             CAT_1, null, null, 5, null,
                             true, "Welcome! Share screenshots.", false, null, false, null),
                     directory));
@@ -119,10 +119,21 @@ class TicketConfigurationHandlerTest {
             assertEquals(5, partialConfig.maxOpenTicketsPerUser());
             assertEquals(72, partialConfig.autoCloseAfterHours());
             assertEquals("Welcome! Share screenshots.", partialConfig.introMessage());
+            assertEquals(2, partialConfig.version());
 
-            // Full update from browser updates remaining resources and clears introMessage when blank.
+            // Stale dashboard version (still 1 from before Discord admin's update) is rejected without overwriting.
+            var staleBrowser = assertInstanceOf(GuildOperationOutcome.Conflict.class, handler.update(
+                    new UpdateTicketSettingsCommand(fixtures.dashboardA(), GUILD_A, fixtures.enrollmentA(), 1,
+                            CAT_2, ROLE_2, TEXT_2, 10, 48,
+                            true, "Stale edit", true, "Stale", true, "Stale"),
+                    directory));
+            assertEquals(GuildOperationOutcome.Conflict.Reason.STALE_SETTINGS, staleBrowser.reason());
+            assertEquals("stale_settings", staleBrowser.code());
+            assertEquals(CAT_1, context.getBean(TicketRepository.class).findConfiguration(GUILD_A).orElseThrow().categoryId());
+
+            // Full update from browser with current version (2) succeeds and clears introMessage when blank.
             var browserUpdate = assertInstanceOf(GuildOperationOutcome.Success.class, handler.update(
-                    new UpdateTicketSettingsCommand(fixtures.dashboardA(), GUILD_A, fixtures.enrollmentA(),
+                    new UpdateTicketSettingsCommand(fixtures.dashboardA(), GUILD_A, fixtures.enrollmentA(), 2,
                             CAT_2, ROLE_2, TEXT_2, 10, 48,
                             true, "   ", true, "Need help?", true, "Press below."),
                     directory));
@@ -135,6 +146,7 @@ class TicketConfigurationHandlerTest {
             assertNull(browserConfig.introMessage());
             assertEquals("Need help?", browserConfig.panelTitle());
             assertEquals("Press below.", browserConfig.panelDescription());
+            assertEquals(3, browserConfig.version());
 
             // Post panel uses stored title/description by default and allows overrides.
             var posted = assertInstanceOf(GuildOperationOutcome.Success.class, handler.postPanel(
@@ -231,6 +243,39 @@ class TicketConfigurationHandlerTest {
         }
     }
 
+    @Test
+    void losingConcurrentSetupPreservesCreatedResourceAdoptedByWinningConfiguration() {
+        try (var context = startApplication()) {
+            var fixtures = seedTwoAccounts(context);
+            var handler = context.getBean(TicketConfigurationHandler.class);
+            var directory = new FakeTicketDirectory(OWNER_A, Set.of(ADMIN_DISCORD_ONLY));
+            var discordAdmin = new GuildActor.Discord(ADMIN_DISCORD_ONLY, fixtures.enrollmentA());
+
+            // While Setup A creates defaults, Setup B adopts Setup A's newly created role and wins insert first.
+            directory.onAfterCreateCategory = createdRoleId -> {
+                var winning = assertInstanceOf(GuildOperationOutcome.Success.class, handler.setup(
+                        new SetupTicketSettingsCommand(discordAdmin, GUILD_A, fixtures.enrollmentA(),
+                                CAT_1, createdRoleId, TEXT_1, 3, 72, null, null, null),
+                        directory));
+                assertEquals(createdRoleId, ((TicketSettingsView) winning.value()).configuration().supportRoleId());
+            };
+
+            var losing = assertInstanceOf(GuildOperationOutcome.Conflict.class, handler.setup(
+                    new SetupTicketSettingsCommand(fixtures.dashboardA(), GUILD_A, fixtures.enrollmentA(),
+                            null, null, null, 3, 72, null, null, null),
+                    directory));
+            assertEquals(GuildOperationOutcome.Conflict.Reason.ALREADY_CONFIGURED, losing.reason());
+
+            // Losing setup deleted its own unused category and log channel, but preserved the adopted role.
+            assertTrue(directory.deletedRoles.isEmpty());
+            assertEquals(2, directory.deletedChannels.size());
+            String storedRole = context.getBean(TicketRepository.class).findConfiguration(GUILD_A)
+                    .orElseThrow().supportRoleId();
+            assertEquals(directory.createdRoles.getFirst(), storedRole);
+            assertFalse(directory.deletedRoles.contains(storedRole));
+        }
+    }
+
     private Fixtures seedTwoAccounts(ConfigurableApplicationContext context) {
         var jdbc = context.getBean(JdbcTemplate.class);
         UUID accountA = UUID.randomUUID();
@@ -289,6 +334,7 @@ class TicketConfigurationHandlerTest {
         final List<String> postedPanels = new ArrayList<>();
         boolean failLogCreation;
         boolean logNotFound;
+        java.util.function.Consumer<String> onAfterCreateCategory;
 
         FakeTicketDirectory(String ownerId, Set<String> admins) {
             this.ownerId = ownerId;
@@ -345,6 +391,11 @@ class TicketConfigurationHandlerTest {
                                              String supportRoleId) {
             String id = String.valueOf(seq.incrementAndGet());
             createdCategories.add(id);
+            if (onAfterCreateCategory != null) {
+                var hook = onAfterCreateCategory;
+                onAfterCreateCategory = null;
+                hook.accept(supportRoleId);
+            }
             return new ResourceResult.Created(id);
         }
 
