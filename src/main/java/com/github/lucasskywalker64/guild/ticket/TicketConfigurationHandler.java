@@ -196,24 +196,24 @@ public class TicketConfigurationHandler {
                 return new SetupCommit.Succeeded(buildView(
                         command.guildId(), enrollment, config, guildView,
                         finalCreatedCategory, finalCreatedRole, finalCreatedLog));
-            }, () -> new SetupCommit.Failed(storageUnavailable(), null));
+            }, SetupCommit.StorageFailure::new);
 
-            if (commit instanceof SetupCommit.Succeeded(var view)) {
-                return new GuildOperationOutcome.Success<>(view);
-            }
-            var failed = (SetupCommit.Failed) commit;
-            var winning = failed.winningConfiguration();
-            String cleanupLog = winning != null && Objects.equals(createdLogChannelId, winning.logChannelId())
-                    ? null : createdLogChannelId;
-            String cleanupCategory = winning != null && Objects.equals(createdCategoryId, winning.categoryId())
-                    ? null : createdCategoryId;
-            String cleanupRole = winning != null && Objects.equals(createdRoleId, winning.supportRoleId())
-                    ? null : createdRoleId;
-            cleanupDefaults(directory, command.guildId(), expectedAppId, cleanupLog, cleanupCategory, cleanupRole);
-            return failed.outcome();
+            return switch (commit) {
+                case SetupCommit.Succeeded(var view) -> new GuildOperationOutcome.Success<>(view);
+                case SetupCommit.Failed(var outcome, var winning) -> {
+                    cleanupDefaultsPreserving(directory, command.guildId(), expectedAppId, winning,
+                            createdLogChannelId, createdCategoryId, createdRoleId);
+                    yield outcome;
+                }
+                case SetupCommit.StorageFailure _ -> {
+                    cleanupDefaultsAfterStorageFailure(directory, command.guildId(), expectedAppId,
+                            createdLogChannelId, createdCategoryId, createdRoleId);
+                    yield storageUnavailable();
+                }
+            };
         } catch (DataAccessException | TransactionException | PersistenceException failure) {
             log.warn("Ticket setup storage failure", failure);
-            cleanupDefaults(directory, command.guildId(), expectedAppId,
+            cleanupDefaultsAfterStorageFailure(directory, command.guildId(), expectedAppId,
                     createdLogChannelId, createdCategoryId, createdRoleId);
             return storageUnavailable();
         }
@@ -634,6 +634,41 @@ public class TicketConfigurationHandler {
                 guildId, enrollment, config, categoryMissing, roleMissing, logMissing, categories, textChannels, roles);
     }
 
+    private void cleanupDefaultsAfterStorageFailure(TicketGuildDirectory directory, String guildId,
+                                                    @Nullable String expectedAppId,
+                                                    @Nullable String createdLogChannelId,
+                                                    @Nullable String createdCategoryId,
+                                                    @Nullable String createdRoleId) {
+        if (createdLogChannelId == null && createdCategoryId == null && createdRoleId == null) {
+            return;
+        }
+        Optional<TicketConfiguration> stored;
+        try {
+            stored = Objects.requireNonNull(readTransactions.execute(_ -> tickets.findConfiguration(guildId)));
+        } catch (DataAccessException | TransactionException | PersistenceException readFailure) {
+            log.warn("Skipping ticket setup cleanup because storage remains unreachable guildId={}",
+                    guildId, readFailure);
+            return;
+        }
+        cleanupDefaultsPreserving(directory, guildId, expectedAppId, stored.orElse(null),
+                createdLogChannelId, createdCategoryId, createdRoleId);
+    }
+
+    private static void cleanupDefaultsPreserving(TicketGuildDirectory directory, String guildId,
+                                                  @Nullable String expectedAppId,
+                                                  @Nullable TicketConfiguration preserved,
+                                                  @Nullable String logChannelId,
+                                                  @Nullable String categoryId,
+                                                  @Nullable String roleId) {
+        String cleanupLog = preserved != null && Objects.equals(logChannelId, preserved.logChannelId())
+                ? null : logChannelId;
+        String cleanupCategory = preserved != null && Objects.equals(categoryId, preserved.categoryId())
+                ? null : categoryId;
+        String cleanupRole = preserved != null && Objects.equals(roleId, preserved.supportRoleId())
+                ? null : roleId;
+        cleanupDefaults(directory, guildId, expectedAppId, cleanupLog, cleanupCategory, cleanupRole);
+    }
+
     private static void cleanupDefaults(TicketGuildDirectory directory, String guildId,
                                         @Nullable String expectedAppId,
                                         @Nullable String logChannelId,
@@ -833,5 +868,7 @@ public class TicketConfigurationHandler {
 
         record Failed(GuildOperationOutcome<TicketSettingsView> outcome,
                       @Nullable TicketConfiguration winningConfiguration) implements SetupCommit {}
+
+        record StorageFailure() implements SetupCommit {}
     }
 }

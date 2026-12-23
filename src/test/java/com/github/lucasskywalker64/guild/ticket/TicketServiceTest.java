@@ -8,6 +8,8 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -289,6 +291,85 @@ class TicketServiceTest {
     }
 
     @Test
+    void doesNotDeleteChannelWhileReplacementAttemptIsStillCreatingAndBlocksDetachDuringAdmission() throws Exception {
+        try (var context = startApplication(); var pool = Executors.newFixedThreadPool(2)) {
+            seedGuildsAndConfigs(context, 3, 3);
+            var service = context.getBean(TicketService.class);
+            var gateway = new FakeTicketGateway(CAT_A, ROLE_A, 8700);
+
+            // Thread 1 creates "8701" and pauses in ensureIntroPosted before finalization.
+            // Thread 2 renews the expired lease, recovers "8701", and pauses in ensureIntroPosted (row still CREATING).
+            // Thread 1 resumes, loses lease, sees status == CREATING, and MUST NOT delete "8701".
+            var introCall = new AtomicInteger(0);
+            var t1InIntro = new CountDownLatch(1);
+            var t1Resume = new CountDownLatch(1);
+            var t2InIntro = new CountDownLatch(1);
+            var t2Resume = new CountDownLatch(1);
+            gateway.onEnsureIntro = () -> {
+                int call = introCall.incrementAndGet();
+                try {
+                    if (call == 1) {
+                        t1InIntro.countDown();
+                        assertTrue(t1Resume.await(5, TimeUnit.SECONDS));
+                    } else if (call == 2) {
+                        t2InIntro.countDown();
+                        assertTrue(t2Resume.await(5, TimeUnit.SECONDS));
+                    }
+                } catch (InterruptedException _) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+
+            var t1 = CompletableFuture.supplyAsync(() -> service.createTicket(GUILD_A, OPENER, gateway), pool);
+            assertTrue(t1InIntro.await(5, TimeUnit.SECONDS));
+
+            clock.advance(Duration.ofSeconds(31));
+            var t2 = CompletableFuture.supplyAsync(() -> service.createTicket(GUILD_A, OPENER, gateway), pool);
+            assertTrue(t2InIntro.await(5, TimeUnit.SECONDS));
+
+            t1Resume.countDown();
+            assertInstanceOf(TicketService.CreationOutcome.StorageUnavailable.class, t1.get(5, TimeUnit.SECONDS));
+            assertTrue(gateway.deletedChannels.isEmpty(), "Channel still being adopted by CREATING retry must not be deleted");
+
+            t2Resume.countDown();
+            var t2Result = assertInstanceOf(TicketService.CreationOutcome.Created.class, t2.get(5, TimeUnit.SECONDS));
+            assertTrue(t2Result.recovered());
+            assertEquals("8701", t2Result.ticket().channelId());
+
+            // Verify findConfigurationForAdmission holds FOR SHARE lock blocking concurrent guild_configuration delete.
+            var repo = context.getBean(TicketRepository.class);
+            var jdbc = context.getBean(JdbcTemplate.class);
+            var tx = new TransactionTemplate(context.getBean(PlatformTransactionManager.class));
+            var lockHeld = new CountDownLatch(1);
+            var releaseLock = new CountDownLatch(1);
+            var deleteFinished = new CountDownLatch(1);
+
+            var admissionTx = CompletableFuture.runAsync(() -> tx.executeWithoutResult(_ -> {
+                assertTrue(repo.findConfigurationForAdmission(GUILD_A).isPresent());
+                lockHeld.countDown();
+                try {
+                    assertTrue(releaseLock.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException _) {
+                    Thread.currentThread().interrupt();
+                }
+            }), pool);
+            assertTrue(lockHeld.await(5, TimeUnit.SECONDS));
+
+            var deleteTx = CompletableFuture.runAsync(() -> tx.executeWithoutResult(_ -> {
+                jdbc.update("DELETE FROM guild_configuration WHERE guild_id = ?", GUILD_A);
+                deleteFinished.countDown();
+            }), pool);
+
+            // Delete must block while admission holds FOR SHARE on ticket_configuration.
+            assertFalse(deleteFinished.await(200, TimeUnit.MILLISECONDS));
+            releaseLock.countDown();
+            admissionTx.get(5, TimeUnit.SECONDS);
+            deleteTx.get(5, TimeUnit.SECONDS);
+            assertTrue(repo.findConfigurationForAdmission(GUILD_A).isEmpty());
+        }
+    }
+
+    @Test
     void releasesReservationOnMissingResourcesAndListsPaginatedTicketsWithoutActiveConfig() {
         try (var context = startApplication()) {
             seedGuildsAndConfigs(context, 1, 3);
@@ -397,6 +478,7 @@ class TicketServiceTest {
         volatile boolean loseNextCreateResponse;
         volatile boolean openerAlreadyMessagedNext;
         volatile Runnable onCreateChannel = () -> {};
+        volatile Runnable onEnsureIntro = () -> {};
         volatile java.util.function.Supplier<ChannelCreateResult> customCreate;
 
         FakeTicketGateway(String existingCategoryId, String existingSupportRoleId, int startChannelId) {
@@ -449,6 +531,7 @@ class TicketServiceTest {
         @Override
         public IntroPostResult ensureIntroPosted(String channelId, String openerId,
                                                  String supportRoleId, String introDescription) {
+            onEnsureIntro.run();
             introPostCounts.merge(channelId, 1, Integer::sum);
             boolean alreadyMessaged = openerAlreadyMessagedNext;
             openerAlreadyMessagedNext = false;

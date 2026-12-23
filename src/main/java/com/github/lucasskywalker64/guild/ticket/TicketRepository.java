@@ -58,6 +58,17 @@ public class TicketRepository {
                 """, CONFIG_MAPPER, guildId).stream().findFirst();
     }
 
+    public Optional<TicketConfiguration> findConfigurationForAdmission(String guildId) {
+        return db.query("""
+                SELECT guild_id, category_id, support_role_id, log_channel_id,
+                       max_open_tickets_per_user, auto_close_after_hours,
+                       intro_message, panel_title, panel_description, version
+                FROM ticket_configuration
+                WHERE guild_id = ?
+                FOR SHARE
+                """, CONFIG_MAPPER, guildId).stream().findFirst();
+    }
+
     public boolean lockActiveGuildEnrollment(String guildId, UUID enrollment) {
         return !db.queryForList("""
                 SELECT g.guild_id

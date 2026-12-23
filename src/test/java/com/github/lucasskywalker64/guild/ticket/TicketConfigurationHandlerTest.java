@@ -3,13 +3,18 @@ package com.github.lucasskywalker64.guild.ticket;
 import com.github.lucasskywalker64.DiscordBotApplication;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.GuildActor;
+import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.SpringApplication;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
+import org.springframework.transaction.support.DefaultTransactionStatus;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -17,9 +22,11 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -32,6 +39,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 @Testcontainers
 class TicketConfigurationHandlerTest {
@@ -274,6 +285,65 @@ class TicketConfigurationHandlerTest {
             assertEquals(directory.createdRoles.getFirst(), storedRole);
             assertFalse(directory.deletedRoles.contains(storedRole));
         }
+    }
+
+    @Test
+    void ambiguousSetupStorageFailurePreservesCommittedOrUnverifiableDefaultsAndCleansUpConfirmedUncommitted() {
+        var configs = mock(GuildConfigurationRepository.class);
+        var configuredGuilds = mock(ConfiguredGuilds.class);
+        when(configuredGuilds.contains(GUILD_A)).thenReturn(true);
+        var noOpTx = new AbstractPlatformTransactionManager() {
+            @Override protected Object doGetTransaction() { return new Object(); }
+            @Override protected void doBegin(Object transaction, TransactionDefinition definition) {}
+            @Override protected void doCommit(DefaultTransactionStatus status) {}
+            @Override protected void doRollback(DefaultTransactionStatus status) {}
+        };
+        UUID enrollment = UUID.randomUUID();
+        var admin = new GuildActor.Discord(ADMIN_DISCORD_ONLY, enrollment);
+        var cmd = new SetupTicketSettingsCommand(admin, GUILD_A, enrollment,
+                null, null, null, 3, 72, null, null, null);
+
+        // Case 1: commit ack lost after row actually committed -> follow-up read sees committed IDs and preserves them.
+        var committedRepo = mock(TicketRepository.class);
+        var dirCommitted = new FakeTicketDirectory(OWNER_A, Set.of(ADMIN_DISCORD_ONLY));
+        when(committedRepo.lockActiveGuildEnrollment(GUILD_A, enrollment)).thenReturn(true);
+        when(committedRepo.insertConfigurationIfAbsent(any())).thenAnswer(inv -> {
+            TicketConfiguration inserted = inv.getArgument(0);
+            when(committedRepo.findConfiguration(GUILD_A)).thenReturn(Optional.of(inserted));
+            throw new DataAccessResourceFailureException("lost commit ack");
+        });
+        when(committedRepo.findConfiguration(GUILD_A)).thenReturn(Optional.empty());
+        var handlerCommitted = new TicketConfigurationHandler(configs, committedRepo, configuredGuilds, noOpTx, Clock.systemUTC());
+        assertInstanceOf(GuildOperationOutcome.Unavailable.class, handlerCommitted.setup(cmd, dirCommitted));
+        assertTrue(dirCommitted.deletedRoles.isEmpty());
+        assertTrue(dirCommitted.deletedChannels.isEmpty());
+
+        // Case 2: storage stays unreachable during follow-up read -> skip destructive cleanup.
+        var unreachableRepo = mock(TicketRepository.class);
+        var dirUnreachable = new FakeTicketDirectory(OWNER_A, Set.of(ADMIN_DISCORD_ONLY));
+        when(unreachableRepo.lockActiveGuildEnrollment(GUILD_A, enrollment)).thenReturn(true);
+        when(unreachableRepo.findConfiguration(GUILD_A))
+                .thenReturn(Optional.empty())
+                .thenThrow(new DataAccessResourceFailureException("db still down"));
+        when(unreachableRepo.insertConfigurationIfAbsent(any()))
+                .thenThrow(new DataAccessResourceFailureException("lost connection"));
+        var handlerUnreachable = new TicketConfigurationHandler(configs, unreachableRepo, configuredGuilds, noOpTx, Clock.systemUTC());
+        assertInstanceOf(GuildOperationOutcome.Unavailable.class, handlerUnreachable.setup(cmd, dirUnreachable));
+        assertTrue(dirUnreachable.deletedRoles.isEmpty());
+        assertTrue(dirUnreachable.deletedChannels.isEmpty());
+
+        // Case 3: storage failure confirmed uncommitted by follow-up empty read -> clean up all 3 created defaults.
+        var uncommittedRepo = mock(TicketRepository.class);
+        var dirUncommitted = new FakeTicketDirectory(OWNER_A, Set.of(ADMIN_DISCORD_ONLY));
+        when(uncommittedRepo.lockActiveGuildEnrollment(GUILD_A, enrollment)).thenReturn(true);
+        when(uncommittedRepo.findConfiguration(GUILD_A)).thenReturn(Optional.empty());
+        when(uncommittedRepo.insertConfigurationIfAbsent(eq(new TicketConfiguration(
+                GUILD_A, "7002", "7001", "7003", 3, 72, null, null, null, 1))))
+                .thenThrow(new DataAccessResourceFailureException("rolled back"));
+        var handlerUncommitted = new TicketConfigurationHandler(configs, uncommittedRepo, configuredGuilds, noOpTx, Clock.systemUTC());
+        assertInstanceOf(GuildOperationOutcome.Unavailable.class, handlerUncommitted.setup(cmd, dirUncommitted));
+        assertEquals(List.of("7001"), dirUncommitted.deletedRoles);
+        assertEquals(List.of("7003", "7002"), dirUncommitted.deletedChannels);
     }
 
     private Fixtures seedTwoAccounts(ConfigurableApplicationContext context) {

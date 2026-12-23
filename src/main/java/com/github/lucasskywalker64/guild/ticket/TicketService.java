@@ -145,10 +145,12 @@ public class TicketService {
             if (completed.isPresent()) {
                 return new FinalizationStep.Completed(completed.get());
             }
-            boolean channelAdopted = tickets.findById(reservation.id())
-                    .map(existing -> finalChannelId.equals(existing.channelId()))
-                    .orElse(false);
-            return new FinalizationStep.LeaseLost(!finalRecovered && !channelAdopted);
+            var existingOpt = tickets.findById(reservation.id());
+            boolean safeToDeleteDuplicate = !finalRecovered && (existingOpt.isEmpty()
+                    || (existingOpt.get().status() != TicketStatus.CREATING
+                    && existingOpt.get().channelId() != null
+                    && !finalChannelId.equals(existingOpt.get().channelId())));
+            return new FinalizationStep.LeaseLost(safeToDeleteDuplicate);
         }, FinalizationStep.StorageFailure::new);
 
         if (finalization instanceof FinalizationStep.LeaseLost(var deleteDuplicate)) {
@@ -211,7 +213,7 @@ public class TicketService {
     }
 
     private ReservationStep acquireReservation(String guildId, String openerId) {
-        var configOpt = tickets.findConfiguration(guildId);
+        var configOpt = tickets.findConfigurationForAdmission(guildId);
         if (configOpt.isEmpty()) {
             return new ReservationStep.Failed(new CreationOutcome.NotConfigured());
         }
