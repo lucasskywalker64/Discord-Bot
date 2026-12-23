@@ -39,10 +39,10 @@ public interface TicketStaffGateway {
     sealed interface PermissionUpdateResult {
         record Updated() implements PermissionUpdateResult {}
 
-        record ChannelMissing() implements PermissionUpdateResult {}
+        record ChannelMissing(List<String> confirmedUserIds) implements PermissionUpdateResult {}
 
-        record MissingPermissions() implements PermissionUpdateResult {}
+        record MissingPermissions(List<String> confirmedUserIds) implements PermissionUpdateResult {}
 
-        record Unavailable() implements PermissionUpdateResult {}
+        record Unavailable(List<String> confirmedUserIds) implements PermissionUpdateResult {}
     }
 }

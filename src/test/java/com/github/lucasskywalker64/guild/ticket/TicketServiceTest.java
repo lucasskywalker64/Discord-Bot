@@ -684,11 +684,24 @@ class TicketServiceTest {
                 jdbc.execute("ALTER TABLE ticket_configuration_down RENAME TO ticket_configuration");
             }
 
+            // Leading-zero padded aliases of opener and bot are rejected on both add and remove.
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, "0" + OPENER, staff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, "0" + botId, staff, staffGateway));
+            assertTrue(staffGateway.addedOverrides.isEmpty());
+
             // Discord override failure leaves PostgreSQL unchanged.
-            staffGateway.nextAddResult = new TicketStaffGateway.PermissionUpdateResult.MissingPermissions();
+            staffGateway.nextAddResult = new TicketStaffGateway.PermissionUpdateResult.MissingPermissions(List.of());
             assertInstanceOf(TicketService.ParticipantOutcome.DiscordFailure.class,
                     service.addMembers(GUILD_A, channelId, false, "<@" + user1 + "> " + user2, staff, staffGateway));
             assertTrue(repo.listParticipantIds(ticket.id()).isEmpty());
+
+            // Partial-batch Discord failure persists already-confirmed IDs while reporting failure.
+            staffGateway.nextAddResult = new TicketStaffGateway.PermissionUpdateResult.Unavailable(List.of(user1));
+            assertInstanceOf(TicketService.ParticipantOutcome.DiscordUnavailable.class,
+                    service.addMembers(GUILD_A, channelId, false, "<@" + user1 + "> " + user2, staff, staffGateway));
+            assertEquals(List.of(user1), repo.listParticipantIds(ticket.id()));
             staffGateway.nextAddResult = new TicketStaffGateway.PermissionUpdateResult.Updated();
 
             // DB failure after Discord confirms add returns StorageUnavailable(true) without acknowledging success; retry reconciles.
@@ -706,17 +719,21 @@ class TicketServiceTest {
             assertEquals(List.of(user1, user2), reconciledAdd.userIds());
             assertEquals(List.of(user1, user2), repo.listParticipantIds(ticket.id()));
 
-            // Protected targets (opener, bot, role ID) rejected on remove.
+            // Protected targets (opener, bot, padded aliases, role ID) rejected on remove.
             assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
                     service.removeMembers(GUILD_A, channelId, false, OPENER, staff, staffGateway));
             assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.removeMembers(GUILD_A, channelId, false, "0" + OPENER, staff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
                     service.removeMembers(GUILD_A, channelId, false, botId, staff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.removeMembers(GUILD_A, channelId, false, "0" + botId, staff, staffGateway));
             assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
                     service.removeMembers(GUILD_A, channelId, false, ROLE_A, staff, staffGateway));
             assertEquals(List.of(user1, user2), repo.listParticipantIds(ticket.id()));
 
             // Failed Discord removal leaves ticket_participant untouched.
-            staffGateway.nextRemoveResult = new TicketStaffGateway.PermissionUpdateResult.Unavailable();
+            staffGateway.nextRemoveResult = new TicketStaffGateway.PermissionUpdateResult.Unavailable(List.of());
             assertInstanceOf(TicketService.ParticipantOutcome.DiscordUnavailable.class,
                     service.removeMembers(GUILD_A, channelId, false, user1, staff, staffGateway));
             assertEquals(List.of(user1, user2), repo.listParticipantIds(ticket.id()));
@@ -784,14 +801,22 @@ class TicketServiceTest {
                 }
             };
 
+            var secondReachedLockBoundary = new CountDownLatch(1);
+            var botIdCalls = new AtomicInteger();
+            staffGateway.onBotUserId = () -> {
+                if (botIdCalls.incrementAndGet() == 2) {
+                    secondReachedLockBoundary.countDown();
+                }
+            };
+
             var addFuture = CompletableFuture.supplyAsync(
                     () -> service.addMembers(GUILD_A, channelId, false, user1, staff, staffGateway), pool);
             assertTrue(firstEntered.await(5, TimeUnit.SECONDS));
 
             var removeFuture = CompletableFuture.supplyAsync(
                     () -> service.removeMembers(GUILD_A, channelId, false, user2, staff, staffGateway), pool);
-            // Give the second thread a brief window to attempt entering the critical section.
-            Thread.sleep(100);
+            assertTrue(secondReachedLockBoundary.await(5, TimeUnit.SECONDS));
+            assertFalse(removeFuture.isDone(), "Second operation must block while first holds the channel lock");
             assertEquals(1, maxObserved.get(), "Concurrent override updates on the same channel must not overlap");
 
             releaseFirst.countDown();
@@ -939,12 +964,16 @@ class TicketServiceTest {
         volatile PermissionUpdateResult nextAddResult = new PermissionUpdateResult.Updated();
         volatile PermissionUpdateResult nextRemoveResult = new PermissionUpdateResult.Updated();
         volatile Runnable onOverrideUpdate = () -> {};
+        volatile Runnable onBotUserId = () -> {};
 
         FakeStaffGateway(String botUserId) {
             this.botUserId = botUserId;
         }
 
-        @Override public String botUserId() { return botUserId; }
+        @Override public String botUserId() {
+            onBotUserId.run();
+            return botUserId;
+        }
 
         @Override
         public boolean removeClaimButton() {

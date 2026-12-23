@@ -20,15 +20,19 @@ import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
 import net.dv8tion.jda.api.exceptions.ErrorResponseException;
 import net.dv8tion.jda.api.exceptions.InsufficientPermissionException;
 import net.dv8tion.jda.api.interactions.InteractionHook;
-import net.dv8tion.jda.api.managers.channel.concrete.TextChannelManager;
 import net.dv8tion.jda.api.requests.ErrorResponse;
+import net.dv8tion.jda.api.requests.RestAction;
+import net.dv8tion.jda.api.requests.Route;
+import net.dv8tion.jda.internal.requests.restaction.AuditableRestActionImpl;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -41,15 +45,23 @@ public final class JdaTicketStaffGateway implements TicketStaffGateway {
     private final Guild guild;
     private final @Nullable Message sourceMessage;
     private final @Nullable InteractionHook hook;
+    private final OverrideDeleter overrideDeleter;
+    private final Map<String, Member> resolvedMembers = new HashMap<>();
 
     public JdaTicketStaffGateway(Guild guild) {
-        this(guild, null, null);
+        this(guild, null, null, JdaTicketStaffGateway::defaultDeleteOverride);
     }
 
     public JdaTicketStaffGateway(Guild guild, @Nullable Message sourceMessage, @Nullable InteractionHook hook) {
+        this(guild, sourceMessage, hook, JdaTicketStaffGateway::defaultDeleteOverride);
+    }
+
+    JdaTicketStaffGateway(Guild guild, @Nullable Message sourceMessage, @Nullable InteractionHook hook,
+                          OverrideDeleter overrideDeleter) {
         this.guild = Objects.requireNonNull(guild, "guild");
         this.sourceMessage = sourceMessage;
         this.hook = hook;
+        this.overrideDeleter = Objects.requireNonNull(overrideDeleter, "overrideDeleter");
     }
 
     @Override
@@ -134,7 +146,9 @@ public final class JdaTicketStaffGateway implements TicketStaffGateway {
             }
             if (member.getUser().isBot()) {
                 bots.add(userId);
+                continue;
             }
+            resolvedMembers.put(userId, member);
         }
         if (!missing.isEmpty() || !bots.isEmpty()) {
             return new MemberResolution.InvalidTargets(List.copyOf(missing), List.copyOf(bots));
@@ -168,37 +182,73 @@ public final class JdaTicketStaffGateway implements TicketStaffGateway {
     public PermissionUpdateResult addParticipantOverrides(String channelId, List<String> userIds) {
         TextChannel channel = guild.getTextChannelById(channelId);
         if (channel == null) {
-            return new PermissionUpdateResult.ChannelMissing();
+            return new PermissionUpdateResult.ChannelMissing(List.of());
         }
-        try {
-            TextChannelManager manager = channel.getManager();
-            for (String userId : userIds) {
-                manager = manager.putMemberPermissionOverride(
-                        Long.parseUnsignedLong(userId), JdaTicketGateway.PARTICIPANT_PERMISSIONS, null);
+        long timeoutMs = TicketConstants.PERMISSION_UPDATE_TIMEOUT.toMillis();
+        List<String> confirmed = new ArrayList<>();
+        for (String userId : userIds) {
+            try {
+                Member member = resolvedMembers.get(userId);
+                if (member == null) {
+                    member = guild.getMemberById(userId);
+                }
+                if (member == null) {
+                    member = guild.retrieveMemberById(userId)
+                            .timeout(timeoutMs, TimeUnit.MILLISECONDS)
+                            .complete();
+                }
+                if (member == null) {
+                    return new PermissionUpdateResult.Unavailable(List.copyOf(confirmed));
+                }
+                channel.upsertPermissionOverride(member)
+                        .setPermissions(JdaTicketGateway.PARTICIPANT_PERMISSIONS, List.of())
+                        .timeout(timeoutMs, TimeUnit.MILLISECONDS)
+                        .complete();
+                confirmed.add(userId);
+            } catch (RuntimeException failure) {
+                return mapPermissionFailure(channelId, failure, List.copyOf(confirmed));
             }
-            manager.timeout(TicketConstants.PERMISSION_UPDATE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).complete();
-            return new PermissionUpdateResult.Updated();
-        } catch (RuntimeException failure) {
-            return mapPermissionFailure(channelId, failure);
         }
+        return new PermissionUpdateResult.Updated();
     }
 
     @Override
     public PermissionUpdateResult removeParticipantOverrides(String channelId, List<String> userIds) {
         TextChannel channel = guild.getTextChannelById(channelId);
         if (channel == null) {
-            return new PermissionUpdateResult.ChannelMissing();
+            return new PermissionUpdateResult.ChannelMissing(List.of());
         }
-        try {
-            TextChannelManager manager = channel.getManager();
-            for (String userId : userIds) {
-                manager = manager.removePermissionOverride(Long.parseUnsignedLong(userId));
+        long timeoutMs = TicketConstants.PERMISSION_UPDATE_TIMEOUT.toMillis();
+        List<String> confirmed = new ArrayList<>();
+        for (String userId : userIds) {
+            try {
+                overrideDeleter.delete(guild, channel, userId)
+                        .timeout(timeoutMs, TimeUnit.MILLISECONDS)
+                        .complete();
+                confirmed.add(userId);
+            } catch (ErrorResponseException err) {
+                if (err.getErrorResponse() == ErrorResponse.UNKNOWN_OVERRIDE) {
+                    confirmed.add(userId);
+                    continue;
+                }
+                return mapPermissionFailure(channelId, err, List.copyOf(confirmed));
+            } catch (RuntimeException failure) {
+                return mapPermissionFailure(channelId, failure, List.copyOf(confirmed));
             }
-            manager.timeout(TicketConstants.PERMISSION_UPDATE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).complete();
-            return new PermissionUpdateResult.Updated();
-        } catch (RuntimeException failure) {
-            return mapPermissionFailure(channelId, failure);
         }
+        return new PermissionUpdateResult.Updated();
+    }
+
+    static RestAction<Void> defaultDeleteOverride(Guild guild, TextChannel channel, String userId) {
+        long targetId = Long.parseUnsignedLong(userId);
+        for (var override : channel.getMemberPermissionOverrides()) {
+            if (override.getIdLong() == targetId) {
+                return override.delete();
+            }
+        }
+        return new AuditableRestActionImpl<>(
+                guild.getJDA(),
+                Route.Channels.DELETE_PERM_OVERRIDE.compile(channel.getId(), userId));
     }
 
     static TicketStaffActor actorFrom(Guild guild, String userId, @Nullable Member member) {
@@ -238,22 +288,23 @@ public final class JdaTicketStaffGateway implements TicketStaffGateway {
         return new RemovalResult(List.copyOf(updated), removed);
     }
 
-    private PermissionUpdateResult mapPermissionFailure(String channelId, RuntimeException failure) {
+    private PermissionUpdateResult mapPermissionFailure(String channelId, RuntimeException failure,
+                                                        List<String> confirmedUserIds) {
         if (failure instanceof InsufficientPermissionException) {
-            return new PermissionUpdateResult.MissingPermissions();
+            return new PermissionUpdateResult.MissingPermissions(confirmedUserIds);
         }
         if (failure instanceof ErrorResponseException err) {
             ErrorResponse response = err.getErrorResponse();
             if (response == ErrorResponse.MISSING_PERMISSIONS || response == ErrorResponse.MISSING_ACCESS) {
-                return new PermissionUpdateResult.MissingPermissions();
+                return new PermissionUpdateResult.MissingPermissions(confirmedUserIds);
             }
             if (response == ErrorResponse.UNKNOWN_CHANNEL) {
-                return new PermissionUpdateResult.ChannelMissing();
+                return new PermissionUpdateResult.ChannelMissing(confirmedUserIds);
             }
         }
         log.warn("Failed updating ticket channel overrides guildId={} channelId={}",
                 guild.getId(), channelId, failure);
-        return new PermissionUpdateResult.Unavailable();
+        return new PermissionUpdateResult.Unavailable(confirmedUserIds);
     }
 
     private static @Nullable ActionRow asActionRow(MessageTopLevelComponent component) {
@@ -274,6 +325,11 @@ public final class JdaTicketStaffGateway implements TicketStaffGateway {
             return buttonId.equals(union.asButton().getCustomId());
         }
         return false;
+    }
+
+    @FunctionalInterface
+    interface OverrideDeleter {
+        RestAction<Void> delete(Guild guild, TextChannel channel, String userId);
     }
 
     record RemovalResult(List<MessageTopLevelComponent> components, boolean removed) {}

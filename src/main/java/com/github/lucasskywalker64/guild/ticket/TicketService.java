@@ -340,6 +340,12 @@ public class TicketService {
             }
             var failureOutcome = mapPermissionFailure(updated);
             if (failureOutcome != null) {
+                var confirmed = confirmedUserIds(updated);
+                if (!confirmed.isEmpty()) {
+                    Instant addedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+                    persistConfirmedBestEffort(ticket.id(), confirmed,
+                            () -> tickets.addParticipants(ticket.id(), confirmed, actor.userId(), addedAt));
+                }
                 return failureOutcome;
             }
 
@@ -411,6 +417,11 @@ public class TicketService {
             }
             var failureOutcome = mapPermissionFailure(updated);
             if (failureOutcome != null) {
+                var confirmed = confirmedUserIds(updated);
+                if (!confirmed.isEmpty()) {
+                    persistConfirmedBestEffort(ticket.id(), confirmed,
+                            () -> tickets.removeParticipants(ticket.id(), confirmed));
+                }
                 return failureOutcome;
             }
 
@@ -478,6 +489,24 @@ public class TicketService {
             return message;
         }
         return message.substring(0, maxLength - 3) + "...";
+    }
+
+    private static List<String> confirmedUserIds(TicketStaffGateway.PermissionUpdateResult result) {
+        return switch (result) {
+            case TicketStaffGateway.PermissionUpdateResult.Updated _ -> List.of();
+            case TicketStaffGateway.PermissionUpdateResult.ChannelMissing(var confirmed) -> confirmed;
+            case TicketStaffGateway.PermissionUpdateResult.MissingPermissions(var confirmed) -> confirmed;
+            case TicketStaffGateway.PermissionUpdateResult.Unavailable(var confirmed) -> confirmed;
+        };
+    }
+
+    private void persistConfirmedBestEffort(UUID ticketId, List<String> confirmedUserIds, Runnable writeAction) {
+        try {
+            writeTransactions.executeWithoutResult(_ -> writeAction.run());
+        } catch (DataAccessException | TransactionException | PersistenceException failure) {
+            log.warn("Failed persisting confirmed participant updates ticketId={} count={}",
+                    ticketId, confirmedUserIds.size(), failure);
+        }
     }
 
     private static @Nullable ParticipantOutcome mapPermissionFailure(

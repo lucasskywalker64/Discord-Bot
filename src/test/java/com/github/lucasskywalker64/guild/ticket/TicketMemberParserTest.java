@@ -34,9 +34,10 @@ class TicketMemberParserTest {
     }
 
     @Test
-    void rejectsUnrecognizedAndOverflowTokensAllOrNothing() {
+    void rejectsUnrecognizedOverflowAndNonCanonicalPaddedTokensAllOrNothing() {
         String input = "<@100000000000000001> alice <@&500000000000000001> <#600000000000000001> "
-                + "1234567890123456 123456789012345678901 99999999999999999999";
+                + "1234567890123456 123456789012345678901 99999999999999999999 "
+                + "0123456789012345678 00000000000000001 <@0123456789012345678>";
 
         var result = assertInstanceOf(TicketMemberParser.ParseResult.Invalid.class, TicketMemberParser.parse(input));
         assertEquals(List.of(
@@ -45,7 +46,10 @@ class TicketMemberParserTest {
                 "<#600000000000000001>",
                 "1234567890123456",
                 "123456789012345678901",
-                "99999999999999999999"
+                "99999999999999999999",
+                "0123456789012345678",
+                "00000000000000001",
+                "<@0123456789012345678>"
         ), result.invalidTokens());
     }
 }

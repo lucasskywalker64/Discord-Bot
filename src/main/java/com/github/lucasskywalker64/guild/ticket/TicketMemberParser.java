@@ -11,7 +11,7 @@ import java.util.regex.Pattern;
 public final class TicketMemberParser {
 
     private static final Pattern SPLIT_PATTERN = Pattern.compile("[\\s,]+");
-    private static final Pattern USER_TOKEN_PATTERN = Pattern.compile("^(?:<@!?(\\d{17,20})>|(\\d{17,20}))$");
+    private static final Pattern USER_TOKEN_PATTERN = Pattern.compile("^(?:<@!?([1-9]\\d{16,19})>|([1-9]\\d{16,19}))$");
 
     private TicketMemberParser() {}
 
