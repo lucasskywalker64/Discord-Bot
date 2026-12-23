@@ -459,7 +459,7 @@ class DiscordAdapterTest {
 
             var commands = ArgumentCaptor.forClass(CommandData[].class);
             verify(registration).addCommands(commands.capture());
-            assertEquals(4, commands.getValue().length);
+            assertEquals(5, commands.getValue().length);
             var tools = java.util.Arrays.stream(commands.getValue())
                     .filter(command -> "tools".equals(command.getName()))
                     .findFirst().orElseThrow();

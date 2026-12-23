@@ -1,20 +1,26 @@
 package com.github.lucasskywalker64.discord;
 
 import com.github.lucasskywalker64.DiscordBotApplication;
+import com.github.lucasskywalker64.commands.CommandRegistry;
 import com.github.lucasskywalker64.commands.ticket.JdaTicketGateway;
+import com.github.lucasskywalker64.commands.ticket.JdaTicketStaffGateway;
 import com.github.lucasskywalker64.guild.ticket.TicketConstants;
 import com.github.lucasskywalker64.guild.ticket.TicketDiscordGateway;
+import com.github.lucasskywalker64.guild.ticket.TicketStaffGateway;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.DiscordUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.SecretUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
 import net.dv8tion.jda.api.Permission;
+import net.dv8tion.jda.api.components.actionrow.ActionRow;
+import net.dv8tion.jda.api.components.buttons.Button;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.entities.MessageHistory;
+import net.dv8tion.jda.api.entities.PermissionOverride;
 import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.SelfMember;
 import net.dv8tion.jda.api.entities.User;
@@ -30,12 +36,16 @@ import net.dv8tion.jda.api.events.session.ReadyEvent;
 import net.dv8tion.jda.api.events.session.SessionState;
 import net.dv8tion.jda.api.hooks.EventListener;
 import net.dv8tion.jda.api.interactions.InteractionHook;
+import net.dv8tion.jda.api.interactions.commands.DefaultMemberPermissions;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
 import net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction;
 import net.dv8tion.jda.api.interactions.components.buttons.ButtonInteraction;
+import net.dv8tion.jda.api.managers.channel.concrete.TextChannelManager;
+import net.dv8tion.jda.api.requests.restaction.CacheRestAction;
 import net.dv8tion.jda.api.requests.restaction.ChannelAction;
 import net.dv8tion.jda.api.requests.restaction.MessageCreateAction;
 import net.dv8tion.jda.api.requests.restaction.RoleAction;
+import net.dv8tion.jda.api.requests.restaction.WebhookMessageCreateAction;
 import net.dv8tion.jda.api.requests.restaction.WebhookMessageEditAction;
 import net.dv8tion.jda.api.requests.restaction.interactions.MessageEditCallbackAction;
 import net.dv8tion.jda.api.requests.restaction.interactions.ReplyCallbackAction;
@@ -284,6 +294,158 @@ class DiscordTicketTest {
         verify(channel, never()).sendMessage(anyString());
     }
 
+    @Test
+    void registersTicketModWithEnabledPermissionsAndHandlesClaimAddAndRemoveEndToEnd() throws Exception {
+        provisionGuild();
+        try (var application = startApplication()) {
+            var registry = application.getBean(CommandRegistry.class);
+            var ticketMod = registry.definitions().stream()
+                    .filter(cmd -> "ticket-mod".equals(cmd.getName()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(DefaultMemberPermissions.ENABLED, ticketMod.getDefaultPermissions());
+            var subNames = ticketMod.toData().getArray("options");
+            assertEquals(2, subNames.length());
+
+            var guild = mockGuild();
+            var supportRole = guild.getRoleById(SUPPORT_ROLE_ID);
+            var ticketChannel = guild.getTextChannelById(TICKET_CHANNEL_1);
+            var manager = mock(TextChannelManager.class, RETURNS_SELF);
+            when(ticketChannel.getManager()).thenReturn(manager);
+            var roleOverride = mock(PermissionOverride.class);
+            when(roleOverride.getIdLong()).thenReturn(Long.parseUnsignedLong(SUPPORT_ROLE_ID));
+            when(ticketChannel.getRolePermissionOverrides()).thenReturn(List.of(roleOverride));
+
+            var participant1Id = "300000000000000051";
+            var departedId = "300000000000000052";
+            var staff1Id = "300000000000000061";
+            var staff2Id = "300000000000000062";
+            var participant1Member = mock(Member.class);
+            var participant1User = mock(User.class);
+            when(participant1User.isBot()).thenReturn(false);
+            when(participant1Member.getUser()).thenReturn(participant1User);
+            when(participant1Member.getId()).thenReturn(participant1Id);
+            // Miss cache for participant1 to verify retrieveMemberById fallback.
+            CacheRestAction<Member> retrieveMember = mock(RETURNS_SELF);
+            when(retrieveMember.complete()).thenReturn(participant1Member);
+            when(guild.getMemberById(participant1Id)).thenReturn(null);
+            when(guild.retrieveMemberById(participant1Id)).thenReturn(retrieveMember);
+
+            invokeSlash(guild, ADMIN_USER, true, "ticket-admin", "setup", List.of());
+            invokeButton(guild, MEMBER_USER, TicketConstants.CREATE_TICKET_BUTTON_ID);
+
+            // Intro message includes the Claim button.
+            var introSend = ticketChannel.sendMessage(anyString());
+            verify(ticketChannel).sendMessage("-# ||<@&" + SUPPORT_ROLE_ID + ">||");
+            var componentsCaptor = ArgumentCaptor.forClass(net.dv8tion.jda.api.components.MessageTopLevelComponent.class);
+            verify(introSend).setComponents(componentsCaptor.capture());
+            var introRow = (ActionRow) componentsCaptor.getValue();
+            assertEquals(TicketConstants.CLAIM_TICKET_BUTTON_ID, introRow.getButtons().getFirst().getCustomId());
+
+            // Unauthorized click is rejected ephemerally without editing the intro message.
+            var claimMessage = mock(Message.class);
+            when(claimMessage.getId()).thenReturn("99001");
+            when(claimMessage.getComponents()).thenReturn(List.of());
+            var unauthorized = invokeClaimButton(guild, TICKET_CHANNEL_1, MEMBER_USER, false, List.of(), claimMessage);
+            assertEquals("Only ticket staff can claim tickets.", unauthorized.ephemeralMessage());
+            verify(unauthorized.hook(), never()).editOriginalComponents(anyCollection());
+
+            // Authorized support-role staff with NO dashboard account claims ticket-1.
+            var claimEmbedAction = mock(MessageCreateAction.class, RETURNS_SELF);
+            when(claimEmbedAction.complete()).thenReturn(mock(Message.class));
+            when(ticketChannel.sendMessageEmbeds(any(MessageEmbed.class), any(MessageEmbed[].class)))
+                    .thenReturn(claimEmbedAction);
+            var claimMsgWithButton = mock(Message.class);
+            when(claimMsgWithButton.getId()).thenReturn("99002");
+            var unionRow = mock(net.dv8tion.jda.api.components.MessageTopLevelComponentUnion.class);
+            when(unionRow.getType()).thenReturn(net.dv8tion.jda.api.components.Component.Type.ACTION_ROW);
+            when(unionRow.asActionRow()).thenReturn(ActionRow.of(
+                    Button.success(TicketConstants.CLAIM_TICKET_BUTTON_ID, TicketConstants.CLAIM_TICKET_BUTTON_LABEL)));
+            when(claimMsgWithButton.getComponents()).thenReturn(List.of(unionRow));
+
+            var claimed = invokeClaimButton(guild, TICKET_CHANNEL_1, staff1Id, false, List.of(supportRole), claimMsgWithButton);
+            assertEquals(null, claimed.ephemeralMessage());
+            verify(claimed.hook()).editOriginalComponents(List.of());
+            var noticeCaptor = ArgumentCaptor.forClass(MessageEmbed.class);
+            verify(ticketChannel).sendMessageEmbeds(noticeCaptor.capture());
+            assertEquals("Ticket Claimed", noticeCaptor.getValue().getTitle());
+            assertEquals("Your ticket will be handled by <@" + staff1Id + ">.", noticeCaptor.getValue().getDescription());
+
+            // Second staff click receives ephemeral already-claimed reply without posting a second notice.
+            var secondClaim = invokeClaimButton(guild, TICKET_CHANNEL_1, staff2Id, false, List.of(supportRole), claimMessage);
+            assertEquals("This ticket has already been claimed by <@" + staff1Id + ">.", secondClaim.ephemeralMessage());
+            verify(ticketChannel, org.mockito.Mockito.times(1)).sendMessageEmbeds(any(MessageEmbed.class));
+
+            // /ticket-mod add-members defaults to invoking ticket channel and batches overrides.
+            var addMembersOpt = mock(OptionMapping.class);
+            when(addMembersOpt.getName()).thenReturn("members");
+            when(addMembersOpt.getAsString()).thenReturn("<@" + participant1Id + ">");
+            String addReply = invokeSlashInChannel(guild, TICKET_CHANNEL_1, staff1Id, false, List.of(supportRole),
+                    "ticket-mod", "add-members", List.of(addMembersOpt)).text();
+            assertEquals("Added <@" + participant1Id + "> to <#" + TICKET_CHANNEL_1 + ">.", addReply);
+            verify(guild).retrieveMemberById(participant1Id);
+            verify(manager).putMemberPermissionOverride(
+                    Long.parseUnsignedLong(participant1Id),
+                    EnumSet.of(Permission.VIEW_CHANNEL, Permission.MESSAGE_HISTORY,
+                            Permission.MESSAGE_SEND, Permission.MESSAGE_ATTACH_FILES),
+                    null);
+            verify(manager).timeout(TicketConstants.PERMISSION_UPDATE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            verify(manager).complete();
+
+            // /ticket-mod remove-members accepts explicit ticket-channel and departed raw user ID without touching role overrides.
+            var channelOpt = mock(OptionMapping.class);
+            var targetUnion = mock(GuildChannelUnion.class);
+            when(targetUnion.getGuild()).thenReturn(guild);
+            when(targetUnion.getId()).thenReturn(TICKET_CHANNEL_1);
+            when(channelOpt.getName()).thenReturn("ticket-channel");
+            when(channelOpt.getAsChannel()).thenReturn(targetUnion);
+            var removeMembersOpt = mock(OptionMapping.class);
+            when(removeMembersOpt.getName()).thenReturn("members");
+            when(removeMembersOpt.getAsString()).thenReturn(departedId + " " + participant1Id);
+            String removeReply = invokeSlashInChannel(guild, PANEL_CHANNEL_ID, staff1Id, false, List.of(supportRole),
+                    "ticket-mod", "remove-members", List.of(removeMembersOpt, channelOpt)).text();
+            assertEquals("Removed <@" + departedId + ">, <@" + participant1Id + "> from <#" + TICKET_CHANNEL_1 + ">.",
+                    removeReply);
+            verify(manager).removePermissionOverride(Long.parseUnsignedLong(departedId));
+            verify(manager).removePermissionOverride(Long.parseUnsignedLong(participant1Id));
+            verify(manager, never()).removePermissionOverride(Long.parseUnsignedLong(SUPPORT_ROLE_ID));
+
+            // Foreign guild ticket-channel is rejected cleanly.
+            var foreignGuild = mock(Guild.class);
+            when(foreignGuild.getId()).thenReturn("999999999999999997");
+            var foreignUnion = mock(GuildChannelUnion.class);
+            when(foreignUnion.getGuild()).thenReturn(foreignGuild);
+            when(foreignUnion.getId()).thenReturn(TICKET_CHANNEL_1);
+            var foreignChannelOpt = mock(OptionMapping.class);
+            when(foreignChannelOpt.getName()).thenReturn("ticket-channel");
+            when(foreignChannelOpt.getAsChannel()).thenReturn(foreignUnion);
+            String foreignReply = invokeSlashInChannel(guild, PANEL_CHANNEL_ID, staff1Id, false, List.of(supportRole),
+                    "ticket-mod", "remove-members", List.of(removeMembersOpt, foreignChannelOpt)).text();
+            assertEquals("Channel is not a ticket channel.", foreignReply);
+
+            // Log channel only received ticket-created messages, zero member add/remove logs.
+            var logChannel = guild.getTextChannelById(LOG_CHANNEL_ID);
+            verify(logChannel, org.mockito.Mockito.times(1)).sendMessageEmbeds(any(MessageEmbed.class));
+        }
+    }
+
+    @Test
+    void jdaStaffGatewayHandlesRoleCheckAndRemoveOverrideFailure() {
+        var guild = mockGuild();
+        var channel = guild.getTextChannelById(TICKET_CHANNEL_1);
+        var manager = mock(TextChannelManager.class, RETURNS_SELF);
+        when(channel.getManager()).thenReturn(manager);
+        when(manager.complete()).thenThrow(new RuntimeException("boom"));
+
+        var gateway = new JdaTicketStaffGateway(guild);
+        var roleCheck = assertInstanceOf(TicketStaffGateway.RemoveTargetCheck.ProtectedRoles.class,
+                gateway.checkRemoveTargets(TICKET_CHANNEL_1, List.of(SUPPORT_ROLE_ID)));
+        assertEquals(List.of(SUPPORT_ROLE_ID), roleCheck.roleIds());
+
+        assertInstanceOf(TicketStaffGateway.PermissionUpdateResult.Unavailable.class,
+                gateway.addParticipantOverrides(TICKET_CHANNEL_1, List.of(MEMBER_USER)));
+    }
+
     private Guild mockGuild() {
         var guild = mock(Guild.class);
         when(guild.getId()).thenReturn(GUILD_A);
@@ -388,19 +550,28 @@ class DiscordTicketTest {
 
     private ReplyResult invokeSlash(Guild guild, String userId, boolean admin, String root, String sub,
                                     List<OptionMapping> options) throws Exception {
+        return invokeSlashInChannel(guild, PANEL_CHANNEL_ID, userId, admin, List.of(), root, sub, options);
+    }
+
+    private ReplyResult invokeSlashInChannel(Guild guild, String channelId, String userId, boolean admin,
+                                             List<Role> roles, String root, String sub,
+                                             List<OptionMapping> options) throws Exception {
         var interaction = mock(SlashCommandInteraction.class);
         when(interaction.getGuild()).thenReturn(guild);
         when(interaction.getName()).thenReturn(root);
         when(interaction.getSubcommandName()).thenReturn(sub);
         var channel = mock(MessageChannelUnion.class);
-        when(channel.getId()).thenReturn(PANEL_CHANNEL_ID);
+        when(channel.getId()).thenReturn(channelId);
+        when(channel.getType()).thenReturn(ChannelType.TEXT);
         when(interaction.getChannel()).thenReturn(channel);
+        when(interaction.getChannelType()).thenReturn(ChannelType.TEXT);
         var user = mock(User.class);
         when(user.getId()).thenReturn(userId);
         when(interaction.getUser()).thenReturn(user);
         var member = mock(Member.class);
         when(member.getId()).thenReturn(userId);
         when(member.hasPermission(Permission.ADMINISTRATOR)).thenReturn(admin);
+        when(member.getRoles()).thenReturn(roles);
         when(interaction.getMember()).thenReturn(member);
         when(interaction.getOptions()).thenReturn(options);
 
@@ -415,6 +586,51 @@ class DiscordTicketTest {
 
         activeListener.onEvent(new SlashCommandInteractionEvent(discord, 1, interaction));
         return result.get(10, TimeUnit.SECONDS);
+    }
+
+    private ClaimResult invokeClaimButton(Guild guild, String channelId, String userId, boolean admin,
+                                          List<Role> roles, Message sourceMessage) throws Exception {
+        var interaction = mock(ButtonInteraction.class);
+        when(interaction.getGuild()).thenReturn(guild);
+        when(interaction.getComponentId()).thenReturn(TicketConstants.CLAIM_TICKET_BUTTON_ID);
+        when(interaction.getMessage()).thenReturn(sourceMessage);
+        var channel = mock(MessageChannelUnion.class);
+        when(channel.getId()).thenReturn(channelId);
+        when(interaction.getChannel()).thenReturn(channel);
+        var user = mock(User.class);
+        when(user.getId()).thenReturn(userId);
+        when(interaction.getUser()).thenReturn(user);
+        var member = mock(Member.class);
+        when(member.getId()).thenReturn(userId);
+        when(member.hasPermission(Permission.ADMINISTRATOR)).thenReturn(admin);
+        when(member.getRoles()).thenReturn(roles);
+        when(interaction.getMember()).thenReturn(member);
+
+        var editCallback = mock(MessageEditCallbackAction.class, RETURNS_SELF);
+        var hook = mock(InteractionHook.class);
+        WebhookMessageEditAction<Message> componentEdit = mock(RETURNS_SELF);
+        when(componentEdit.complete()).thenReturn(sourceMessage);
+        when(hook.editOriginalComponents(anyCollection())).thenReturn(componentEdit);
+        var ephemeralText = new AtomicReference<String>();
+        var done = new CompletableFuture<String>();
+        WebhookMessageCreateAction<Message> followUp = mock(RETURNS_SELF);
+        when(hook.sendMessage(anyString())).thenAnswer(call -> {
+            ephemeralText.set(call.getArgument(0));
+            return followUp;
+        });
+        when(followUp.submit()).thenAnswer(_ -> {
+            done.complete(ephemeralText.get());
+            return CompletableFuture.completedFuture(null);
+        });
+        when(interaction.deferEdit()).thenReturn(editCallback);
+        when(editCallback.submit()).thenReturn(CompletableFuture.completedFuture(hook));
+        when(interaction.isAcknowledged()).thenReturn(true);
+        when(interaction.getHook()).thenReturn(hook);
+
+        activeListener.onEvent(new ButtonInteractionEvent(discord, 1, interaction));
+        // If no ephemeral message is sent on winning claim, wait until notice/edit completes.
+        String msg = done.completeOnTimeout(null, 500, TimeUnit.MILLISECONDS).get(5, TimeUnit.SECONDS);
+        return new ClaimResult(msg, hook);
     }
 
     private ReplyResult invokeButton(Guild guild, String userId, String componentId) throws Exception {
@@ -513,4 +729,6 @@ class DiscordTicketTest {
     }
 
     private record ReplyResult(String text, MessageEmbed embed) {}
+
+    private record ClaimResult(String ephemeralMessage, InteractionHook hook) {}
 }

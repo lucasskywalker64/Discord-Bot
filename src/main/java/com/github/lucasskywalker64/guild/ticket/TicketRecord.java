@@ -18,7 +18,9 @@ public record TicketRecord(
         Instant createdAt,
         @Nullable Instant firstReplyDeadlineAt,
         @Nullable Instant openedAt,
-        @Nullable Instant closedAt
+        @Nullable Instant closedAt,
+        @Nullable String claimerId,
+        @Nullable Instant claimedAt
 ) {
     public TicketRecord {
         Objects.requireNonNull(id, "id");

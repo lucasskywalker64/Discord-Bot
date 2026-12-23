@@ -2,6 +2,7 @@ package com.github.lucasskywalker64.guild.ticket;
 
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import jakarta.persistence.PersistenceException;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
@@ -14,10 +15,12 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 @Service
 public class TicketService {
@@ -212,6 +215,273 @@ public class TicketService {
         }, ListOutcome.StorageUnavailable::new);
     }
 
+    public ClaimOutcome claimTicket(String guildId, String channelId, TicketStaffActor actor,
+                                    TicketStaffGateway gateway) {
+        Objects.requireNonNull(guildId, "guildId");
+        Objects.requireNonNull(channelId, "channelId");
+        Objects.requireNonNull(actor, "actor");
+        Objects.requireNonNull(gateway, "gateway");
+
+        if (!configuredGuilds.contains(guildId)) {
+            return new ClaimOutcome.NotConfigured();
+        }
+
+        ClaimStep step = runBounded(writeTransactions, () -> {
+            var configOpt = tickets.findActiveConfiguration(guildId);
+            if (configOpt.isEmpty()) {
+                return new ClaimStep.Rejected(new ClaimOutcome.NotConfigured());
+            }
+            if (!actor.isTicketStaff(configOpt.get().supportRoleId())) {
+                return new ClaimStep.Rejected(new ClaimOutcome.Forbidden());
+            }
+            Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+            var won = tickets.claimTicketIfUnclaimed(guildId, channelId, actor.userId(), now);
+            if (won.isPresent()) {
+                return new ClaimStep.Won(won.get());
+            }
+            var existingOpt = tickets.findByGuildAndChannel(guildId, channelId);
+            if (existingOpt.isEmpty()) {
+                return new ClaimStep.Rejected(new ClaimOutcome.NotATicket());
+            }
+            var existing = existingOpt.get();
+            if (!existing.isActive()) {
+                return new ClaimStep.Rejected(new ClaimOutcome.TicketInactive());
+            }
+            if (existing.claimerId() != null) {
+                return new ClaimStep.AlreadyClaimed(existing.claimerId(), existing.claimedAt());
+            }
+            return new ClaimStep.Rejected(new ClaimOutcome.StorageUnavailable());
+        }, () -> new ClaimStep.Rejected(new ClaimOutcome.StorageUnavailable()));
+
+        return switch (step) {
+            case ClaimStep.Won(var ticket) -> {
+                boolean buttonRemoved = removeClaimButtonBestEffort(guildId, channelId, gateway);
+                boolean noticePosted = postClaimNoticeBestEffort(guildId, channelId, actor.userId(), gateway);
+                yield new ClaimOutcome.Claimed(ticket, buttonRemoved, noticePosted);
+            }
+            case ClaimStep.AlreadyClaimed(var existingClaimerId, var claimedAt) -> {
+                removeClaimButtonBestEffort(guildId, channelId, gateway);
+                yield new ClaimOutcome.AlreadyClaimed(existingClaimerId, claimedAt);
+            }
+            case ClaimStep.Rejected(var outcome) -> outcome;
+        };
+    }
+
+    public ParticipantOutcome addMembers(String guildId, @Nullable String channelId, boolean foreignChannel,
+                                           String rawMembers, TicketStaffActor actor, TicketStaffGateway gateway) {
+        Objects.requireNonNull(guildId, "guildId");
+        Objects.requireNonNull(actor, "actor");
+        Objects.requireNonNull(gateway, "gateway");
+
+        var authorized = authorizeParticipantChange(guildId, channelId, foreignChannel, actor);
+        if (authorized instanceof ParticipantLookup.Rejected(var outcome)) {
+            return outcome;
+        }
+        var ticket = ((ParticipantLookup.Found) authorized).ticket();
+        String ticketChannelId = Objects.requireNonNull(ticket.channelId(), "channelId");
+
+        var parsed = parseMembers(rawMembers);
+        if (parsed instanceof MemberParseStep.Rejected(var outcome)) {
+            return outcome;
+        }
+        var userIds = ((MemberParseStep.Valid) parsed).userIds();
+
+        if (userIds.contains(ticket.openerId())) {
+            return new ParticipantOutcome.InvalidTargets("The ticket opener already has access to this ticket.");
+        }
+        String botId = gateway.botUserId();
+        if (botId != null && userIds.contains(botId)) {
+            return new ParticipantOutcome.InvalidTargets("Bots cannot be added to a ticket.");
+        }
+
+        TicketStaffGateway.MemberResolution resolution;
+        try {
+            resolution = gateway.resolveAddTargets(userIds);
+        } catch (RuntimeException failure) {
+            log.warn("Failed resolving Discord members for ticket add guildId={} channelId={}",
+                    guildId, ticketChannelId, failure);
+            return new ParticipantOutcome.DiscordUnavailable();
+        }
+        switch (resolution) {
+            case TicketStaffGateway.MemberResolution.AllValid _ -> {}
+            case TicketStaffGateway.MemberResolution.InvalidTargets(var missing, var bots) -> {
+                List<String> parts = new ArrayList<>();
+                if (!missing.isEmpty()) {
+                    parts.add("Not in this guild: " + formatMentions(missing));
+                }
+                if (!bots.isEmpty()) {
+                    parts.add("Bots cannot be added: " + formatMentions(bots));
+                }
+                return new ParticipantOutcome.InvalidTargets(String.join(". ", parts) + ".");
+            }
+            case TicketStaffGateway.MemberResolution.DiscordUnavailable _ -> {
+                return new ParticipantOutcome.DiscordUnavailable();
+            }
+        }
+
+        TicketStaffGateway.PermissionUpdateResult updated;
+        try {
+            updated = gateway.addParticipantOverrides(ticketChannelId, userIds);
+        } catch (RuntimeException failure) {
+            log.warn("Failed applying Discord member overrides guildId={} channelId={}",
+                    guildId, ticketChannelId, failure);
+            return new ParticipantOutcome.DiscordUnavailable();
+        }
+        var failureOutcome = mapPermissionFailure(updated);
+        if (failureOutcome != null) {
+            return failureOutcome;
+        }
+
+        Instant addedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        return runBounded(writeTransactions, () -> {
+            tickets.addParticipants(ticket.id(), userIds, actor.userId(), addedAt);
+            return new ParticipantOutcome.Updated(ticketChannelId, userIds);
+        }, ParticipantOutcome.StorageUnavailable::new);
+    }
+
+    public ParticipantOutcome removeMembers(String guildId, @Nullable String channelId, boolean foreignChannel,
+                                              String rawMembers, TicketStaffActor actor, TicketStaffGateway gateway) {
+        Objects.requireNonNull(guildId, "guildId");
+        Objects.requireNonNull(actor, "actor");
+        Objects.requireNonNull(gateway, "gateway");
+
+        var authorized = authorizeParticipantChange(guildId, channelId, foreignChannel, actor);
+        if (authorized instanceof ParticipantLookup.Rejected(var outcome)) {
+            return outcome;
+        }
+        var ticket = ((ParticipantLookup.Found) authorized).ticket();
+        String ticketChannelId = Objects.requireNonNull(ticket.channelId(), "channelId");
+
+        var parsed = parseMembers(rawMembers);
+        if (parsed instanceof MemberParseStep.Rejected(var outcome)) {
+            return outcome;
+        }
+        var userIds = ((MemberParseStep.Valid) parsed).userIds();
+
+        if (userIds.contains(ticket.openerId())) {
+            return new ParticipantOutcome.InvalidTargets("The ticket opener cannot be removed from this ticket.");
+        }
+        String botId = gateway.botUserId();
+        if (botId != null && userIds.contains(botId)) {
+            return new ParticipantOutcome.InvalidTargets("The bot cannot be removed from this ticket.");
+        }
+
+        TicketStaffGateway.RemoveTargetCheck targetCheck;
+        try {
+            targetCheck = gateway.checkRemoveTargets(ticketChannelId, userIds);
+        } catch (RuntimeException failure) {
+            log.warn("Failed checking remove targets for ticket guildId={} channelId={}",
+                    guildId, ticketChannelId, failure);
+            return new ParticipantOutcome.DiscordUnavailable();
+        }
+        switch (targetCheck) {
+            case TicketStaffGateway.RemoveTargetCheck.Valid _ -> {}
+            case TicketStaffGateway.RemoveTargetCheck.ProtectedRoles _ -> {
+                return new ParticipantOutcome.InvalidTargets("Role IDs cannot be removed with this command.");
+            }
+            case TicketStaffGateway.RemoveTargetCheck.ChannelMissing _ -> {
+                return new ParticipantOutcome.DiscordFailure("The ticket channel is no longer available on Discord.");
+            }
+        }
+
+        TicketStaffGateway.PermissionUpdateResult updated;
+        try {
+            updated = gateway.removeParticipantOverrides(ticketChannelId, userIds);
+        } catch (RuntimeException failure) {
+            log.warn("Failed removing Discord member overrides guildId={} channelId={}",
+                    guildId, ticketChannelId, failure);
+            return new ParticipantOutcome.DiscordUnavailable();
+        }
+        var failureOutcome = mapPermissionFailure(updated);
+        if (failureOutcome != null) {
+            return failureOutcome;
+        }
+
+        return runBounded(writeTransactions, () -> {
+            tickets.removeParticipants(ticket.id(), userIds);
+            return new ParticipantOutcome.Updated(ticketChannelId, userIds);
+        }, ParticipantOutcome.StorageUnavailable::new);
+    }
+
+    private ParticipantLookup authorizeParticipantChange(String guildId, @Nullable String channelId,
+                                                         boolean foreignChannel, TicketStaffActor actor) {
+        if (!configuredGuilds.contains(guildId)) {
+            return new ParticipantLookup.Rejected(new ParticipantOutcome.NotConfigured());
+        }
+        return runBounded(readTransactions, () -> {
+            var configOpt = tickets.findActiveConfiguration(guildId);
+            if (configOpt.isEmpty()) {
+                return new ParticipantLookup.Rejected(new ParticipantOutcome.NotConfigured());
+            }
+            if (!actor.isTicketStaff(configOpt.get().supportRoleId())) {
+                return new ParticipantLookup.Rejected(new ParticipantOutcome.Forbidden());
+            }
+            if (foreignChannel || channelId == null) {
+                return new ParticipantLookup.Rejected(new ParticipantOutcome.NotATicket());
+            }
+            var ticketOpt = tickets.findByGuildAndChannel(guildId, channelId);
+            if (ticketOpt.isEmpty()) {
+                return new ParticipantLookup.Rejected(new ParticipantOutcome.NotATicket());
+            }
+            var ticket = ticketOpt.get();
+            if (!ticket.isActive()) {
+                return new ParticipantLookup.Rejected(new ParticipantOutcome.TicketInactive());
+            }
+            return new ParticipantLookup.Found(ticket);
+        }, () -> new ParticipantLookup.Rejected(new ParticipantOutcome.StorageUnavailable()));
+    }
+
+    private static MemberParseStep parseMembers(@Nullable String rawMembers) {
+        return switch (TicketMemberParser.parse(rawMembers)) {
+            case TicketMemberParser.ParseResult.Valid(var ids) -> new MemberParseStep.Valid(ids);
+            case TicketMemberParser.ParseResult.Empty _ -> new MemberParseStep.Rejected(
+                    new ParticipantOutcome.InvalidTargets(
+                            "Provide at least one user mention or 17-20 digit Discord user ID."));
+            case TicketMemberParser.ParseResult.Invalid(var invalid) -> new MemberParseStep.Rejected(
+                    new ParticipantOutcome.InvalidTargets(
+                            "Unrecognized member values: " + String.join(", ", invalid)
+                                    + ". Use user mentions or 17-20 digit Discord user IDs."));
+        };
+    }
+
+    private static @Nullable ParticipantOutcome mapPermissionFailure(
+            TicketStaffGateway.PermissionUpdateResult result) {
+        return switch (result) {
+            case TicketStaffGateway.PermissionUpdateResult.Updated _ -> null;
+            case TicketStaffGateway.PermissionUpdateResult.ChannelMissing _ ->
+                    new ParticipantOutcome.DiscordFailure("The ticket channel is no longer available on Discord.");
+            case TicketStaffGateway.PermissionUpdateResult.MissingPermissions _ ->
+                    new ParticipantOutcome.DiscordFailure(
+                            "The bot lacks Discord permissions to update ticket channel overrides.");
+            case TicketStaffGateway.PermissionUpdateResult.Unavailable _ ->
+                    new ParticipantOutcome.DiscordUnavailable();
+        };
+    }
+
+    private static boolean removeClaimButtonBestEffort(String guildId, String channelId, TicketStaffGateway gateway) {
+        try {
+            return gateway.removeClaimButton();
+        } catch (RuntimeException failure) {
+            log.warn("Failed removing claim button guildId={} channelId={}", guildId, channelId, failure);
+            return false;
+        }
+    }
+
+    private static boolean postClaimNoticeBestEffort(String guildId, String channelId, String claimerId,
+                                                     TicketStaffGateway gateway) {
+        try {
+            gateway.postClaimNotice(channelId, claimerId);
+            return true;
+        } catch (RuntimeException failure) {
+            log.warn("Failed posting ticket claim notice guildId={} channelId={}", guildId, channelId, failure);
+            return false;
+        }
+    }
+
+    private static String formatMentions(List<String> userIds) {
+        return userIds.stream().map(id -> "<@" + id + ">").collect(Collectors.joining(", "));
+    }
+
     private ReservationStep acquireReservation(String guildId, String openerId) {
         var configOpt = tickets.findConfigurationForAdmission(guildId);
         if (configOpt.isEmpty()) {
@@ -233,7 +503,8 @@ public class TicketService {
             var renewed = new TicketRecord(
                     existing.id(), existing.guildId(), existing.ticketNumber(), existing.openerId(),
                     existing.channelId(), existing.status(), existing.correlationId(), leaseUntil,
-                    existing.createdAt(), existing.firstReplyDeadlineAt(), existing.openedAt(), existing.closedAt());
+                    existing.createdAt(), existing.firstReplyDeadlineAt(), existing.openedAt(), existing.closedAt(),
+                    existing.claimerId(), existing.claimedAt());
             return new ReservationStep.Acquired(renewed, config, true);
         }
 
@@ -302,6 +573,62 @@ public class TicketService {
         record Listed(List<TicketListEntry> entries, int page, int totalPages, int totalCount) implements ListOutcome {}
 
         record StorageUnavailable() implements ListOutcome {}
+    }
+
+    public sealed interface ClaimOutcome {
+        record Claimed(TicketRecord ticket, boolean buttonRemoved, boolean noticePosted) implements ClaimOutcome {}
+
+        record AlreadyClaimed(String claimerId, @Nullable Instant claimedAt) implements ClaimOutcome {}
+
+        record NotConfigured() implements ClaimOutcome {}
+
+        record Forbidden() implements ClaimOutcome {}
+
+        record NotATicket() implements ClaimOutcome {}
+
+        record TicketInactive() implements ClaimOutcome {}
+
+        record StorageUnavailable() implements ClaimOutcome {}
+    }
+
+    public sealed interface ParticipantOutcome {
+        record Updated(String channelId, List<String> userIds) implements ParticipantOutcome {}
+
+        record NotConfigured() implements ParticipantOutcome {}
+
+        record Forbidden() implements ParticipantOutcome {}
+
+        record NotATicket() implements ParticipantOutcome {}
+
+        record TicketInactive() implements ParticipantOutcome {}
+
+        record InvalidTargets(String message) implements ParticipantOutcome {}
+
+        record DiscordFailure(String message) implements ParticipantOutcome {}
+
+        record DiscordUnavailable() implements ParticipantOutcome {}
+
+        record StorageUnavailable() implements ParticipantOutcome {}
+    }
+
+    private sealed interface ClaimStep {
+        record Won(TicketRecord ticket) implements ClaimStep {}
+
+        record AlreadyClaimed(String claimerId, @Nullable Instant claimedAt) implements ClaimStep {}
+
+        record Rejected(ClaimOutcome outcome) implements ClaimStep {}
+    }
+
+    private sealed interface ParticipantLookup {
+        record Found(TicketRecord ticket) implements ParticipantLookup {}
+
+        record Rejected(ParticipantOutcome outcome) implements ParticipantLookup {}
+    }
+
+    private sealed interface MemberParseStep {
+        record Valid(List<String> userIds) implements MemberParseStep {}
+
+        record Rejected(ParticipantOutcome outcome) implements MemberParseStep {}
     }
 
     private sealed interface ReservationStep {

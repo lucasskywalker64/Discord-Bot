@@ -27,6 +27,11 @@ public class TicketRepository {
             rs.getInt("version")
     );
 
+    private static final String TICKET_COLUMNS =
+            "id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id, "
+                    + "in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at, "
+                    + "claimer_id, claimed_at";
+
     private static final RowMapper<TicketRecord> TICKET_MAPPER = (rs, _) -> new TicketRecord(
             rs.getObject("id", UUID.class),
             rs.getString("guild_id"),
@@ -39,7 +44,9 @@ public class TicketRepository {
             rs.getTimestamp("created_at").toInstant(),
             toInstant(rs.getTimestamp("first_reply_deadline_at")),
             toInstant(rs.getTimestamp("opened_at")),
-            toInstant(rs.getTimestamp("closed_at"))
+            toInstant(rs.getTimestamp("closed_at")),
+            rs.getString("claimer_id"),
+            toInstant(rs.getTimestamp("claimed_at"))
     );
 
     private final JdbcTemplate db;
@@ -66,6 +73,17 @@ public class TicketRepository {
                 FROM ticket_configuration
                 WHERE guild_id = ?
                 FOR SHARE
+                """, CONFIG_MAPPER, guildId).stream().findFirst();
+    }
+
+    public Optional<TicketConfiguration> findActiveConfiguration(String guildId) {
+        return db.query("""
+                SELECT tc.guild_id, tc.category_id, tc.support_role_id, tc.log_channel_id,
+                       tc.max_open_tickets_per_user, tc.auto_close_after_hours,
+                       tc.intro_message, tc.panel_title, tc.panel_description, tc.version
+                FROM ticket_configuration tc
+                JOIN guild_claim gc ON gc.guild_id = tc.guild_id
+                WHERE tc.guild_id = ? AND gc.state = 'ACTIVE'
                 """, CONFIG_MAPPER, guildId).stream().findFirst();
     }
 
@@ -152,10 +170,8 @@ public class TicketRepository {
     }
 
     public Optional<TicketRecord> findCreatingReservation(String guildId, String openerId) {
-        return db.query("""
-                SELECT id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id,
-                       in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at
-                FROM ticket
+        return db.query("SELECT " + TICKET_COLUMNS + """
+                 FROM ticket
                 WHERE guild_id = ? AND opener_id = ? AND status = 'CREATING'
                 FOR UPDATE
                 """, TICKET_MAPPER, guildId, openerId).stream().findFirst();
@@ -179,7 +195,7 @@ public class TicketRepository {
                 """, id, guildId, ticketNumber, openerId, correlationId,
                 Timestamp.from(inFlightUntil), Timestamp.from(createdAt));
         return new TicketRecord(id, guildId, ticketNumber, openerId, null, TicketStatus.CREATING,
-                correlationId, inFlightUntil, createdAt, null, null, null);
+                correlationId, inFlightUntil, createdAt, null, null, null, null, null);
     }
 
     public void renewReservationLease(UUID ticketId, Instant inFlightUntil) {
@@ -203,12 +219,13 @@ public class TicketRepository {
     }
 
     public Optional<TicketRecord> findById(UUID ticketId) {
-        return db.query("""
-                SELECT id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id,
-                       in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at
-                FROM ticket
-                WHERE id = ?
-                """, TICKET_MAPPER, ticketId).stream().findFirst();
+        return db.query("SELECT " + TICKET_COLUMNS + " FROM ticket WHERE id = ?",
+                TICKET_MAPPER, ticketId).stream().findFirst();
+    }
+
+    public Optional<TicketRecord> findByGuildAndChannel(String guildId, String channelId) {
+        return db.query("SELECT " + TICKET_COLUMNS + " FROM ticket WHERE guild_id = ? AND channel_id = ?",
+                TICKET_MAPPER, guildId, channelId).stream().findFirst();
     }
 
     public Optional<TicketRecord> completeReservationToPending(UUID ticketId, Instant expectedInFlightUntil,
@@ -217,9 +234,7 @@ public class TicketRepository {
                 UPDATE ticket
                 SET channel_id = ?, status = 'PENDING', in_flight_until = NULL, first_reply_deadline_at = ?
                 WHERE id = ? AND status = 'CREATING' AND in_flight_until = ?
-                RETURNING id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id,
-                          in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at
-                """, TICKET_MAPPER, channelId, Timestamp.from(firstReplyDeadlineAt),
+                RETURNING\s""" + TICKET_COLUMNS, TICKET_MAPPER, channelId, Timestamp.from(firstReplyDeadlineAt),
                 ticketId, Timestamp.from(expectedInFlightUntil)).stream().findFirst();
     }
 
@@ -230,10 +245,54 @@ public class TicketRepository {
                 SET channel_id = ?, status = 'OPEN', in_flight_until = NULL,
                     first_reply_deadline_at = NULL, opened_at = ?
                 WHERE id = ? AND status = 'CREATING' AND in_flight_until = ?
-                RETURNING id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id,
-                          in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at
-                """, TICKET_MAPPER, channelId, Timestamp.from(openedAt),
+                RETURNING\s""" + TICKET_COLUMNS, TICKET_MAPPER, channelId, Timestamp.from(openedAt),
                 ticketId, Timestamp.from(expectedInFlightUntil)).stream().findFirst();
+    }
+
+    public Optional<TicketRecord> claimTicketIfUnclaimed(String guildId, String channelId,
+                                                         String claimerId, Instant claimedAt) {
+        return db.query("""
+                UPDATE ticket
+                SET claimer_id = ?, claimed_at = ?
+                WHERE guild_id = ? AND channel_id = ? AND status IN ('PENDING', 'OPEN') AND claimer_id IS NULL
+                RETURNING\s""" + TICKET_COLUMNS, TICKET_MAPPER, claimerId, Timestamp.from(claimedAt),
+                guildId, channelId).stream().findFirst();
+    }
+
+    public void addParticipants(UUID ticketId, List<String> userIds, String addedById, Instant addedAt) {
+        if (userIds.isEmpty()) {
+            return;
+        }
+        db.batchUpdate("""
+                INSERT INTO ticket_participant (ticket_id, user_id, added_by_id, added_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (ticket_id, user_id) DO NOTHING
+                """, userIds, userIds.size(), (ps, userId) -> {
+            ps.setObject(1, ticketId);
+            ps.setString(2, userId);
+            ps.setString(3, addedById);
+            ps.setTimestamp(4, Timestamp.from(addedAt));
+        });
+    }
+
+    public void removeParticipants(UUID ticketId, List<String> userIds) {
+        if (userIds.isEmpty()) {
+            return;
+        }
+        db.batchUpdate("DELETE FROM ticket_participant WHERE ticket_id = ? AND user_id = ?",
+                userIds, userIds.size(), (ps, userId) -> {
+            ps.setObject(1, ticketId);
+            ps.setString(2, userId);
+        });
+    }
+
+    public List<String> listParticipantIds(UUID ticketId) {
+        return db.queryForList("""
+                SELECT user_id
+                FROM ticket_participant
+                WHERE ticket_id = ?
+                ORDER BY added_at, user_id
+                """, String.class, ticketId);
     }
 
     public boolean markOpenedIfPending(String guildId, String channelId, String openerId, Instant openedAt) {
@@ -254,10 +313,8 @@ public class TicketRepository {
     }
 
     public List<TicketRecord> listVisibleOpenerTickets(String guildId, String openerId, int limit, int offset) {
-        return db.query("""
-                SELECT id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id,
-                       in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at
-                FROM ticket
+        return db.query("SELECT " + TICKET_COLUMNS + """
+                 FROM ticket
                 WHERE guild_id = ? AND opener_id = ? AND status IN ('PENDING', 'OPEN', 'CLOSED')
                 ORDER BY CASE WHEN status IN ('PENDING', 'OPEN') THEN 0 ELSE 1 END, ticket_number DESC
                 LIMIT ? OFFSET ?
