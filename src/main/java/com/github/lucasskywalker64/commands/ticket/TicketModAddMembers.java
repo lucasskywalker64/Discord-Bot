@@ -3,6 +3,7 @@ package com.github.lucasskywalker64.commands.ticket;
 import com.github.lucasskywalker64.commands.CommandContext;
 import com.github.lucasskywalker64.commands.CommandDefinition;
 import com.github.lucasskywalker64.commands.SubcommandModule;
+import com.github.lucasskywalker64.guild.ticket.TicketConstants;
 import com.github.lucasskywalker64.guild.ticket.TicketService;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
@@ -40,7 +41,7 @@ public class TicketModAddMembers implements SubcommandModule {
                         .addOptions(
                                 new OptionData(OptionType.STRING, "members",
                                         "User mentions or 17-20 digit Discord user IDs separated by spaces or commas",
-                                        true),
+                                        true).setMaxLength(TicketConstants.MAX_MEMBERS_OPTION_LENGTH),
                                 new OptionData(OptionType.CHANNEL, "ticket-channel",
                                         "The ticket channel (defaults to the current channel)",
                                         false).setChannelTypes(ChannelType.TEXT)));
@@ -95,8 +96,10 @@ public class TicketModAddMembers implements SubcommandModule {
             case TicketService.ParticipantOutcome.DiscordFailure(var message) -> message;
             case TicketService.ParticipantOutcome.DiscordUnavailable _ ->
                     "Unable to update ticket permissions on Discord right now. Please try again.";
-            case TicketService.ParticipantOutcome.StorageUnavailable _ ->
-                    "Discord permissions were updated, but saving the change failed. Retry this command to reconcile.";
+            case TicketService.ParticipantOutcome.StorageUnavailable(boolean discordUpdated) ->
+                    discordUpdated
+                            ? "Discord permissions were updated, but saving the change failed. Retry this command to reconcile."
+                            : "Unable to update ticket members right now. Please try again.";
         };
     }
 

@@ -444,6 +444,17 @@ class DiscordTicketTest {
 
         assertInstanceOf(TicketStaffGateway.PermissionUpdateResult.Unavailable.class,
                 gateway.addParticipantOverrides(TICKET_CHANNEL_1, List.of(MEMBER_USER)));
+        assertInstanceOf(TicketStaffGateway.PermissionUpdateResult.Unavailable.class,
+                gateway.removeParticipantOverrides(TICKET_CHANNEL_1, List.of(MEMBER_USER)));
+
+        // botUserId falls back to JDA SelfUser when guild.getSelfMember() is null (JDABuilder.createLight).
+        when(guild.getSelfMember()).thenReturn(null);
+        var jda = mock(JDA.class);
+        var selfUser = mock(net.dv8tion.jda.api.entities.SelfUser.class);
+        when(selfUser.getId()).thenReturn(BOT_USER);
+        when(jda.getSelfUser()).thenReturn(selfUser);
+        when(guild.getJDA()).thenReturn(jda);
+        assertEquals(BOT_USER, gateway.botUserId());
     }
 
     private Guild mockGuild() {

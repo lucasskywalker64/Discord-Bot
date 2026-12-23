@@ -52,52 +52,20 @@ public final class JdaTicketStaffGateway implements TicketStaffGateway {
         this.hook = hook;
     }
 
-    static TicketStaffActor actorFrom(Guild guild, String userId, @Nullable Member member) {
-        if (member == null) {
-            return new TicketStaffActor(userId, false, false, Set.of());
-        }
-        boolean owner = member.isOwner() || guild.getOwnerIdLong() == Long.parseUnsignedLong(userId);
-        boolean admin = member.hasPermission(Permission.ADMINISTRATOR);
-        Set<String> roleIds = member.getRoles().stream()
-                .map(Role::getId)
-                .collect(Collectors.toUnmodifiableSet());
-        return new TicketStaffActor(userId, owner, admin, roleIds);
-    }
-
-    static RemovalResult removeClaimButtonComponents(List<? extends MessageTopLevelComponent> existing,
-                                                     String buttonId) {
-        List<MessageTopLevelComponent> updated = new ArrayList<>();
-        boolean removed = false;
-        for (MessageTopLevelComponent component : existing) {
-            ActionRow row = asActionRow(component);
-            if (row == null) {
-                updated.add(component);
-                continue;
-            }
-            List<ActionRowChildComponent> remaining = new ArrayList<>();
-            for (ActionRowChildComponent child : row.getComponents()) {
-                if (hasCustomId(child, buttonId)) {
-                    removed = true;
-                } else {
-                    remaining.add(child);
-                }
-            }
-            if (!remaining.isEmpty()) {
-                updated.add(ActionRow.of(remaining));
-            }
-        }
-        return new RemovalResult(List.copyOf(updated), removed);
-    }
-
     @Override
     public @Nullable String botUserId() {
         Member self = guild.getSelfMember();
-        return self == null ? null : self.getId();
+        if (self != null) {
+            return self.getId();
+        }
+        var jda = guild.getJDA();
+        var selfUser = jda == null ? null : jda.getSelfUser();
+        return selfUser == null ? null : selfUser.getId();
     }
 
     @Override
     public boolean removeClaimButton() {
-        if (sourceMessage == null) {
+        if (sourceMessage == null || hook == null) {
             return false;
         }
         RemovalResult removal = removeClaimButtonComponents(
@@ -107,15 +75,9 @@ public final class JdaTicketStaffGateway implements TicketStaffGateway {
         }
         long timeoutMs = TicketConstants.PERMISSION_UPDATE_TIMEOUT.toMillis();
         try {
-            if (hook != null) {
-                hook.editOriginalComponents(removal.components())
-                        .timeout(timeoutMs, TimeUnit.MILLISECONDS)
-                        .complete();
-            } else {
-                sourceMessage.editMessageComponents(removal.components())
-                        .timeout(timeoutMs, TimeUnit.MILLISECONDS)
-                        .complete();
-            }
+            hook.editOriginalComponents(removal.components())
+                    .timeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .complete();
             return true;
         } catch (RuntimeException failure) {
             log.warn("Failed removing claim button guildId={} messageId={}",
@@ -237,6 +199,43 @@ public final class JdaTicketStaffGateway implements TicketStaffGateway {
         } catch (RuntimeException failure) {
             return mapPermissionFailure(channelId, failure);
         }
+    }
+
+    static TicketStaffActor actorFrom(Guild guild, String userId, @Nullable Member member) {
+        if (member == null) {
+            return new TicketStaffActor(userId, false, false, Set.of());
+        }
+        boolean owner = member.isOwner() || guild.getOwnerIdLong() == Long.parseUnsignedLong(userId);
+        boolean admin = member.hasPermission(Permission.ADMINISTRATOR);
+        Set<String> roleIds = member.getRoles().stream()
+                .map(Role::getId)
+                .collect(Collectors.toUnmodifiableSet());
+        return new TicketStaffActor(userId, owner, admin, roleIds);
+    }
+
+    static RemovalResult removeClaimButtonComponents(List<? extends MessageTopLevelComponent> existing,
+                                                     String buttonId) {
+        List<MessageTopLevelComponent> updated = new ArrayList<>();
+        boolean removed = false;
+        for (MessageTopLevelComponent component : existing) {
+            ActionRow row = asActionRow(component);
+            if (row == null) {
+                updated.add(component);
+                continue;
+            }
+            List<ActionRowChildComponent> remaining = new ArrayList<>();
+            for (ActionRowChildComponent child : row.getComponents()) {
+                if (hasCustomId(child, buttonId)) {
+                    removed = true;
+                } else {
+                    remaining.add(child);
+                }
+            }
+            if (!remaining.isEmpty()) {
+                updated.add(ActionRow.of(remaining));
+            }
+        }
+        return new RemovalResult(List.copyOf(updated), removed);
     }
 
     private PermissionUpdateResult mapPermissionFailure(String channelId, RuntimeException failure) {

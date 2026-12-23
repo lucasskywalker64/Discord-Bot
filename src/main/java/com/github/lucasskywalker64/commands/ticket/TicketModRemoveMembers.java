@@ -3,6 +3,7 @@ package com.github.lucasskywalker64.commands.ticket;
 import com.github.lucasskywalker64.commands.CommandContext;
 import com.github.lucasskywalker64.commands.CommandDefinition;
 import com.github.lucasskywalker64.commands.SubcommandModule;
+import com.github.lucasskywalker64.guild.ticket.TicketConstants;
 import com.github.lucasskywalker64.guild.ticket.TicketService;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
@@ -31,7 +32,7 @@ public class TicketModRemoveMembers implements SubcommandModule {
                         .addOptions(
                                 new OptionData(OptionType.STRING, "members",
                                         "User mentions or 17-20 digit Discord user IDs separated by spaces or commas",
-                                        true),
+                                        true).setMaxLength(TicketConstants.MAX_MEMBERS_OPTION_LENGTH),
                                 new OptionData(OptionType.CHANNEL, "ticket-channel",
                                         "The ticket channel (defaults to the current channel)",
                                         false).setChannelTypes(ChannelType.TEXT)));

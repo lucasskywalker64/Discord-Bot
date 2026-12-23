@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -27,12 +28,14 @@ public class TicketService {
 
     private static final Logger log = LoggerFactory.getLogger(TicketService.class);
     private static final int TRANSACTION_TIMEOUT_SECONDS = 5;
+    private static final int CHANNEL_LOCK_STRIPES = 64;
 
     private final TicketRepository tickets;
     private final ConfiguredGuilds configuredGuilds;
     private final TransactionTemplate readTransactions;
     private final TransactionTemplate writeTransactions;
     private final Clock clock;
+    private final ReentrantLock[] channelMutationLocks;
 
     public TicketService(TicketRepository tickets,
                          ConfiguredGuilds configuredGuilds,
@@ -46,6 +49,10 @@ public class TicketService {
         this.writeTransactions = new TransactionTemplate(transactionManager);
         this.writeTransactions.setTimeout(TRANSACTION_TIMEOUT_SECONDS);
         this.clock = clock;
+        this.channelMutationLocks = new ReentrantLock[CHANNEL_LOCK_STRIPES];
+        for (int i = 0; i < CHANNEL_LOCK_STRIPES; i++) {
+            this.channelMutationLocks[i] = new ReentrantLock();
+        }
     }
 
     public CreationOutcome createTicket(String guildId, String openerId, TicketDiscordGateway gateway) {
@@ -312,31 +319,38 @@ public class TicketService {
                 if (!bots.isEmpty()) {
                     parts.add("Bots cannot be added: " + formatMentions(bots));
                 }
-                return new ParticipantOutcome.InvalidTargets(String.join(". ", parts) + ".");
+                return new ParticipantOutcome.InvalidTargets(
+                        truncateMessage(String.join(". ", parts) + ".", TicketConstants.MAX_REPLY_LENGTH));
             }
             case TicketStaffGateway.MemberResolution.DiscordUnavailable _ -> {
                 return new ParticipantOutcome.DiscordUnavailable();
             }
         }
 
-        TicketStaffGateway.PermissionUpdateResult updated;
+        ReentrantLock lock = lockForChannel(ticketChannelId);
+        lock.lock();
         try {
-            updated = gateway.addParticipantOverrides(ticketChannelId, userIds);
-        } catch (RuntimeException failure) {
-            log.warn("Failed applying Discord member overrides guildId={} channelId={}",
-                    guildId, ticketChannelId, failure);
-            return new ParticipantOutcome.DiscordUnavailable();
-        }
-        var failureOutcome = mapPermissionFailure(updated);
-        if (failureOutcome != null) {
-            return failureOutcome;
-        }
+            TicketStaffGateway.PermissionUpdateResult updated;
+            try {
+                updated = gateway.addParticipantOverrides(ticketChannelId, userIds);
+            } catch (RuntimeException failure) {
+                log.warn("Failed applying Discord member overrides guildId={} channelId={}",
+                        guildId, ticketChannelId, failure);
+                return new ParticipantOutcome.DiscordUnavailable();
+            }
+            var failureOutcome = mapPermissionFailure(updated);
+            if (failureOutcome != null) {
+                return failureOutcome;
+            }
 
-        Instant addedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
-        return runBounded(writeTransactions, () -> {
-            tickets.addParticipants(ticket.id(), userIds, actor.userId(), addedAt);
-            return new ParticipantOutcome.Updated(ticketChannelId, userIds);
-        }, ParticipantOutcome.StorageUnavailable::new);
+            Instant addedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+            return runBounded(writeTransactions, () -> {
+                tickets.addParticipants(ticket.id(), userIds, actor.userId(), addedAt);
+                return new ParticipantOutcome.Updated(ticketChannelId, userIds);
+            }, () -> new ParticipantOutcome.StorageUnavailable(true));
+        } finally {
+            lock.unlock();
+        }
     }
 
     public ParticipantOutcome removeMembers(String guildId, @Nullable String channelId, boolean foreignChannel,
@@ -366,41 +380,47 @@ public class TicketService {
             return new ParticipantOutcome.InvalidTargets("The bot cannot be removed from this ticket.");
         }
 
-        TicketStaffGateway.RemoveTargetCheck targetCheck;
+        ReentrantLock lock = lockForChannel(ticketChannelId);
+        lock.lock();
         try {
-            targetCheck = gateway.checkRemoveTargets(ticketChannelId, userIds);
-        } catch (RuntimeException failure) {
-            log.warn("Failed checking remove targets for ticket guildId={} channelId={}",
-                    guildId, ticketChannelId, failure);
-            return new ParticipantOutcome.DiscordUnavailable();
-        }
-        switch (targetCheck) {
-            case TicketStaffGateway.RemoveTargetCheck.Valid _ -> {}
-            case TicketStaffGateway.RemoveTargetCheck.ProtectedRoles _ -> {
-                return new ParticipantOutcome.InvalidTargets("Role IDs cannot be removed with this command.");
+            TicketStaffGateway.RemoveTargetCheck targetCheck;
+            try {
+                targetCheck = gateway.checkRemoveTargets(ticketChannelId, userIds);
+            } catch (RuntimeException failure) {
+                log.warn("Failed checking remove targets for ticket guildId={} channelId={}",
+                        guildId, ticketChannelId, failure);
+                return new ParticipantOutcome.DiscordUnavailable();
             }
-            case TicketStaffGateway.RemoveTargetCheck.ChannelMissing _ -> {
-                return new ParticipantOutcome.DiscordFailure("The ticket channel is no longer available on Discord.");
+            switch (targetCheck) {
+                case TicketStaffGateway.RemoveTargetCheck.Valid _ -> {}
+                case TicketStaffGateway.RemoveTargetCheck.ProtectedRoles _ -> {
+                    return new ParticipantOutcome.InvalidTargets("Role IDs cannot be removed with this command.");
+                }
+                case TicketStaffGateway.RemoveTargetCheck.ChannelMissing _ -> {
+                    return new ParticipantOutcome.DiscordFailure("The ticket channel is no longer available on Discord.");
+                }
             }
-        }
 
-        TicketStaffGateway.PermissionUpdateResult updated;
-        try {
-            updated = gateway.removeParticipantOverrides(ticketChannelId, userIds);
-        } catch (RuntimeException failure) {
-            log.warn("Failed removing Discord member overrides guildId={} channelId={}",
-                    guildId, ticketChannelId, failure);
-            return new ParticipantOutcome.DiscordUnavailable();
-        }
-        var failureOutcome = mapPermissionFailure(updated);
-        if (failureOutcome != null) {
-            return failureOutcome;
-        }
+            TicketStaffGateway.PermissionUpdateResult updated;
+            try {
+                updated = gateway.removeParticipantOverrides(ticketChannelId, userIds);
+            } catch (RuntimeException failure) {
+                log.warn("Failed removing Discord member overrides guildId={} channelId={}",
+                        guildId, ticketChannelId, failure);
+                return new ParticipantOutcome.DiscordUnavailable();
+            }
+            var failureOutcome = mapPermissionFailure(updated);
+            if (failureOutcome != null) {
+                return failureOutcome;
+            }
 
-        return runBounded(writeTransactions, () -> {
-            tickets.removeParticipants(ticket.id(), userIds);
-            return new ParticipantOutcome.Updated(ticketChannelId, userIds);
-        }, ParticipantOutcome.StorageUnavailable::new);
+            return runBounded(writeTransactions, () -> {
+                tickets.removeParticipants(ticket.id(), userIds);
+                return new ParticipantOutcome.Updated(ticketChannelId, userIds);
+            }, () -> new ParticipantOutcome.StorageUnavailable(true));
+        } finally {
+            lock.unlock();
+        }
     }
 
     private ParticipantLookup authorizeParticipantChange(String guildId, @Nullable String channelId,
@@ -428,20 +448,36 @@ public class TicketService {
                 return new ParticipantLookup.Rejected(new ParticipantOutcome.TicketInactive());
             }
             return new ParticipantLookup.Found(ticket);
-        }, () -> new ParticipantLookup.Rejected(new ParticipantOutcome.StorageUnavailable()));
+        }, () -> new ParticipantLookup.Rejected(new ParticipantOutcome.StorageUnavailable(false)));
+    }
+
+    private ReentrantLock lockForChannel(String channelId) {
+        return channelMutationLocks[Math.floorMod(channelId.hashCode(), CHANNEL_LOCK_STRIPES)];
     }
 
     private static MemberParseStep parseMembers(@Nullable String rawMembers) {
         return switch (TicketMemberParser.parse(rawMembers)) {
-            case TicketMemberParser.ParseResult.Valid(var ids) -> new MemberParseStep.Valid(ids);
+            case TicketMemberParser.ParseResult.Valid(var ids) -> ids.size() > TicketConstants.MAX_PARTICIPANT_BATCH_SIZE
+                    ? new MemberParseStep.Rejected(new ParticipantOutcome.InvalidTargets(
+                            "You can update at most " + TicketConstants.MAX_PARTICIPANT_BATCH_SIZE
+                                    + " members at a time."))
+                    : new MemberParseStep.Valid(ids);
             case TicketMemberParser.ParseResult.Empty _ -> new MemberParseStep.Rejected(
                     new ParticipantOutcome.InvalidTargets(
                             "Provide at least one user mention or 17-20 digit Discord user ID."));
             case TicketMemberParser.ParseResult.Invalid(var invalid) -> new MemberParseStep.Rejected(
-                    new ParticipantOutcome.InvalidTargets(
+                    new ParticipantOutcome.InvalidTargets(truncateMessage(
                             "Unrecognized member values: " + String.join(", ", invalid)
-                                    + ". Use user mentions or 17-20 digit Discord user IDs."));
+                                    + ". Use user mentions or 17-20 digit Discord user IDs.",
+                            TicketConstants.MAX_REPLY_LENGTH)));
         };
+    }
+
+    private static String truncateMessage(String message, int maxLength) {
+        if (message.length() <= maxLength) {
+            return message;
+        }
+        return message.substring(0, maxLength - 3) + "...";
     }
 
     private static @Nullable ParticipantOutcome mapPermissionFailure(
@@ -608,7 +644,7 @@ public class TicketService {
 
         record DiscordUnavailable() implements ParticipantOutcome {}
 
-        record StorageUnavailable() implements ParticipantOutcome {}
+        record StorageUnavailable(boolean discordUpdated) implements ParticipantOutcome {}
     }
 
     private sealed interface ClaimStep {

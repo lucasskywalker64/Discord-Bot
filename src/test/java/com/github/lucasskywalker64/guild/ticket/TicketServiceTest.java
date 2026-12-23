@@ -655,6 +655,35 @@ class TicketServiceTest {
                     service.addMembers(GUILD_A, channelId, false, "930000000000000088", staff, staffGateway));
             assertTrue(staffGateway.addedOverrides.isEmpty());
 
+            // Batch > 25 members rejected before calling Discord.
+            String tooMany = java.util.stream.IntStream.range(0, 26)
+                    .mapToObj(i -> String.format("93000000000000%04d", i))
+                    .collect(java.util.stream.Collectors.joining(" "));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, tooMany, staff, staffGateway));
+            assertTrue(staffGateway.addedOverrides.isEmpty());
+
+            // Long invalid token list is truncated well below Discord's 2000-character message limit.
+            String manyBadTokens = java.util.stream.IntStream.range(0, 120)
+                    .mapToObj(i -> String.format("invalid_token_%04d", i))
+                    .collect(java.util.stream.Collectors.joining(", "));
+            var truncatedInvalid = assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, manyBadTokens, staff, staffGateway));
+            assertTrue(truncatedInvalid.message().length() <= TicketConstants.MAX_REPLY_LENGTH,
+                    "Unexpected length: " + truncatedInvalid.message().length());
+            assertTrue(truncatedInvalid.message().endsWith("..."));
+
+            // Pre-Discord DB failure returns StorageUnavailable(false) with zero Discord override calls.
+            jdbc.execute("ALTER TABLE ticket_configuration RENAME TO ticket_configuration_down");
+            try {
+                var preDiscordFail = assertInstanceOf(TicketService.ParticipantOutcome.StorageUnavailable.class,
+                        service.addMembers(GUILD_A, channelId, false, user1, staff, staffGateway));
+                assertFalse(preDiscordFail.discordUpdated());
+                assertTrue(staffGateway.addedOverrides.isEmpty());
+            } finally {
+                jdbc.execute("ALTER TABLE ticket_configuration_down RENAME TO ticket_configuration");
+            }
+
             // Discord override failure leaves PostgreSQL unchanged.
             staffGateway.nextAddResult = new TicketStaffGateway.PermissionUpdateResult.MissingPermissions();
             assertInstanceOf(TicketService.ParticipantOutcome.DiscordFailure.class,
@@ -662,11 +691,12 @@ class TicketServiceTest {
             assertTrue(repo.listParticipantIds(ticket.id()).isEmpty());
             staffGateway.nextAddResult = new TicketStaffGateway.PermissionUpdateResult.Updated();
 
-            // DB failure after Discord confirms add returns StorageUnavailable without acknowledging success; retry reconciles.
+            // DB failure after Discord confirms add returns StorageUnavailable(true) without acknowledging success; retry reconciles.
             jdbc.execute("ALTER TABLE ticket_participant RENAME TO ticket_participant_down");
             try {
-                assertInstanceOf(TicketService.ParticipantOutcome.StorageUnavailable.class,
+                var postDiscordAddFail = assertInstanceOf(TicketService.ParticipantOutcome.StorageUnavailable.class,
                         service.addMembers(GUILD_A, channelId, false, "<@" + user1 + ">, <@!" + user2 + ">", staff, staffGateway));
+                assertTrue(postDiscordAddFail.discordUpdated());
                 assertEquals(Set.of(user1, user2), staffGateway.explicitMemberOverrides);
             } finally {
                 jdbc.execute("ALTER TABLE ticket_participant_down RENAME TO ticket_participant");
@@ -693,11 +723,12 @@ class TicketServiceTest {
             assertTrue(staffGateway.explicitMemberOverrides.contains(user1));
             staffGateway.nextRemoveResult = new TicketStaffGateway.PermissionUpdateResult.Updated();
 
-            // DB failure after Discord confirms removal returns StorageUnavailable without restoring override; retry reconciles.
+            // DB failure after Discord confirms removal returns StorageUnavailable(true) without restoring override; retry reconciles.
             jdbc.execute("ALTER TABLE ticket_participant RENAME TO ticket_participant_down");
             try {
-                assertInstanceOf(TicketService.ParticipantOutcome.StorageUnavailable.class,
+                var postDiscordRemoveFail = assertInstanceOf(TicketService.ParticipantOutcome.StorageUnavailable.class,
                         service.removeMembers(GUILD_A, channelId, false, user1, staff, staffGateway));
+                assertTrue(postDiscordRemoveFail.discordUpdated());
                 assertFalse(staffGateway.explicitMemberOverrides.contains(user1));
             } finally {
                 jdbc.execute("ALTER TABLE ticket_participant_down RENAME TO ticket_participant");
@@ -716,6 +747,57 @@ class TicketServiceTest {
             // Removing a departed member raw ID succeeds idempotently even with no explicit override.
             assertInstanceOf(TicketService.ParticipantOutcome.Updated.class,
                     service.removeMembers(GUILD_A, channelId, false, departed, staff, staffGateway));
+        }
+    }
+
+    @Test
+    void serializesConcurrentParticipantMutationsOnSameChannel() throws Exception {
+        try (var context = startApplication(); var pool = Executors.newFixedThreadPool(2)) {
+            seedGuildsAndConfigs(context, 3, 3);
+            var service = context.getBean(TicketService.class);
+            var ticketGateway = new FakeTicketGateway(CAT_A, ROLE_A, 8600);
+            var ticket = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, ticketGateway)).ticket();
+            String channelId = ticket.channelId();
+            var staff = new TicketStaffActor("910000000000000030", false, false, Set.of(ROLE_A));
+            String user1 = "930000000000000031";
+            String user2 = "930000000000000032";
+
+            var staffGateway = new FakeStaffGateway("900000000000000000");
+            staffGateway.guildMembers.addAll(List.of(user1, user2));
+            var inFlight = new AtomicInteger();
+            var maxObserved = new AtomicInteger();
+            var firstEntered = new CountDownLatch(1);
+            var releaseFirst = new CountDownLatch(1);
+            staffGateway.onOverrideUpdate = () -> {
+                int current = inFlight.incrementAndGet();
+                maxObserved.accumulateAndGet(current, Math::max);
+                try {
+                    if (firstEntered.getCount() > 0) {
+                        firstEntered.countDown();
+                        assertTrue(releaseFirst.await(5, TimeUnit.SECONDS));
+                    }
+                } catch (InterruptedException _) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    inFlight.decrementAndGet();
+                }
+            };
+
+            var addFuture = CompletableFuture.supplyAsync(
+                    () -> service.addMembers(GUILD_A, channelId, false, user1, staff, staffGateway), pool);
+            assertTrue(firstEntered.await(5, TimeUnit.SECONDS));
+
+            var removeFuture = CompletableFuture.supplyAsync(
+                    () -> service.removeMembers(GUILD_A, channelId, false, user2, staff, staffGateway), pool);
+            // Give the second thread a brief window to attempt entering the critical section.
+            Thread.sleep(100);
+            assertEquals(1, maxObserved.get(), "Concurrent override updates on the same channel must not overlap");
+
+            releaseFirst.countDown();
+            assertInstanceOf(TicketService.ParticipantOutcome.Updated.class, addFuture.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(TicketService.ParticipantOutcome.Updated.class, removeFuture.get(5, TimeUnit.SECONDS));
+            assertEquals(1, maxObserved.get());
         }
     }
 
@@ -856,6 +938,7 @@ class TicketServiceTest {
         volatile boolean failClaimNotice;
         volatile PermissionUpdateResult nextAddResult = new PermissionUpdateResult.Updated();
         volatile PermissionUpdateResult nextRemoveResult = new PermissionUpdateResult.Updated();
+        volatile Runnable onOverrideUpdate = () -> {};
 
         FakeStaffGateway(String botUserId) {
             this.botUserId = botUserId;
@@ -905,6 +988,7 @@ class TicketServiceTest {
 
         @Override
         public PermissionUpdateResult addParticipantOverrides(String channelId, List<String> userIds) {
+            onOverrideUpdate.run();
             if (nextAddResult instanceof PermissionUpdateResult.Updated) {
                 explicitMemberOverrides.addAll(userIds);
                 addedOverrides.addAll(userIds);
@@ -914,6 +998,7 @@ class TicketServiceTest {
 
         @Override
         public PermissionUpdateResult removeParticipantOverrides(String channelId, List<String> userIds) {
+            onOverrideUpdate.run();
             if (nextRemoveResult instanceof PermissionUpdateResult.Updated) {
                 explicitMemberOverrides.removeAll(userIds);
                 removedOverrides.addAll(userIds);

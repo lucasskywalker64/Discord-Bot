@@ -18,6 +18,9 @@ public final class TicketConstants {
     public static final int MAX_INTRO_MESSAGE_LENGTH = 1500;
     public static final int MAX_PANEL_TITLE_LENGTH = 256;
     public static final int MAX_PANEL_DESCRIPTION_LENGTH = 1500;
+    public static final int MAX_PARTICIPANT_BATCH_SIZE = 25;
+    public static final int MAX_MEMBERS_OPTION_LENGTH = 1000;
+    public static final int MAX_REPLY_LENGTH = 1900;
 
     public static final String DEFAULT_SUPPORT_ROLE_NAME = "Ticket Support";
     public static final String DEFAULT_CATEGORY_NAME = "Tickets";
