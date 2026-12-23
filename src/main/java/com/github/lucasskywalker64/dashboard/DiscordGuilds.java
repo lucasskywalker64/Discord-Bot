@@ -40,7 +40,11 @@ class DiscordGuilds implements GuildDirectory {
                 + settings.clientId() + "&guild_id=" + guild + "&disable_guild_select=true";
     }
 
-    private String authorization() {
+    RestClient api() {
+        return api;
+    }
+
+    String authorization() {
         var bot = installation.discordConnectionSettings();
         if (!bot.enabled() || bot.token() == null) {
             throw new RestClientException("Discord bot is unavailable");
@@ -50,13 +54,34 @@ class DiscordGuilds implements GuildDirectory {
 
     record Access(String application, @Nullable String owner) {}
 
-    private String application(String token) {
+    record BotIdentity(String applicationId, @Nullable String botUserId) {}
+
+    String application(String token) {
         var application = api.get().uri("/oauth2/applications/@me").header("Authorization", token)
                 .retrieve().body(Application.class);
         if (application == null || application.id() == null || application.id().isBlank()) {
             throw new RestClientException("Invalid Discord application");
         }
         return application.id();
+    }
+
+    BotIdentity botIdentity(String token) {
+        var application = api.get().uri("/oauth2/applications/@me").header("Authorization", token)
+                .retrieve().body(Application.class);
+        if (application == null || application.id() == null || application.id().isBlank()) {
+            throw new RestClientException("Invalid Discord application");
+        }
+        String botUserId = application.bot() != null && application.bot().id() != null
+                && !application.bot().id().isBlank()
+                ? application.bot().id()
+                : selfUserId(token);
+        return new BotIdentity(application.id(), botUserId);
+    }
+
+    private @Nullable String selfUserId(String token) {
+        var user = api.get().uri("/users/@me").header("Authorization", token)
+                .retrieve().body(BotUser.class);
+        return user == null || user.id() == null || user.id().isBlank() ? null : user.id();
     }
 
     Access lookup(String guild) {
@@ -91,7 +116,7 @@ class DiscordGuilds implements GuildDirectory {
         }
     }
 
-    private @Nullable String owner(String guild, String authorization) {
+    @Nullable String owner(String guild, String authorization) {
         try {
             var result = api.get().uri("/guilds/{id}", guild).header("Authorization", authorization)
                     .retrieve().body(Membership.class);
@@ -132,7 +157,7 @@ class DiscordGuilds implements GuildDirectory {
     }
 
     // Only a Discord Unknown Guild or Missing Access response identifies an absent bot.
-    private static boolean isAbsent(HttpClientErrorException failure) {
+    static boolean isAbsent(HttpClientErrorException failure) {
         if (failure.getStatusCode() == HttpStatus.NOT_FOUND || failure.getStatusCode() == HttpStatus.FORBIDDEN) {
             var error = failure.getResponseBodyAs(DiscordError.class);
             return error != null && (error.code() == 10004 || error.code() == 50001);
@@ -156,7 +181,8 @@ class DiscordGuilds implements GuildDirectory {
         }
     }
 
-    private record Application(String id) {}
+    private record Application(String id, @Nullable BotUser bot) {}
+    private record BotUser(@Nullable String id) {}
     private record DiscordError(int code) {}
     private record Membership(String id, @JsonProperty("owner_id") String owner) {}
     private record DiscordChannel(String id, @JsonProperty("guild_id") @Nullable String guildId, int type,

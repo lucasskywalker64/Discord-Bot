@@ -32,7 +32,8 @@ public sealed interface GuildOperationOutcome<T> {
 
         public enum Reason {
             NOT_OWNER,
-            NOT_ENROLLED
+            NOT_ENROLLED,
+            NOT_AUTHORIZED
         }
     }
 
@@ -46,7 +47,11 @@ public sealed interface GuildOperationOutcome<T> {
         public enum Reason {
             BOT_ABSENT,
             GUILD_NOT_ACTIVE,
-            STALE_ENROLLMENT
+            STALE_ENROLLMENT,
+            STALE_SETTINGS,
+            ALREADY_CONFIGURED,
+            NOT_CONFIGURED,
+            DISCORD_PERMISSION_DENIED
         }
     }
 

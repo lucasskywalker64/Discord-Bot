@@ -4,9 +4,17 @@ import com.github.lucasskywalker64.commands.CommandRegistry;
 import com.github.lucasskywalker64.commands.SubcommandModule;
 import com.github.lucasskywalker64.commands.general.GeneralPing;
 import com.github.lucasskywalker64.commands.general.GeneralMemberCountAdd;
+import com.github.lucasskywalker64.commands.ticket.TicketAdminPanel;
+import com.github.lucasskywalker64.commands.ticket.TicketAdminSetup;
+import com.github.lucasskywalker64.commands.ticket.TicketAdminUpdate;
+import com.github.lucasskywalker64.commands.ticket.TicketCreate;
+import com.github.lucasskywalker64.commands.ticket.TicketInteractionHandler;
+import com.github.lucasskywalker64.commands.ticket.TicketList;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.general.GeneralSettingsHandler;
+import com.github.lucasskywalker64.guild.ticket.TicketConfigurationHandler;
+import com.github.lucasskywalker64.guild.ticket.TicketService;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import net.dv8tion.jda.api.JDABuilder;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -50,6 +58,40 @@ public class DiscordConfiguration {
     }
 
     @Bean
+    TicketAdminSetup ticketAdminSetup(TicketConfigurationHandler handler,
+                                      SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TicketAdminSetup(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    TicketAdminUpdate ticketAdminUpdate(TicketConfigurationHandler handler,
+                                        SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TicketAdminUpdate(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    TicketAdminPanel ticketAdminPanel(TicketConfigurationHandler handler,
+                                      SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TicketAdminPanel(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    TicketCreate ticketCreate(TicketService ticketService, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TicketCreate(ticketService, guildSettingsExecutor);
+    }
+
+    @Bean
+    TicketList ticketList(TicketService ticketService, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TicketList(ticketService, guildSettingsExecutor);
+    }
+
+    @Bean
+    TicketInteractionHandler ticketInteractionHandler(TicketService ticketService,
+                                                      SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TicketInteractionHandler(ticketService, guildSettingsExecutor);
+    }
+
+    @Bean
     CommandRegistry commandRegistry(List<SubcommandModule> modules) {
         return new CommandRegistry(modules);
     }
@@ -82,8 +124,10 @@ public class DiscordConfiguration {
 
     @Bean
     DiscordListener discordListener(ConfiguredGuilds configuredGuilds, CommandRegistry commands,
-                                     GuildCommandRegistration registrations, ApplicationEventPublisher events) {
-        return new DiscordListener(configuredGuilds, commands, registrations, events);
+                                     GuildCommandRegistration registrations,
+                                     TicketInteractionHandler ticketInteractions,
+                                     ApplicationEventPublisher events) {
+        return new DiscordListener(configuredGuilds, commands, registrations, ticketInteractions, events);
     }
 
     @Bean

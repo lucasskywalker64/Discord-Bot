@@ -49,6 +49,20 @@ An exclusive claim on a **Guild** for a confirmed **Guild replacement**. It hold
 **Core guild settings**:
 Guild-scoped bot configuration requiring both current Discord guild ownership and the matching enrolled **Dashboard account** to read or change. Distinct from feature-specific Discord commands that operate under their own Discord permissions without a **Dashboard account**.
 
+**Support ticket**:
+A **Guild**-scoped private Discord support channel numbered sequentially within its **Guild** and owned by its opener's raw Discord identity without requiring a **Dashboard account**.
+_Avoid_: Dashboard ticket, account ticket.
+
+**Ticket panel**:
+A Discord message posted in a **Guild** text channel whose button lets members open a **Support ticket**.
+
+**Ticket reservation**:
+A persisted, leased creation claim for a **Support ticket** that counts toward the opener's active ticket limit and correlates the Discord channel for recovery if the create response is lost.
+
+**First-reply deadline**:
+The cutoff time by which a **Support ticket**'s opener must send their first message before the ticket becomes eligible for automatic closure; cleared once the opener replies.
+_Avoid_: Inactivity timeout, when that would imply staff replies reset it.
+
 **Transcript reader**:
 A person authorized to view a retained ticket transcript, independently of having a dashboard account.
 

@@ -34,6 +34,9 @@ public final class ProviderTestServer implements AutoCloseable {
     public volatile Runnable onTwitchRefresh = () -> {};
     public final Map<String, String> guildOwners = new ConcurrentHashMap<>();
     public final Map<String, String> guildChannels = new ConcurrentHashMap<>();
+    public final Map<String, String> guildRoles = new ConcurrentHashMap<>();
+    private final List<Received> discordMutations = new CopyOnWriteArrayList<>();
+    private final AtomicInteger discordIdSequence = new AtomicInteger(70000);
     private final Map<String, String> discordChallenges = new ConcurrentHashMap<>();
     private final Map<String, TwitchCodeFixture> twitchCodes = new ConcurrentHashMap<>();
     private final Map<String, TwitchTokenFixture> twitchTokens = new ConcurrentHashMap<>();
@@ -56,7 +59,9 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/discord/oauth2/applications/@me", request -> {
             if (!bot(request)) return;
             boolean other = "Bot other-token".equals(request.getRequestHeaders().getFirst("Authorization"));
-            respond(request, other ? "{\"id\":\"other-client\"}" : "{\"id\":\"test-client\"}");
+            respond(request, other
+                    ? "{\"id\":\"other-client\",\"bot\":{\"id\":\"other-bot-user\"}}"
+                    : "{\"id\":\"test-client\",\"bot\":{\"id\":\"test-bot-user\"}}");
         });
         server.createContext("/discord/guilds/", request -> {
             if (!bot(request)) return;
@@ -65,9 +70,26 @@ public final class ProviderTestServer implements AutoCloseable {
                 String id = rest.substring(0, rest.length() - "/channels".length());
                 if (!guildOwners.containsKey(id)) {
                     sendAbsentGuild(request, id);
+                } else if ("POST".equals(request.getRequestMethod())) {
+                    handleDiscordMutation(request, "{\"id\":\"" + discordIdSequence.incrementAndGet() + "\"}", 200);
                 } else {
                     respond(request, guildChannels.getOrDefault(id, "[]"));
                 }
+                return;
+            }
+            if (rest.endsWith("/roles")) {
+                String id = rest.substring(0, rest.length() - "/roles".length());
+                if (!guildOwners.containsKey(id)) {
+                    sendAbsentGuild(request, id);
+                } else if ("POST".equals(request.getRequestMethod())) {
+                    handleDiscordMutation(request, "{\"id\":\"" + discordIdSequence.incrementAndGet() + "\"}", 200);
+                } else {
+                    respond(request, guildRoles.getOrDefault(id, "[]"));
+                }
+                return;
+            }
+            if (rest.contains("/roles/") && "DELETE".equals(request.getRequestMethod())) {
+                handleDiscordMutation(request, "", 204);
                 return;
             }
             String id = rest;
@@ -77,6 +99,21 @@ public final class ProviderTestServer implements AutoCloseable {
                 sendAbsentGuild(request, id);
             } else {
                 respond(request, "{\"id\":\"" + id + "\",\"owner_id\":\"" + owner + "\"}");
+            }
+        });
+        server.createContext("/discord/channels/", request -> {
+            if (!bot(request)) return;
+            String method = request.getRequestMethod();
+            if ("POST".equals(method) && request.getRequestURI().getPath().endsWith("/messages")) {
+                handleDiscordMutation(request, "{\"id\":\"" + discordIdSequence.incrementAndGet() + "\"}", 200);
+                return;
+            }
+            if ("DELETE".equals(method)) {
+                handleDiscordMutation(request, "", 204);
+                return;
+            }
+            try (request) {
+                send(request, "{}", 404);
             }
         });
         server.createContext("/discord/users/@me", this::discordUser);
@@ -211,6 +248,32 @@ public final class ProviderTestServer implements AutoCloseable {
 
     Received received(String path) {
         return requests.get(path);
+    }
+
+    public List<Received> discordMutations() {
+        return List.copyOf(discordMutations);
+    }
+
+    public void clearDiscordMutations() {
+        discordMutations.clear();
+    }
+
+    private void handleDiscordMutation(HttpExchange request, String okJson, int okStatus) throws IOException {
+        try (request) {
+            var received = receive(request);
+            requests.put(received.path(), received);
+            discordMutations.add(received);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer override = statuses.get(received.path());
+            if (override != null && override != 200 && override != 204) {
+                String body = override == 403 ? "{\"code\":50013,\"message\":\"Missing Permissions\"}"
+                        : override == 404 ? "{\"code\":10003,\"message\":\"Unknown Channel\"}"
+                        : "{\"message\":\"error\"}";
+                send(request, body, override);
+                return;
+            }
+            send(request, okJson, okStatus);
+        }
     }
 
     private void respond(HttpExchange request, String json) throws IOException {

@@ -1,6 +1,7 @@
 package com.github.lucasskywalker64.discord;
 
 import com.github.lucasskywalker64.commands.CommandRegistry;
+import com.github.lucasskywalker64.commands.ticket.TicketInteractionHandler;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository.Membership;
 import net.dv8tion.jda.api.entities.Guild;
@@ -11,6 +12,8 @@ import net.dv8tion.jda.api.events.guild.GuildReadyEvent;
 import net.dv8tion.jda.api.events.guild.GuildUnavailableEvent;
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
+import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
 import net.dv8tion.jda.api.events.session.ReadyEvent;
 import net.dv8tion.jda.api.events.session.GenericSessionEvent;
 import net.dv8tion.jda.api.hooks.EventListener;
@@ -27,14 +30,17 @@ public class DiscordListener extends ListenerAdapter {
     private final ConfiguredGuilds configuredGuilds;
     private final CommandRegistry commands;
     private final GuildCommandRegistration registrations;
+    private final TicketInteractionHandler ticketInteractions;
     private final ApplicationEventPublisher events;
 
     public DiscordListener(ConfiguredGuilds configuredGuilds, CommandRegistry commands,
-                           GuildCommandRegistration registrations, ApplicationEventPublisher events) {
+                           GuildCommandRegistration registrations, TicketInteractionHandler ticketInteractions,
+                           ApplicationEventPublisher events) {
         this.events = events;
         this.configuredGuilds = configuredGuilds;
         this.commands = commands;
         this.registrations = registrations;
+        this.ticketInteractions = ticketInteractions;
     }
 
     EventListener forSession(long registrationSession, BooleanSupplier active, Consumer<State> status) {
@@ -108,6 +114,28 @@ public class DiscordListener extends ListenerAdapter {
             return;
         }
         commands.dispatchAutoComplete(event, enrollment);
+    }
+
+    @Override
+    public void onButtonInteraction(ButtonInteractionEvent event) {
+        var guild = event.getGuild();
+        var enrollment = guild == null ? null : configuredGuilds.enrollment(guild.getId());
+        if (enrollment == null) {
+            event.reply("Use this command in a configured guild.").setEphemeral(true).queue();
+            return;
+        }
+        ticketInteractions.handleButton(event);
+    }
+
+    @Override
+    public void onMessageReceived(MessageReceivedEvent event) {
+        if (!event.isFromGuild()) {
+            return;
+        }
+        if (configuredGuilds.enrollment(event.getGuild().getId()) == null) {
+            return;
+        }
+        ticketInteractions.handleGuildMessage(event);
     }
 
 }
