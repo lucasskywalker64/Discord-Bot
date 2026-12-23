@@ -429,6 +429,403 @@ class TicketServiceTest {
         }
     }
 
+    @Test
+    void simultaneousClaimsLetFirstWinKeepPendingDeadlineAndLeaveOtherStaffAccessIntact() throws Exception {
+        try (var context = startApplication(); var pool = Executors.newFixedThreadPool(2)) {
+            seedGuildsAndConfigs(context, 3, 3);
+            var service = context.getBean(TicketService.class);
+            var ticketGateway = new FakeTicketGateway(CAT_A, ROLE_A, 8100);
+            var created = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, ticketGateway));
+            Instant deadlineBefore = created.ticket().firstReplyDeadlineAt();
+            assertEquals(TicketStatus.PENDING, created.ticket().status());
+            assertNotNull(deadlineBefore);
+
+            var staff1 = new TicketStaffActor("910000000000000001", false, false, Set.of(ROLE_A));
+            var staff2 = new TicketStaffActor("910000000000000002", false, false, Set.of(ROLE_A));
+            var staffGateway = new FakeStaffGateway("900000000000000000");
+
+            var ready = new CountDownLatch(2);
+            var go = new CountDownLatch(1);
+            var first = CompletableFuture.supplyAsync(() -> {
+                ready.countDown();
+                try {
+                    assertTrue(go.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException _) {
+                    Thread.currentThread().interrupt();
+                }
+                return service.claimTicket(GUILD_A, created.ticket().channelId(), staff1, staffGateway);
+            }, pool);
+            var second = CompletableFuture.supplyAsync(() -> {
+                ready.countDown();
+                try {
+                    assertTrue(go.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException _) {
+                    Thread.currentThread().interrupt();
+                }
+                return service.claimTicket(GUILD_A, created.ticket().channelId(), staff2, staffGateway);
+            }, pool);
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            go.countDown();
+
+            var r1 = first.get(5, TimeUnit.SECONDS);
+            var r2 = second.get(5, TimeUnit.SECONDS);
+
+            boolean firstWon = r1 instanceof TicketService.ClaimOutcome.Claimed;
+            boolean secondWon = r2 instanceof TicketService.ClaimOutcome.Claimed;
+            assertTrue(firstWon ^ secondWon, "Exactly one claimant must win: r1=" + r1 + " r2=" + r2);
+            String winnerId = firstWon ? staff1.userId() : staff2.userId();
+            var loser = assertInstanceOf(TicketService.ClaimOutcome.AlreadyClaimed.class, firstWon ? r2 : r1);
+            assertEquals(winnerId, loser.claimerId());
+            assertNotNull(loser.claimedAt());
+
+            // Only one public claim notice posted, claim button removal invoked on both winner and stale click.
+            assertEquals(List.of(winnerId), staffGateway.claimNotices);
+            assertEquals(2, staffGateway.buttonRemovalCalls.get());
+
+            // Ticket stays PENDING with its original first_reply_deadline_at untouched and raw claimer_id persisted.
+            var repo = context.getBean(TicketRepository.class);
+            var stored = repo.findById(created.ticket().id()).orElseThrow();
+            assertEquals(TicketStatus.PENDING, stored.status());
+            assertEquals(deadlineBefore, stored.firstReplyDeadlineAt());
+            assertEquals(winnerId, stored.claimerId());
+            assertNotNull(stored.claimedAt());
+            assertTrue(staffGateway.removedOverrides.isEmpty(), "Claim must leave other staff access intact");
+        }
+    }
+
+    @Test
+    void claimPartialFailuresKeepClaimCommittedAndStaleClickRemovesButtonWithoutSecondNotice() {
+        try (var context = startApplication()) {
+            seedGuildsAndConfigs(context, 3, 3);
+            var service = context.getBean(TicketService.class);
+            var ticketGateway = new FakeTicketGateway(CAT_A, ROLE_A, 8200);
+            var created = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, ticketGateway));
+            var staff1 = new TicketStaffActor("910000000000000011", false, false, Set.of(ROLE_A));
+            var staff2 = new TicketStaffActor("910000000000000012", false, false, Set.of(ROLE_A));
+
+            var failingGateway = new FakeStaffGateway("900000000000000000");
+            failingGateway.buttonRemovalResult = false;
+            failingGateway.failClaimNotice = true;
+            var outcome = assertInstanceOf(TicketService.ClaimOutcome.Claimed.class,
+                    service.claimTicket(GUILD_A, created.ticket().channelId(), staff1, failingGateway));
+            assertFalse(outcome.buttonRemoved());
+            assertFalse(outcome.noticePosted());
+            assertEquals(staff1.userId(), outcome.ticket().claimerId());
+
+            var repo = context.getBean(TicketRepository.class);
+            assertEquals(staff1.userId(), repo.findById(created.ticket().id()).orElseThrow().claimerId());
+
+            var retryGateway = new FakeStaffGateway("900000000000000000");
+            var stale = assertInstanceOf(TicketService.ClaimOutcome.AlreadyClaimed.class,
+                    service.claimTicket(GUILD_A, created.ticket().channelId(), staff2, retryGateway));
+            assertEquals(staff1.userId(), stale.claimerId());
+            assertEquals(1, retryGateway.buttonRemovalCalls.get());
+            assertTrue(retryGateway.claimNotices.isEmpty(), "Stale claim must not post a second public notice");
+        }
+    }
+
+    @Test
+    void enforcesStaffAuthorizationDeletedRoleFallbackInactiveTicketsCrossGuildAndIdentitySwitchIsolation() {
+        try (var context = startApplication()) {
+            seedGuildsAndConfigs(context, 3, 3);
+            var service = context.getBean(TicketService.class);
+            var jdbc = context.getBean(JdbcTemplate.class);
+            var repo = context.getBean(TicketRepository.class);
+            var gatewayA = new FakeTicketGateway(CAT_A, ROLE_A, 8300);
+            var gatewayB = new FakeTicketGateway(CAT_B, ROLE_B, 8400);
+            var ticketA = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, gatewayA)).ticket();
+            var ticketB = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_B, OPENER, gatewayB)).ticket();
+
+            var staffGateway = new FakeStaffGateway("900000000000000000");
+            var nonStaff = new TicketStaffActor("920000000000000001", false, false, Set.of());
+            var supportRoleStaff = new TicketStaffActor("920000000000000002", false, false, Set.of(ROLE_A));
+            var guildOwner = new TicketStaffActor("3001", true, false, Set.of());
+            var guildAdmin = new TicketStaffActor("920000000000000003", false, true, Set.of());
+            String participant = "930000000000000001";
+            staffGateway.guildMembers.add(participant);
+
+            // Non-staff rejected for claim, add, remove.
+            assertInstanceOf(TicketService.ClaimOutcome.Forbidden.class,
+                    service.claimTicket(GUILD_A, ticketA.channelId(), nonStaff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.Forbidden.class,
+                    service.addMembers(GUILD_A, ticketA.channelId(), false, participant, nonStaff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.Forbidden.class,
+                    service.removeMembers(GUILD_A, ticketA.channelId(), false, participant, nonStaff, staffGateway));
+
+            // Cross-guild ticket channel rejected without modifying ticketB.
+            assertInstanceOf(TicketService.ClaimOutcome.NotATicket.class,
+                    service.claimTicket(GUILD_A, ticketB.channelId(), supportRoleStaff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.NotATicket.class,
+                    service.addMembers(GUILD_A, ticketB.channelId(), false, participant, supportRoleStaff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.NotATicket.class,
+                    service.addMembers(GUILD_A, ticketB.channelId(), true, participant, supportRoleStaff, staffGateway));
+            assertNull(repo.findById(ticketB.id()).orElseThrow().claimerId());
+
+            // CREATING and CLOSED tickets rejected.
+            jdbc.update("""
+                    INSERT INTO ticket(id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id, created_at)
+                    VALUES (?, ?, 50, ?, 'ch-creating', 'CREATING', ?, ?),
+                           (?, ?, 51, ?, 'ch-closed', 'CLOSED', ?, ?)
+                    """,
+                    UUID.randomUUID(), GUILD_A, OPENER, UUID.randomUUID(), Timestamp.from(clock.instant()),
+                    UUID.randomUUID(), GUILD_A, OPENER, UUID.randomUUID(), Timestamp.from(clock.instant()));
+            assertInstanceOf(TicketService.ClaimOutcome.TicketInactive.class,
+                    service.claimTicket(GUILD_A, "ch-creating", supportRoleStaff, staffGateway));
+            assertInstanceOf(TicketService.ClaimOutcome.TicketInactive.class,
+                    service.claimTicket(GUILD_A, "ch-closed", supportRoleStaff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.TicketInactive.class,
+                    service.addMembers(GUILD_A, "ch-closed", false, participant, supportRoleStaff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.TicketInactive.class,
+                    service.removeMembers(GUILD_A, "ch-closed", false, participant, supportRoleStaff, staffGateway));
+
+            // Support role staff with NO dashboard account claims ticketA and adds participant.
+            assertInstanceOf(TicketService.ClaimOutcome.Claimed.class,
+                    service.claimTicket(GUILD_A, ticketA.channelId(), supportRoleStaff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.Updated.class,
+                    service.addMembers(GUILD_A, ticketA.channelId(), false, participant, supportRoleStaff, staffGateway));
+
+            // Dashboard identity switch neither rewrites raw ticket IDs nor grants staff access to the new Discord ID.
+            jdbc.update("UPDATE dashboard_account SET discord_id = ? WHERE discord_id = '3001'", "940000000000000099");
+            assertEquals(supportRoleStaff.userId(), repo.findById(ticketA.id()).orElseThrow().claimerId());
+            assertEquals(OPENER, repo.findById(ticketA.id()).orElseThrow().openerId());
+            assertEquals(List.of(participant), repo.listParticipantIds(ticketA.id()));
+            var switchedNonStaff = new TicketStaffActor("940000000000000099", false, false, Set.of());
+            assertInstanceOf(TicketService.ParticipantOutcome.Forbidden.class,
+                    service.addMembers(GUILD_A, ticketA.channelId(), false, participant, switchedNonStaff, staffGateway));
+
+            // Even if configured support role was deleted on Discord, guild owner and administrator still operate.
+            assertInstanceOf(TicketService.ClaimOutcome.Claimed.class,
+                    service.claimTicket(GUILD_B, ticketB.channelId(), guildOwner, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.Updated.class,
+                    service.addMembers(GUILD_B, ticketB.channelId(), false, participant, guildAdmin, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.Updated.class,
+                    service.removeMembers(GUILD_B, ticketB.channelId(), false, participant, guildOwner, staffGateway));
+            assertTrue(repo.listParticipantIds(ticketB.id()).isEmpty());
+
+            // Unenrolled / leaving guild rejected even if ticket_configuration still exists.
+            jdbc.update("UPDATE guild_claim SET state = 'LEAVING' WHERE guild_id = ?", GUILD_A);
+            assertInstanceOf(TicketService.ClaimOutcome.NotConfigured.class,
+                    service.claimTicket(GUILD_A, ticketA.channelId(), guildAdmin, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.NotConfigured.class,
+                    service.addMembers(GUILD_A, ticketA.channelId(), false, participant, guildAdmin, staffGateway));
+        }
+    }
+
+    @Test
+    void managesParticipantsWithValidationDiscordFirstOrderingInheritedAccessDepartedIdsAndRetryReconciliation() {
+        try (var context = startApplication()) {
+            seedGuildsAndConfigs(context, 3, 3);
+            var service = context.getBean(TicketService.class);
+            var jdbc = context.getBean(JdbcTemplate.class);
+            var repo = context.getBean(TicketRepository.class);
+            var ticketGateway = new FakeTicketGateway(CAT_A, ROLE_A, 8500);
+            var ticket = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, ticketGateway)).ticket();
+            String channelId = ticket.channelId();
+            var staff = new TicketStaffActor("910000000000000020", false, false, Set.of(ROLE_A));
+            String botId = "900000000000000000";
+            String user1 = "930000000000000011";
+            String user2 = "930000000000000012";
+            String departed = "930000000000000099";
+
+            var staffGateway = new FakeStaffGateway(botId);
+            staffGateway.guildMembers.addAll(List.of(user1, user2));
+            staffGateway.botMembers.add("930000000000000088");
+            staffGateway.roleIds.add(ROLE_A);
+            staffGateway.roleOverrides.add(ROLE_A);
+
+            // Invalid token rejects entire batch with zero Discord or DB writes.
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, "<@" + user1 + ">, not-a-user", staff, staffGateway));
+            assertTrue(staffGateway.addedOverrides.isEmpty());
+            assertTrue(repo.listParticipantIds(ticket.id()).isEmpty());
+
+            // Opener, bot, missing member, and bot member are rejected on add.
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, OPENER, staff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, botId, staff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, departed, staff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, "930000000000000088", staff, staffGateway));
+            assertTrue(staffGateway.addedOverrides.isEmpty());
+
+            // Batch > 25 members rejected before calling Discord.
+            String tooMany = java.util.stream.IntStream.range(0, 26)
+                    .mapToObj(i -> String.format("93000000000000%04d", i))
+                    .collect(java.util.stream.Collectors.joining(" "));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, tooMany, staff, staffGateway));
+            assertTrue(staffGateway.addedOverrides.isEmpty());
+
+            // Long invalid token list is truncated well below Discord's 2000-character message limit.
+            String manyBadTokens = java.util.stream.IntStream.range(0, 120)
+                    .mapToObj(i -> String.format("invalid_token_%04d", i))
+                    .collect(java.util.stream.Collectors.joining(", "));
+            var truncatedInvalid = assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, manyBadTokens, staff, staffGateway));
+            assertTrue(truncatedInvalid.message().length() <= TicketConstants.MAX_REPLY_LENGTH,
+                    "Unexpected length: " + truncatedInvalid.message().length());
+            assertTrue(truncatedInvalid.message().endsWith("..."));
+
+            // Pre-Discord DB failure returns StorageUnavailable(false) with zero Discord override calls.
+            jdbc.execute("ALTER TABLE ticket_configuration RENAME TO ticket_configuration_down");
+            try {
+                var preDiscordFail = assertInstanceOf(TicketService.ParticipantOutcome.StorageUnavailable.class,
+                        service.addMembers(GUILD_A, channelId, false, user1, staff, staffGateway));
+                assertFalse(preDiscordFail.discordUpdated());
+                assertTrue(staffGateway.addedOverrides.isEmpty());
+            } finally {
+                jdbc.execute("ALTER TABLE ticket_configuration_down RENAME TO ticket_configuration");
+            }
+
+            // Leading-zero padded aliases of opener and bot are rejected on both add and remove.
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, "0" + OPENER, staff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.addMembers(GUILD_A, channelId, false, "0" + botId, staff, staffGateway));
+            assertTrue(staffGateway.addedOverrides.isEmpty());
+
+            // Discord override failure leaves PostgreSQL unchanged.
+            staffGateway.nextAddResult = new TicketStaffGateway.PermissionUpdateResult.MissingPermissions(List.of());
+            assertInstanceOf(TicketService.ParticipantOutcome.DiscordFailure.class,
+                    service.addMembers(GUILD_A, channelId, false, "<@" + user1 + "> " + user2, staff, staffGateway));
+            assertTrue(repo.listParticipantIds(ticket.id()).isEmpty());
+
+            // Partial-batch Discord failure persists already-confirmed IDs while reporting failure.
+            staffGateway.nextAddResult = new TicketStaffGateway.PermissionUpdateResult.Unavailable(List.of(user1));
+            assertInstanceOf(TicketService.ParticipantOutcome.DiscordUnavailable.class,
+                    service.addMembers(GUILD_A, channelId, false, "<@" + user1 + "> " + user2, staff, staffGateway));
+            assertEquals(List.of(user1), repo.listParticipantIds(ticket.id()));
+            staffGateway.nextAddResult = new TicketStaffGateway.PermissionUpdateResult.Updated();
+
+            // DB failure after Discord confirms add returns StorageUnavailable(true) without acknowledging success; retry reconciles.
+            jdbc.execute("ALTER TABLE ticket_participant RENAME TO ticket_participant_down");
+            try {
+                var postDiscordAddFail = assertInstanceOf(TicketService.ParticipantOutcome.StorageUnavailable.class,
+                        service.addMembers(GUILD_A, channelId, false, "<@" + user1 + ">, <@!" + user2 + ">", staff, staffGateway));
+                assertTrue(postDiscordAddFail.discordUpdated());
+                assertEquals(Set.of(user1, user2), staffGateway.explicitMemberOverrides);
+            } finally {
+                jdbc.execute("ALTER TABLE ticket_participant_down RENAME TO ticket_participant");
+            }
+            var reconciledAdd = assertInstanceOf(TicketService.ParticipantOutcome.Updated.class,
+                    service.addMembers(GUILD_A, channelId, false, user1 + " " + user2, staff, staffGateway));
+            assertEquals(List.of(user1, user2), reconciledAdd.userIds());
+            assertEquals(List.of(user1, user2), repo.listParticipantIds(ticket.id()));
+
+            // Protected targets (opener, bot, padded aliases, role ID) rejected on remove.
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.removeMembers(GUILD_A, channelId, false, OPENER, staff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.removeMembers(GUILD_A, channelId, false, "0" + OPENER, staff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.removeMembers(GUILD_A, channelId, false, botId, staff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.removeMembers(GUILD_A, channelId, false, "0" + botId, staff, staffGateway));
+            assertInstanceOf(TicketService.ParticipantOutcome.InvalidTargets.class,
+                    service.removeMembers(GUILD_A, channelId, false, ROLE_A, staff, staffGateway));
+            assertEquals(List.of(user1, user2), repo.listParticipantIds(ticket.id()));
+
+            // Failed Discord removal leaves ticket_participant untouched.
+            staffGateway.nextRemoveResult = new TicketStaffGateway.PermissionUpdateResult.Unavailable(List.of());
+            assertInstanceOf(TicketService.ParticipantOutcome.DiscordUnavailable.class,
+                    service.removeMembers(GUILD_A, channelId, false, user1, staff, staffGateway));
+            assertEquals(List.of(user1, user2), repo.listParticipantIds(ticket.id()));
+            assertTrue(staffGateway.explicitMemberOverrides.contains(user1));
+            staffGateway.nextRemoveResult = new TicketStaffGateway.PermissionUpdateResult.Updated();
+
+            // DB failure after Discord confirms removal returns StorageUnavailable(true) without restoring override; retry reconciles.
+            jdbc.execute("ALTER TABLE ticket_participant RENAME TO ticket_participant_down");
+            try {
+                var postDiscordRemoveFail = assertInstanceOf(TicketService.ParticipantOutcome.StorageUnavailable.class,
+                        service.removeMembers(GUILD_A, channelId, false, user1, staff, staffGateway));
+                assertTrue(postDiscordRemoveFail.discordUpdated());
+                assertFalse(staffGateway.explicitMemberOverrides.contains(user1));
+            } finally {
+                jdbc.execute("ALTER TABLE ticket_participant_down RENAME TO ticket_participant");
+            }
+            assertInstanceOf(TicketService.ParticipantOutcome.Updated.class,
+                    service.removeMembers(GUILD_A, channelId, false, user1, staff, staffGateway));
+            assertEquals(List.of(user2), repo.listParticipantIds(ticket.id()));
+
+            // Removing user2 strips only explicit member override; inherited role override remains intact.
+            assertInstanceOf(TicketService.ParticipantOutcome.Updated.class,
+                    service.removeMembers(GUILD_A, channelId, false, user2, staff, staffGateway));
+            assertTrue(staffGateway.roleOverrides.contains(ROLE_A), "Inherited role access must remain intact");
+            assertFalse(staffGateway.explicitMemberOverrides.contains(user2));
+            assertTrue(repo.listParticipantIds(ticket.id()).isEmpty());
+
+            // Removing a departed member raw ID succeeds idempotently even with no explicit override.
+            assertInstanceOf(TicketService.ParticipantOutcome.Updated.class,
+                    service.removeMembers(GUILD_A, channelId, false, departed, staff, staffGateway));
+        }
+    }
+
+    @Test
+    void serializesConcurrentParticipantMutationsOnSameChannel() throws Exception {
+        try (var context = startApplication(); var pool = Executors.newFixedThreadPool(2)) {
+            seedGuildsAndConfigs(context, 3, 3);
+            var service = context.getBean(TicketService.class);
+            var ticketGateway = new FakeTicketGateway(CAT_A, ROLE_A, 8600);
+            var ticket = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, ticketGateway)).ticket();
+            String channelId = ticket.channelId();
+            var staff = new TicketStaffActor("910000000000000030", false, false, Set.of(ROLE_A));
+            String user1 = "930000000000000031";
+            String user2 = "930000000000000032";
+
+            var staffGateway = new FakeStaffGateway("900000000000000000");
+            staffGateway.guildMembers.addAll(List.of(user1, user2));
+            var inFlight = new AtomicInteger();
+            var maxObserved = new AtomicInteger();
+            var firstEntered = new CountDownLatch(1);
+            var releaseFirst = new CountDownLatch(1);
+            staffGateway.onOverrideUpdate = () -> {
+                int current = inFlight.incrementAndGet();
+                maxObserved.accumulateAndGet(current, Math::max);
+                try {
+                    if (firstEntered.getCount() > 0) {
+                        firstEntered.countDown();
+                        assertTrue(releaseFirst.await(5, TimeUnit.SECONDS));
+                    }
+                } catch (InterruptedException _) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    inFlight.decrementAndGet();
+                }
+            };
+
+            var secondReachedLockBoundary = new CountDownLatch(1);
+            var botIdCalls = new AtomicInteger();
+            staffGateway.onBotUserId = () -> {
+                if (botIdCalls.incrementAndGet() == 2) {
+                    secondReachedLockBoundary.countDown();
+                }
+            };
+
+            var addFuture = CompletableFuture.supplyAsync(
+                    () -> service.addMembers(GUILD_A, channelId, false, user1, staff, staffGateway), pool);
+            assertTrue(firstEntered.await(5, TimeUnit.SECONDS));
+
+            var removeFuture = CompletableFuture.supplyAsync(
+                    () -> service.removeMembers(GUILD_A, channelId, false, user2, staff, staffGateway), pool);
+            assertTrue(secondReachedLockBoundary.await(5, TimeUnit.SECONDS));
+            assertFalse(removeFuture.isDone(), "Second operation must block while first holds the channel lock");
+            assertEquals(1, maxObserved.get(), "Concurrent override updates on the same channel must not overlap");
+
+            releaseFirst.countDown();
+            assertInstanceOf(TicketService.ParticipantOutcome.Updated.class, addFuture.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(TicketService.ParticipantOutcome.Updated.class, removeFuture.get(5, TimeUnit.SECONDS));
+            assertEquals(1, maxObserved.get());
+        }
+    }
+
     private void seedGuildsAndConfigs(ConfigurableApplicationContext context, int maxA, int maxB) {
         var jdbc = context.getBean(JdbcTemplate.class);
         UUID accA = UUID.randomUUID();
@@ -549,6 +946,94 @@ class TicketServiceTest {
         }
 
         private record CreatedChannel(String id, String categoryId, String name, String topic, String openerId) {}
+    }
+
+    private static final class FakeStaffGateway implements TicketStaffGateway {
+        private final String botUserId;
+        final Set<String> guildMembers = ConcurrentHashMap.newKeySet();
+        final Set<String> botMembers = ConcurrentHashMap.newKeySet();
+        final Set<String> roleIds = ConcurrentHashMap.newKeySet();
+        final Set<String> roleOverrides = ConcurrentHashMap.newKeySet();
+        final Set<String> explicitMemberOverrides = ConcurrentHashMap.newKeySet();
+        final List<String> addedOverrides = java.util.Collections.synchronizedList(new ArrayList<>());
+        final List<String> removedOverrides = java.util.Collections.synchronizedList(new ArrayList<>());
+        final List<String> claimNotices = java.util.Collections.synchronizedList(new ArrayList<>());
+        final AtomicInteger buttonRemovalCalls = new AtomicInteger();
+        volatile boolean buttonRemovalResult = true;
+        volatile boolean failClaimNotice;
+        volatile PermissionUpdateResult nextAddResult = new PermissionUpdateResult.Updated();
+        volatile PermissionUpdateResult nextRemoveResult = new PermissionUpdateResult.Updated();
+        volatile Runnable onOverrideUpdate = () -> {};
+        volatile Runnable onBotUserId = () -> {};
+
+        FakeStaffGateway(String botUserId) {
+            this.botUserId = botUserId;
+        }
+
+        @Override public String botUserId() {
+            onBotUserId.run();
+            return botUserId;
+        }
+
+        @Override
+        public boolean removeClaimButton() {
+            buttonRemovalCalls.incrementAndGet();
+            return buttonRemovalResult;
+        }
+
+        @Override
+        public void postClaimNotice(String channelId, String claimerId) {
+            if (failClaimNotice) {
+                throw new IllegalStateException("Discord notice failed");
+            }
+            claimNotices.add(claimerId);
+        }
+
+        @Override
+        public MemberResolution resolveAddTargets(List<String> userIds) {
+            List<String> missing = new ArrayList<>();
+            List<String> bots = new ArrayList<>();
+            for (String userId : userIds) {
+                if (botMembers.contains(userId)) {
+                    bots.add(userId);
+                } else if (!guildMembers.contains(userId)) {
+                    missing.add(userId);
+                }
+            }
+            return (missing.isEmpty() && bots.isEmpty())
+                    ? new MemberResolution.AllValid()
+                    : new MemberResolution.InvalidTargets(missing, bots);
+        }
+
+        @Override
+        public RemoveTargetCheck checkRemoveTargets(String channelId, List<String> userIds) {
+            List<String> protectedRoles = userIds.stream()
+                    .filter(id -> roleIds.contains(id) || roleOverrides.contains(id))
+                    .toList();
+            return protectedRoles.isEmpty()
+                    ? new RemoveTargetCheck.Valid()
+                    : new RemoveTargetCheck.ProtectedRoles(protectedRoles);
+        }
+
+        @Override
+        public PermissionUpdateResult addParticipantOverrides(String channelId, List<String> userIds) {
+            onOverrideUpdate.run();
+            if (nextAddResult instanceof PermissionUpdateResult.Updated) {
+                explicitMemberOverrides.addAll(userIds);
+                addedOverrides.addAll(userIds);
+            }
+            return nextAddResult;
+        }
+
+        @Override
+        public PermissionUpdateResult removeParticipantOverrides(String channelId, List<String> userIds) {
+            onOverrideUpdate.run();
+            if (nextRemoveResult instanceof PermissionUpdateResult.Updated) {
+                explicitMemberOverrides.removeAll(userIds);
+                removedOverrides.addAll(userIds);
+            }
+            return nextRemoveResult;
+        }
     }
 
     private static final class MutableClock extends Clock {

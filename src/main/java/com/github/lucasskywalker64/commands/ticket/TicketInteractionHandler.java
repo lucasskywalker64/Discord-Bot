@@ -46,6 +46,10 @@ public class TicketInteractionHandler {
                     event);
             return true;
         }
+        if (TicketConstants.CLAIM_TICKET_BUTTON_ID.equals(componentId)) {
+            handleClaim(event);
+            return true;
+        }
         if (componentId.startsWith(TicketConstants.LIST_BUTTON_PREFIX)) {
             handleListPagination(event, componentId);
             return true;
@@ -117,6 +121,70 @@ public class TicketInteractionHandler {
                 yield hook.editOriginal("").setEmbeds(embed).setComponents(List.of()).submit();
             }
         };
+    }
+
+    private void handleClaim(ButtonInteractionEvent event) {
+        Guild guild = event.getGuild();
+        String channelId = event.getChannel().getId();
+        var actor = JdaTicketStaffGateway.actorFrom(guild, event.getUser().getId(), event.getMember());
+        var sourceMessage = event.getMessage();
+        CompletableFuture.completedFuture(null)
+                .thenCompose(_ -> event.deferEdit().submit().thenCompose(hook ->
+                        CompletableFuture.supplyAsync(
+                                        () -> ticketService.claimTicket(
+                                                guild.getId(), channelId, actor,
+                                                new JdaTicketStaffGateway(guild, sourceMessage, hook)),
+                                        executor)
+                                .thenCompose(outcome -> replyClaimOutcome(hook, outcome))))
+                .handle((_, failure) -> {
+                    if (failure == null) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    log.warn("Failed handling ticket claim button channelId={}", channelId, failure);
+                    if (event.isAcknowledged()) {
+                        return event.getHook().sendMessage("Command failed. Please try again.")
+                                .setEphemeral(true)
+                                .submit();
+                    }
+                    return event.reply("Command failed. Please try again.").setEphemeral(true).submit();
+                })
+                .thenCompose(stage -> stage)
+                .exceptionally(failure -> {
+                    log.warn("Failed sending ticket claim failure response", failure);
+                    return null;
+                });
+    }
+
+    static CompletionStage<?> replyClaimOutcome(InteractionHook hook, TicketService.ClaimOutcome outcome) {
+        String message = switch (outcome) {
+            case TicketService.ClaimOutcome.Claimed(_, var buttonRemoved, var noticePosted) -> {
+                if (buttonRemoved && noticePosted) {
+                    yield null;
+                }
+                if (!buttonRemoved && !noticePosted) {
+                    yield "Ticket claimed, but removing the Claim button and posting the claim notice failed.";
+                }
+                yield !buttonRemoved
+                        ? "Ticket claimed, but removing the Claim button failed."
+                        : "Ticket claimed, but posting the claim notice failed.";
+            }
+            case TicketService.ClaimOutcome.AlreadyClaimed(var claimerId, _) ->
+                    "This ticket has already been claimed by <@" + claimerId + ">.";
+            case TicketService.ClaimOutcome.Forbidden _ ->
+                    "Only ticket staff can claim tickets.";
+            case TicketService.ClaimOutcome.NotConfigured _ ->
+                    "The ticket system is not set up.";
+            case TicketService.ClaimOutcome.NotATicket _ ->
+                    "This channel is not a ticket.";
+            case TicketService.ClaimOutcome.TicketInactive _ ->
+                    "This ticket is no longer active.";
+            case TicketService.ClaimOutcome.StorageUnavailable _ ->
+                    "Unable to claim this ticket right now. Please try again.";
+        };
+        if (message == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return hook.sendMessage(message).setEphemeral(true).submit();
     }
 
     private void handleListPagination(ButtonInteractionEvent event, String componentId) {

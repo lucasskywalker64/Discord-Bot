@@ -63,6 +63,14 @@ A persisted, leased creation claim for a **Support ticket** that counts toward t
 The cutoff time by which a **Support ticket**'s opener must send their first message before the ticket becomes eligible for automatic closure; cleared once the opener replies.
 _Avoid_: Inactivity timeout, when that would imply staff replies reset it.
 
+**Ticket staff**:
+A **Guild** administrator (including the **Guild** owner) or a member holding the **Guild**'s configured support role, authorized to claim a **Support ticket** and manage its **Ticket participant**s in Discord without a **Dashboard account**.
+_Avoid_: Administrator, ticket moderator.
+
+**Ticket participant**:
+A raw Discord user identity explicitly added to a **Support ticket** for direct channel access, distinct from the ticket's opener and from inherited role access, retained independently of **Guild** membership or **Dashboard account** state.
+_Avoid_: Ticket member.
+
 **Transcript reader**:
 A person authorized to view a retained ticket transcript, independently of having a dashboard account.
 

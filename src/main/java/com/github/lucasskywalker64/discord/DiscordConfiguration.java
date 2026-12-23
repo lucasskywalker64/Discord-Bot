@@ -10,6 +10,8 @@ import com.github.lucasskywalker64.commands.ticket.TicketAdminUpdate;
 import com.github.lucasskywalker64.commands.ticket.TicketCreate;
 import com.github.lucasskywalker64.commands.ticket.TicketInteractionHandler;
 import com.github.lucasskywalker64.commands.ticket.TicketList;
+import com.github.lucasskywalker64.commands.ticket.TicketModAddMembers;
+import com.github.lucasskywalker64.commands.ticket.TicketModRemoveMembers;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.general.GeneralSettingsHandler;
@@ -83,6 +85,18 @@ public class DiscordConfiguration {
     @Bean
     TicketList ticketList(TicketService ticketService, SimpleAsyncTaskExecutor guildSettingsExecutor) {
         return new TicketList(ticketService, guildSettingsExecutor);
+    }
+
+    @Bean
+    TicketModAddMembers ticketModAddMembers(TicketService ticketService,
+                                            SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TicketModAddMembers(ticketService, guildSettingsExecutor);
+    }
+
+    @Bean
+    TicketModRemoveMembers ticketModRemoveMembers(TicketService ticketService,
+                                                  SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TicketModRemoveMembers(ticketService, guildSettingsExecutor);
     }
 
     @Bean
