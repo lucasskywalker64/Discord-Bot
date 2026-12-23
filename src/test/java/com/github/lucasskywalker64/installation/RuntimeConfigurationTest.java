@@ -34,6 +34,7 @@ import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -129,6 +130,10 @@ class RuntimeConfigurationTest {
             assertReady(application);
         }
         try (var application = startApplication()) {
+            var startupCompleted = new CompletableFuture<Void>();
+            application.getBean("discordLifecycleExecutor", ExecutorService.class)
+                    .execute(() -> startupCompleted.complete(null));
+            startupCompleted.orTimeout(10, TimeUnit.SECONDS).join();
             var settings = application.getBean(InstallationConfigurationService.class);
             awaitState(settings, State.UNAVAILABLE);
             assertNotNull(settings.read().discord().status().lastFailure());
