@@ -2,10 +2,7 @@ package com.github.lucasskywalker64.transcript;
 
 import com.github.lucasskywalker64.dashboard.DashboardTokens;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptUrls;
-import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.OAuthCallbackUrls;
-import jakarta.servlet.FilterChain;
-import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.jspecify.annotations.Nullable;
@@ -27,10 +24,8 @@ import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 import org.springframework.security.web.context.RequestAttributeSecurityContextRepository;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
 import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter.ReferrerPolicy;
-import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.util.WebUtils;
 
-import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
@@ -42,6 +37,11 @@ class TranscriptWeb {
     static final String SESSION_COOKIE = "DISCORD_BOT_TRANSCRIPT";
     static final String OAUTH_COOKIE = "DISCORD_BOT_TRANSCRIPT_OAUTH";
     static final String CSRF_COOKIE = "DISCORD_BOT_TRANSCRIPT_CSRF";
+    private static final String CSP_DIRECTIVES =
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+                    + "img-src 'self' https:; media-src 'self' https:; "
+                    + "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; "
+                    + "form-action 'self' https://discord.com";
 
     @Bean
     TranscriptCsrfTokens transcriptCsrfTokens() {
@@ -55,15 +55,13 @@ class TranscriptWeb {
     @Bean
     @Order(3)
     SecurityFilterChain transcripts(HttpSecurity http, TranscriptReaderSessions sessions,
-                                    TranscriptCsrfTokens csrfTokens,
-                                    InstallationConfigurationService installation) {
+                                    TranscriptCsrfTokens csrfTokens) {
         return http.securityMatcher(TranscriptUrls.BASE_PATH, TranscriptUrls.BASE_PATH + "/**")
                 .sessionManagement(AbstractHttpConfigurer::disable)
                 .securityContext(context -> context.securityContextRepository(new RequestAttributeSecurityContextRepository()))
                 .requestCache(AbstractHttpConfigurer::disable)
                 .logout(AbstractHttpConfigurer::disable)
                 .csrf(config -> config.csrfTokenRepository(csrfTokens.repository()))
-                .addFilterBefore(cspFilter(installation), AnonymousAuthenticationFilter.class)
                 .addFilterBefore((request, response, chain) -> {
                     var token = cookie((HttpServletRequest) request, SESSION_COOKIE);
                     sessions.authenticate(token).ifPresent(principal ->
@@ -75,7 +73,8 @@ class TranscriptWeb {
                 .exceptionHandling(errors -> errors
                         .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
                 .headers(headers -> headers
-                        .referrerPolicy(policy -> policy.policy(ReferrerPolicy.NO_REFERRER)))
+                        .referrerPolicy(policy -> policy.policy(ReferrerPolicy.NO_REFERRER))
+                        .contentSecurityPolicy(csp -> csp.policyDirectives(CSP_DIRECTIVES)))
                 .authorizeHttpRequests(requests -> requests
                         .requestMatchers(HttpMethod.GET,
                                 TranscriptUrls.ASSETS_PREFIX + "**",
@@ -90,24 +89,6 @@ class TranscriptWeb {
                         .permitAll()
                         .anyRequest().hasAuthority(TranscriptReaderSessions.AUTHORITY))
                 .build();
-    }
-
-    private static OncePerRequestFilter cspFilter(InstallationConfigurationService installation) {
-        return new OncePerRequestFilter() {
-            @Override
-            protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
-                                            FilterChain chain) throws ServletException, IOException {
-                String loopbackOrigin = installation.storageLoopbackHttpOrigin();
-                String mediaExtra = loopbackOrigin == null ? "" : " " + loopbackOrigin;
-                String csp = "default-src 'self'; script-src 'self'; style-src 'self'; "
-                        + "img-src 'self' https:" + mediaExtra + "; "
-                        + "media-src 'self' https:" + mediaExtra + "; "
-                        + "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; "
-                        + "form-action 'self' https://discord.com";
-                response.setHeader("Content-Security-Policy", csp);
-                chain.doFilter(request, response);
-            }
-        };
     }
 
     static @Nullable String cookie(HttpServletRequest request, String name) {

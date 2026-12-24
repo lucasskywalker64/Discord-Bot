@@ -19,6 +19,8 @@ public class TranscriptHtmlRenderer {
 
     private static final DateTimeFormatter UTC_DISPLAY =
             DateTimeFormatter.ofPattern("MMMM d, yyyy, HH:mm 'UTC'", Locale.ROOT).withZone(ZoneOffset.UTC);
+    private static final long BYTES_PER_KB = 1024L;
+    private static final long BYTES_PER_MB = 1_048_576L;
 
     public String renderTranscript(TranscriptSnapshot snapshot, String readerUsername,
                                    String csrfToken, String returnPath) {
@@ -237,85 +239,20 @@ public class TranscriptHtmlRenderer {
         }
         html.append(">\n");
         html.append("      <div class=\"embed-body\">\n");
-
-        if (embed.author() != null && embed.author().name() != null && !embed.author().name().isBlank()) {
-            html.append("        <div class=\"embed-author\">");
-            String iconUrl = TranscriptHtmlSanitizer.safeHttpUrl(embed.author().iconUrl());
-            if (iconUrl != null) {
-                html.append("<img class=\"embed-author-icon\" src=\"").append(esc(iconUrl))
-                        .append("\" alt=\"\" loading=\"lazy\">");
-            }
-            String authorUrl = TranscriptHtmlSanitizer.safeHttpUrl(embed.author().url());
-            if (authorUrl != null) {
-                html.append("<a href=\"").append(esc(authorUrl))
-                        .append("\" target=\"_blank\" rel=\"noopener noreferrer nofollow\">")
-                        .append(esc(embed.author().name())).append("</a>");
-            } else {
-                html.append("<span>").append(esc(embed.author().name())).append("</span>");
-            }
-            html.append("</div>\n");
-        }
-
-        if (embed.title() != null && !embed.title().isBlank()) {
-            html.append("        <div class=\"embed-title\">");
-            String safeUrl = TranscriptHtmlSanitizer.safeHttpUrl(embed.url());
-            if (safeUrl != null) {
-                html.append("<a href=\"").append(esc(safeUrl))
-                        .append("\" target=\"_blank\" rel=\"noopener noreferrer nofollow\">")
-                        .append(esc(embed.title())).append("</a>");
-            } else {
-                html.append(esc(embed.title()));
-            }
-            html.append("</div>\n");
-        }
-
+        appendEmbedAuthor(html, embed);
+        appendEmbedTitle(html, embed);
         if (embed.description() != null && !embed.description().isBlank()) {
-            String descHtml = TranscriptMarkdownRenderer.render(embed.description(), parent.mentions());
-            html.append("        <div class=\"embed-description\">").append(descHtml).append("</div>\n");
+            html.append("        <div class=\"embed-description\">")
+                    .append(TranscriptMarkdownRenderer.render(embed.description(), parent.mentions()))
+                    .append("</div>\n");
         }
-
-        if (!embed.fields().isEmpty()) {
-            html.append("        <div class=\"embed-fields\">\n");
-            for (EmbedField field : embed.fields()) {
-                html.append("          <div class=\"embed-field")
-                        .append(field.inline() ? " inline" : "").append("\">\n");
-                html.append("            <div class=\"embed-field-name\">").append(esc(field.name())).append("</div>\n");
-                html.append("            <div class=\"embed-field-value\">")
-                        .append(TranscriptMarkdownRenderer.render(field.value(), parent.mentions()))
-                        .append("</div>\n");
-                html.append("          </div>\n");
-            }
-            html.append("        </div>\n");
-        }
-
+        appendEmbedFields(html, embed, parent);
         String safeImage = TranscriptHtmlSanitizer.safeHttpUrl(embed.imageUrl());
         if (safeImage != null) {
             html.append("        <div class=\"embed-image\"><img src=\"").append(esc(safeImage))
                     .append("\" alt=\"Embed image\" loading=\"lazy\"></div>\n");
         }
-
-        if (embed.footer() != null || embed.timestamp() != null) {
-            html.append("        <div class=\"embed-footer\">");
-            if (embed.footer() != null) {
-                String footerIcon = TranscriptHtmlSanitizer.safeHttpUrl(embed.footer().iconUrl());
-                if (footerIcon != null) {
-                    html.append("<img class=\"embed-footer-icon\" src=\"").append(esc(footerIcon))
-                            .append("\" alt=\"\" loading=\"lazy\">");
-                }
-                if (embed.footer().text() != null && !embed.footer().text().isBlank()) {
-                    html.append("<span>").append(esc(embed.footer().text())).append("</span>");
-                }
-            }
-            if (embed.footer() != null && embed.footer().text() != null && !embed.footer().text().isBlank()
-                    && embed.timestamp() != null) {
-                html.append("<span class=\"footer-sep\">&middot;</span>");
-            }
-            if (embed.timestamp() != null) {
-                html.append(renderTime(embed.timestamp()));
-            }
-            html.append("</div>\n");
-        }
-
+        appendEmbedFooter(html, embed);
         html.append("      </div>\n");
         String safeThumb = TranscriptHtmlSanitizer.safeHttpUrl(embed.thumbnailUrl());
         if (safeThumb != null) {
@@ -323,6 +260,85 @@ public class TranscriptHtmlRenderer {
                     .append("\" alt=\"Embed thumbnail\" loading=\"lazy\"></div>\n");
         }
         html.append("    </div>\n");
+    }
+
+    private static void appendEmbedAuthor(StringBuilder html, Embed embed) {
+        if (embed.author() == null || embed.author().name() == null || embed.author().name().isBlank()) {
+            return;
+        }
+        html.append("        <div class=\"embed-author\">");
+        String iconUrl = TranscriptHtmlSanitizer.safeHttpUrl(embed.author().iconUrl());
+        if (iconUrl != null) {
+            html.append("<img class=\"embed-author-icon\" src=\"").append(esc(iconUrl))
+                    .append("\" alt=\"\" loading=\"lazy\">");
+        }
+        String authorUrl = TranscriptHtmlSanitizer.safeHttpUrl(embed.author().url());
+        if (authorUrl != null) {
+            html.append("<a href=\"").append(esc(authorUrl))
+                    .append("\" target=\"_blank\" rel=\"noopener noreferrer nofollow\">")
+                    .append(esc(embed.author().name())).append("</a>");
+        } else {
+            html.append("<span>").append(esc(embed.author().name())).append("</span>");
+        }
+        html.append("</div>\n");
+    }
+
+    private static void appendEmbedTitle(StringBuilder html, Embed embed) {
+        if (embed.title() == null || embed.title().isBlank()) {
+            return;
+        }
+        html.append("        <div class=\"embed-title\">");
+        String safeUrl = TranscriptHtmlSanitizer.safeHttpUrl(embed.url());
+        if (safeUrl != null) {
+            html.append("<a href=\"").append(esc(safeUrl))
+                    .append("\" target=\"_blank\" rel=\"noopener noreferrer nofollow\">")
+                    .append(esc(embed.title())).append("</a>");
+        } else {
+            html.append(esc(embed.title()));
+        }
+        html.append("</div>\n");
+    }
+
+    private static void appendEmbedFields(StringBuilder html, Embed embed, Message parent) {
+        if (embed.fields().isEmpty()) {
+            return;
+        }
+        html.append("        <div class=\"embed-fields\">\n");
+        for (EmbedField field : embed.fields()) {
+            html.append("          <div class=\"embed-field")
+                    .append(field.inline() ? " inline" : "").append("\">\n");
+            html.append("            <div class=\"embed-field-name\">").append(esc(field.name())).append("</div>\n");
+            html.append("            <div class=\"embed-field-value\">")
+                    .append(TranscriptMarkdownRenderer.render(field.value(), parent.mentions()))
+                    .append("</div>\n");
+            html.append("          </div>\n");
+        }
+        html.append("        </div>\n");
+    }
+
+    private static void appendEmbedFooter(StringBuilder html, Embed embed) {
+        if (embed.footer() == null && embed.timestamp() == null) {
+            return;
+        }
+        html.append("        <div class=\"embed-footer\">");
+        if (embed.footer() != null) {
+            String footerIcon = TranscriptHtmlSanitizer.safeHttpUrl(embed.footer().iconUrl());
+            if (footerIcon != null) {
+                html.append("<img class=\"embed-footer-icon\" src=\"").append(esc(footerIcon))
+                        .append("\" alt=\"\" loading=\"lazy\">");
+            }
+            if (embed.footer().text() != null && !embed.footer().text().isBlank()) {
+                html.append("<span>").append(esc(embed.footer().text())).append("</span>");
+            }
+        }
+        if (embed.footer() != null && embed.footer().text() != null && !embed.footer().text().isBlank()
+                && embed.timestamp() != null) {
+            html.append("<span class=\"footer-sep\">&middot;</span>");
+        }
+        if (embed.timestamp() != null) {
+            html.append(renderTime(embed.timestamp()));
+        }
+        html.append("</div>\n");
     }
 
     private static void appendAttachmentPlaceholder(StringBuilder html, Attachment attachment) {
@@ -351,11 +367,11 @@ public class TranscriptHtmlRenderer {
     }
 
     private static String formatFileSize(long bytes) {
-        if (bytes >= 1_048_576L) {
-            return String.format(Locale.ROOT, "%.1f MB", bytes / 1_048_576.0);
+        if (bytes >= BYTES_PER_MB) {
+            return String.format(Locale.ROOT, "%.1f MB", bytes / (double) BYTES_PER_MB);
         }
-        if (bytes >= 1024L) {
-            return (bytes / 1024L) + " KB";
+        if (bytes >= BYTES_PER_KB) {
+            return (bytes / BYTES_PER_KB) + " KB";
         }
         return bytes + " B";
     }

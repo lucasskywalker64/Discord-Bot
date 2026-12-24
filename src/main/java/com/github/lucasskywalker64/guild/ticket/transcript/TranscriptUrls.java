@@ -13,6 +13,7 @@ public final class TranscriptUrls {
     public static final String ASSETS_PREFIX = BASE_PATH + "/assets/";
 
     private static final Pattern SNOWFLAKE = Pattern.compile("[1-9][0-9]{0,19}");
+    private static final Pattern TICKET_NUMBER = Pattern.compile("[1-9][0-9]{0,8}");
     private static final Pattern RETURN_PATH =
             Pattern.compile("^/transcripts/guilds/([1-9][0-9]{0,19})/tickets/([1-9][0-9]{0,8})$");
 
@@ -37,15 +38,27 @@ public final class TranscriptUrls {
         return trimmed + relativePath(guildId, ticketNumber);
     }
 
-    public static boolean isValidGuildId(@Nullable String guildId) {
-        if (guildId == null || !SNOWFLAKE.matcher(guildId).matches()) {
+    public static boolean isValidDiscordId(@Nullable String id) {
+        if (id == null || !SNOWFLAKE.matcher(id).matches()) {
             return false;
         }
         try {
-            Long.parseUnsignedLong(guildId);
+            Long.parseUnsignedLong(id);
             return true;
         } catch (NumberFormatException _) {
             return false;
+        }
+    }
+
+    public static @Nullable Integer parseTicketNumber(@Nullable String value) {
+        if (value == null || !TICKET_NUMBER.matcher(value).matches()) {
+            return null;
+        }
+        try {
+            int parsed = Integer.parseInt(value);
+            return parsed >= 1 ? parsed : null;
+        } catch (NumberFormatException _) {
+            return null;
         }
     }
 
@@ -61,18 +74,11 @@ public final class TranscriptUrls {
         if (!matcher.matches()) {
             return false;
         }
-        if (!isValidGuildId(matcher.group(1))) {
-            return false;
-        }
-        try {
-            return Integer.parseInt(matcher.group(2)) >= 1;
-        } catch (NumberFormatException _) {
-            return false;
-        }
+        return isValidDiscordId(matcher.group(1)) && parseTicketNumber(matcher.group(2)) != null;
     }
 
     private static void validateSelector(String guildId, int ticketNumber) {
-        if (!isValidGuildId(guildId)) {
+        if (!isValidDiscordId(guildId)) {
             throw new IllegalArgumentException("Invalid guildId: " + guildId);
         }
         if (!isValidTicketNumber(ticketNumber)) {

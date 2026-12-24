@@ -19,9 +19,7 @@ public final class TranscriptHtmlSanitizer {
     private static final Pattern EMOJI_URL =
             Pattern.compile("^https://cdn\\.discordapp\\.com/emojis/[1-9][0-9]{0,19}\\.(png|gif)\\?size=48$");
     private static final Pattern TIMESTAMP_STYLE = Pattern.compile("^[tTdDfFR]$");
-
-    private static final Set<String> LEGACY_SPAN_CLASSES = Set.of("mention", "spoiler", "small-text");
-    private static final Set<String> MARKDOWN_SPAN_CLASSES = Set.of("mention", "spoiler", "small-text");
+    private static final Set<String> ALLOWED_SPAN_CLASSES = Set.of("mention", "spoiler", "small-text");
 
     private static final Safelist LEGACY_SAFELIST = baseSafelist();
     private static final Safelist RENDERED_MARKDOWN_SAFELIST = baseSafelist()
@@ -34,25 +32,11 @@ public final class TranscriptHtmlSanitizer {
     }
 
     public static String sanitizeLegacyFragment(@Nullable String html) {
-        if (html == null || html.isBlank()) {
-            return "";
-        }
-        Document dirty = Jsoup.parseBodyFragment(html);
-        Document clean = new Cleaner(LEGACY_SAFELIST).clean(dirty);
-        clean.outputSettings().prettyPrint(false);
-        hardenElements(clean, LEGACY_SPAN_CLASSES, false);
-        return clean.body().html();
+        return sanitize(html, LEGACY_SAFELIST, false);
     }
 
     public static String sanitizeRenderedMarkdown(@Nullable String html) {
-        if (html == null || html.isBlank()) {
-            return "";
-        }
-        Document dirty = Jsoup.parseBodyFragment(html);
-        Document clean = new Cleaner(RENDERED_MARKDOWN_SAFELIST).clean(dirty);
-        clean.outputSettings().prettyPrint(false);
-        hardenElements(clean, MARKDOWN_SPAN_CLASSES, true);
-        return clean.body().html();
+        return sanitize(html, RENDERED_MARKDOWN_SAFELIST, true);
     }
 
     public static @Nullable String safeHttpUrl(@Nullable String raw) {
@@ -89,6 +73,17 @@ public final class TranscriptHtmlSanitizer {
         return HEX_COLOR.matcher(trimmed).matches() ? trimmed : null;
     }
 
+    private static String sanitize(@Nullable String html, Safelist safelist, boolean allowCustomEmojiAndTime) {
+        if (html == null || html.isBlank()) {
+            return "";
+        }
+        Document dirty = Jsoup.parseBodyFragment(html);
+        Document clean = new Cleaner(safelist).clean(dirty);
+        clean.outputSettings().prettyPrint(false);
+        hardenElements(clean, allowCustomEmojiAndTime);
+        return clean.body().html();
+    }
+
     private static Safelist baseSafelist() {
         return new Safelist()
                 .addTags("p", "br", "strong", "b", "em", "i", "u", "s", "del",
@@ -99,7 +94,7 @@ public final class TranscriptHtmlSanitizer {
                 .addAttributes("span", "class");
     }
 
-    private static void hardenElements(Document doc, Set<String> allowedSpanClasses, boolean allowCustomEmojiAndTime) {
+    private static void hardenElements(Document doc, boolean allowCustomEmojiAndTime) {
         for (Element anchor : doc.select("a")) {
             String safeHref = safeHttpUrl(anchor.attr("href"));
             if (safeHref == null) {
@@ -112,7 +107,7 @@ public final class TranscriptHtmlSanitizer {
         }
 
         for (Element span : doc.select("span")) {
-            String filtered = filterClasses(span.attr("class"), allowedSpanClasses);
+            String filtered = filterClasses(span.attr("class"), ALLOWED_SPAN_CLASSES);
             if (filtered.isEmpty()) {
                 span.removeAttr("class");
             } else {

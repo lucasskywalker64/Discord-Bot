@@ -24,6 +24,7 @@ import java.util.UUID;
 public class TranscriptService {
 
     private static final int TRANSACTION_TIMEOUT_SECONDS = 5;
+    private static final int MAX_CHANNEL_NAME_LENGTH = 100;
 
     private final TicketRepository tickets;
     private final TranscriptRepository transcripts;
@@ -116,7 +117,7 @@ public class TranscriptService {
 
         Set<String> cleanedReaders = new LinkedHashSet<>();
         for (String id : authorizedReaderIds) {
-            if (TranscriptUrls.isValidGuildId(id)) {
+            if (TranscriptUrls.isValidDiscordId(id)) {
                 cleanedReaders.add(id);
             }
         }
@@ -136,8 +137,8 @@ public class TranscriptService {
     }
 
     public Optional<LoadedTranscript> findAuthorizedTranscript(String guildId, int ticketNumber, String discordUserId) {
-        if (!TranscriptUrls.isValidGuildId(guildId) || !TranscriptUrls.isValidTicketNumber(ticketNumber)
-                || !TranscriptUrls.isValidGuildId(discordUserId)) {
+        if (!TranscriptUrls.isValidDiscordId(guildId) || !TranscriptUrls.isValidTicketNumber(ticketNumber)
+                || !TranscriptUrls.isValidDiscordId(discordUserId)) {
             return Optional.empty();
         }
         return readOnlyTx.execute(_ -> transcripts.findAuthorizedTranscript(guildId, ticketNumber, discordUserId)
@@ -145,8 +146,8 @@ public class TranscriptService {
     }
 
     public boolean isAuthorizedReader(String guildId, int ticketNumber, String discordUserId) {
-        if (!TranscriptUrls.isValidGuildId(guildId) || !TranscriptUrls.isValidTicketNumber(ticketNumber)
-                || !TranscriptUrls.isValidGuildId(discordUserId)) {
+        if (!TranscriptUrls.isValidDiscordId(guildId) || !TranscriptUrls.isValidTicketNumber(ticketNumber)
+                || !TranscriptUrls.isValidDiscordId(discordUserId)) {
             return false;
         }
         return Boolean.TRUE.equals(
@@ -186,7 +187,7 @@ public class TranscriptService {
     }
 
     private static @Nullable String normalizeReaderId(@Nullable String userId, @Nullable String botUserId) {
-        if (userId == null || !TranscriptUrls.isValidGuildId(userId)) {
+        if (userId == null || !TranscriptUrls.isValidDiscordId(userId)) {
             return null;
         }
         if (botUserId != null && botUserId.equals(userId)) {
@@ -200,7 +201,8 @@ public class TranscriptService {
         if (trimmed.isEmpty()) {
             return "ticket";
         }
-        return trimmed.length() > 100 ? trimmed.substring(0, 100) : trimmed;
+        return trimmed.length() > MAX_CHANNEL_NAME_LENGTH
+                ? trimmed.substring(0, MAX_CHANNEL_NAME_LENGTH) : trimmed;
     }
 
     private String serialize(TranscriptSnapshot snapshot) {

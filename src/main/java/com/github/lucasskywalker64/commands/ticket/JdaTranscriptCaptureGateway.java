@@ -20,6 +20,8 @@ import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
 import net.dv8tion.jda.api.entities.channel.middleman.GuildChannel;
+import net.dv8tion.jda.api.exceptions.ErrorResponseException;
+import net.dv8tion.jda.api.requests.ErrorResponse;
 import net.dv8tion.jda.api.requests.RestAction;
 import net.dv8tion.jda.api.requests.Route;
 import net.dv8tion.jda.api.utils.data.DataArray;
@@ -51,8 +53,11 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
     private static final Logger log = LoggerFactory.getLogger(JdaTranscriptCaptureGateway.class);
     private static final int PAGE_SIZE = 100;
     private static final int MAX_REPLY_PREVIEW_LENGTH = 160;
+    private static final int OVERWRITE_TYPE_ROLE = 0;
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(15);
     private static final Pattern USER_MENTION_PATTERN = Pattern.compile("<@!?([1-9][0-9]{0,19})>");
+    private static final Pattern ROLE_MENTION_PATTERN = Pattern.compile("<@&([1-9][0-9]{0,19})>");
+    private static final Pattern CHANNEL_MENTION_PATTERN = Pattern.compile("<#([1-9][0-9]{0,19})>");
 
     private final Guild guild;
     private final ChannelOverwriteFetcher overwriteFetcher;
@@ -179,22 +184,52 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
             }
             Boolean botFlag = memberBotFlags.get(memberId);
             if (botFlag == null) {
-                Member cachedMember = guild.getMemberById(memberId);
-                if (cachedMember != null) {
-                    botFlag = cachedMember.getUser().isBot();
-                } else {
-                    var jda = guild.getJDA();
-                    User cachedUser = jda == null ? null : jda.getUserById(memberId);
-                    if (cachedUser != null) {
-                        botFlag = cachedUser.isBot();
-                    }
-                }
+                botFlag = resolveBotFlag(memberId, knownUserNames);
             }
             if (!Boolean.TRUE.equals(botFlag)) {
                 viewers.add(memberId);
             }
         }
         return Set.copyOf(viewers);
+    }
+
+    private @Nullable Boolean resolveBotFlag(String userId, Map<String, String> knownUserNames) {
+        User cachedUser = findCachedUser(userId, knownUserNames);
+        if (cachedUser != null) {
+            return cachedUser.isBot();
+        }
+        var retrieveAction = guild.retrieveMemberById(userId);
+        if (retrieveAction == null) {
+            return null;
+        }
+        try {
+            Member member = retrieveAction.timeout(REQUEST_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).complete();
+            if (member == null) {
+                return null;
+            }
+            knownUserNames.putIfAbsent(userId, member.getEffectiveName());
+            return member.getUser().isBot();
+        } catch (ErrorResponseException err) {
+            ErrorResponse response = err.getErrorResponse();
+            if (response == ErrorResponse.UNKNOWN_MEMBER || response == ErrorResponse.UNKNOWN_USER) {
+                return false;
+            }
+            throw err;
+        }
+    }
+
+    private @Nullable User findCachedUser(String userId, Map<String, String> knownUserNames) {
+        Member cachedMember = guild.getMemberById(userId);
+        if (cachedMember != null) {
+            knownUserNames.putIfAbsent(userId, cachedMember.getEffectiveName());
+            return cachedMember.getUser();
+        }
+        var jda = guild.getJDA();
+        User cachedUser = jda == null ? null : jda.getUserById(userId);
+        if (cachedUser != null) {
+            knownUserNames.putIfAbsent(userId, cachedUser.getEffectiveName());
+        }
+        return cachedUser;
     }
 
     private List<Member> findGuildMembers() {
@@ -262,17 +297,17 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         List<Embed> embeds = new ArrayList<>();
         for (MessageEmbed embed : msg.getEmbeds()) {
             if (embed.getDescription() != null) {
-                resolveInlineUserMentions(embed.getDescription(), userMentions, knownUserNames);
+                resolveInlineMentions(embed.getDescription(), userMentions, roleMentions, channelMentions, knownUserNames);
             }
             for (MessageEmbed.Field field : embed.getFields()) {
                 if (field.getValue() != null) {
-                    resolveInlineUserMentions(field.getValue(), userMentions, knownUserNames);
+                    resolveInlineMentions(field.getValue(), userMentions, roleMentions, channelMentions, knownUserNames);
                 }
             }
             embeds.add(mapEmbed(embed));
         }
         if (!msg.getContentRaw().isEmpty()) {
-            resolveInlineUserMentions(msg.getContentRaw(), userMentions, knownUserNames);
+            resolveInlineMentions(msg.getContentRaw(), userMentions, roleMentions, channelMentions, knownUserNames);
         }
 
         List<Attachment> attachments = msg.getAttachments().stream()
@@ -301,30 +336,42 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         );
     }
 
-    private void resolveInlineUserMentions(String text, Map<String, String> userMentions,
-                                           Map<String, String> knownUserNames) {
-        Matcher matcher = USER_MENTION_PATTERN.matcher(text);
-        while (matcher.find()) {
-            String userId = matcher.group(1);
+    private void resolveInlineMentions(String text, Map<String, String> userMentions,
+                                       Map<String, String> roleMentions, Map<String, String> channelMentions,
+                                       Map<String, String> knownUserNames) {
+        Matcher userMatcher = USER_MENTION_PATTERN.matcher(text);
+        while (userMatcher.find()) {
+            String userId = userMatcher.group(1);
             if (userMentions.containsKey(userId)) {
                 continue;
             }
             String name = knownUserNames.get(userId);
             if (name == null) {
-                Member cachedMember = guild.getMemberById(userId);
-                if (cachedMember != null) {
-                    name = cachedMember.getEffectiveName();
-                } else {
-                    var jda = guild.getJDA();
-                    User cachedUser = jda == null ? null : jda.getUserById(userId);
-                    if (cachedUser != null) {
-                        name = cachedUser.getEffectiveName();
-                    }
-                }
+                findCachedUser(userId, knownUserNames);
+                name = knownUserNames.get(userId);
             }
             if (name != null) {
                 userMentions.put(userId, name);
-                knownUserNames.put(userId, name);
+            }
+        }
+        Matcher roleMatcher = ROLE_MENTION_PATTERN.matcher(text);
+        while (roleMatcher.find()) {
+            String roleId = roleMatcher.group(1);
+            if (!roleMentions.containsKey(roleId)) {
+                Role role = guild.getRoleById(roleId);
+                if (role != null) {
+                    roleMentions.put(roleId, role.getName());
+                }
+            }
+        }
+        Matcher channelMatcher = CHANNEL_MENTION_PATTERN.matcher(text);
+        while (channelMatcher.find()) {
+            String channelId = channelMatcher.group(1);
+            if (!channelMentions.containsKey(channelId)) {
+                GuildChannel mentioned = guild.getGuildChannelById(channelId);
+                if (mentioned != null) {
+                    channelMentions.put(channelId, mentioned.getName());
+                }
             }
         }
     }
@@ -422,7 +469,7 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
             int type = item.getInt("type");
             long allow = Long.parseUnsignedLong(item.getString("allow", "0"));
             long deny = Long.parseUnsignedLong(item.getString("deny", "0"));
-            parsed.add(new ChannelOverwrite(id, type == 0, allow, deny));
+            parsed.add(new ChannelOverwrite(id, type == OVERWRITE_TYPE_ROLE, allow, deny));
         }
         return parsed;
     }

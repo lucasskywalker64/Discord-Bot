@@ -7,13 +7,18 @@ import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Mentions;
 import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.entities.MessageHistory;
 import net.dv8tion.jda.api.entities.MessageType;
 import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.SelfMember;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
+import net.dv8tion.jda.api.exceptions.ErrorResponseException;
+import net.dv8tion.jda.api.requests.ErrorResponse;
+import net.dv8tion.jda.api.requests.Response;
 import net.dv8tion.jda.api.requests.RestAction;
+import net.dv8tion.jda.api.requests.restaction.CacheRestAction;
 import net.dv8tion.jda.api.utils.concurrent.Task;
 import org.junit.jupiter.api.Test;
 
@@ -161,6 +166,59 @@ class JdaTranscriptCaptureGatewayTest {
         var memberFailure = new JdaTranscriptCaptureGateway(guild, (_, _) ->
                 List.of(new ChannelOverwrite(String.valueOf(SUPPORT_ROLE_ID), true, view, 0L)));
         assertInstanceOf(CaptureOutcome.Failed.class, memberFailure.capture(GUILD_ID, CHANNEL_ID, 10));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void excludesUncachedThirdPartyBotExplicitOverrideRetainsDepartedUserAndResolvesEmbedRoleChannelMentions() {
+        Guild guild = mockGuild();
+        TextChannel channel = mock(TextChannel.class);
+        when(guild.getTextChannelById(CHANNEL_ID)).thenReturn(channel);
+        when(channel.getName()).thenReturn("ticket-11");
+
+        Role supportRole = mock(Role.class);
+        when(supportRole.getName()).thenReturn("Support");
+        when(guild.getRoleById("5001")).thenReturn(supportRole);
+        TextChannel logChannel = mock(TextChannel.class);
+        when(logChannel.getName()).thenReturn("ticket-logs");
+        when(guild.getGuildChannelById("6001")).thenReturn(logChannel);
+
+        Message msg = mockMessage("3001", "201", "Alice", false, "", Instant.parse("2026-11-21T12:00:00Z"));
+        MessageEmbed embed = mock(MessageEmbed.class);
+        when(embed.getDescription()).thenReturn("Escalated to <@&5001> in <#6001>");
+        when(embed.getFields()).thenReturn(List.of());
+        when(msg.getEmbeds()).thenReturn(List.of(embed));
+
+        MessageHistory history = mock(MessageHistory.class);
+        RestAction<List<Message>> retrievePast = mockRestAction(List.of(msg));
+        when(channel.getHistory()).thenReturn(history);
+        when(history.retrievePast(100)).thenReturn(retrievePast);
+
+        Member thirdPartyBot = mockMember("777", "OtherBot", true, 123L);
+        CacheRestAction<Member> botLookup = mock(CacheRestAction.class);
+        when(botLookup.timeout(anyLong(), any())).thenReturn(botLookup);
+        when(botLookup.complete()).thenReturn(thirdPartyBot);
+        when(guild.retrieveMemberById("777")).thenReturn(botLookup);
+
+        CacheRestAction<Member> departedLookup = mock(CacheRestAction.class);
+        when(departedLookup.timeout(anyLong(), any())).thenReturn(departedLookup);
+        ErrorResponseException unknownMember = ErrorResponseException.create(ErrorResponse.UNKNOWN_MEMBER,
+                new Response(null, 404, "Not Found", -1, Set.of()));
+        when(departedLookup.complete()).thenThrow(unknownMember);
+        when(guild.retrieveMemberById("401")).thenReturn(departedLookup);
+
+        long view = Permission.VIEW_CHANNEL.getRawValue();
+        List<ChannelOverwrite> overwrites = List.of(
+                new ChannelOverwrite("777", false, view, 0L),
+                new ChannelOverwrite("401", false, view, 0L));
+
+        var gateway = new JdaTranscriptCaptureGateway(guild, (_, _) -> overwrites);
+        var captured = assertInstanceOf(CaptureOutcome.Captured.class, gateway.capture(GUILD_ID, CHANNEL_ID, 11));
+
+        assertEquals(Set.of("401"), captured.channelViewerIds());
+        assertFalse(captured.channelViewerIds().contains("777"));
+        assertEquals("Support", captured.messages().getFirst().mentions().roles().get("5001"));
+        assertEquals("ticket-logs", captured.messages().getFirst().mentions().channels().get("6001"));
     }
 
     private static Guild mockGuild() {

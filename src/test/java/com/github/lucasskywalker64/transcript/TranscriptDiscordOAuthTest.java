@@ -18,6 +18,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class TranscriptDiscordOAuthTest {
 
@@ -27,12 +29,8 @@ class TranscriptDiscordOAuthTest {
 
     @Test
     void usesIdentifyScopeOnlyEnforcesPerBrowserCapAndRejectsInvalidReturnPaths() {
-        var installation = new InstallationConfigurationService(null, null) {
-            @Override
-            public DiscordOAuthSettings transcriptDiscordOAuthSettings() {
-                return SETTINGS;
-            }
-        };
+        var installation = mock(InstallationConfigurationService.class);
+        when(installation.transcriptDiscordOAuthSettings()).thenReturn(SETTINGS);
         var oauth = new TranscriptDiscordOAuth(installation, new DiscordOAuthClient("http://127.0.0.1:1"),
                 Clock.fixed(Instant.parse("2026-11-21T12:00:00Z"), ZoneOffset.UTC));
 

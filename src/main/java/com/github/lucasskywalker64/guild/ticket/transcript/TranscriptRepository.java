@@ -88,12 +88,6 @@ public class TranscriptRepository {
                 """, Integer.class, guildId, ticketNumber, discordUserId).isEmpty();
     }
 
-    public Set<String> listAuthorizedReaderIds(UUID ticketId) {
-        return Set.copyOf(db.queryForList(
-                "SELECT user_id FROM ticket_transcript_reader WHERE ticket_id = ? ORDER BY user_id",
-                String.class, ticketId));
-    }
-
     public record StoredTranscript(
             UUID ticketId,
             String guildId,

@@ -183,4 +183,22 @@ class TranscriptRenderingAndUrlsTest {
         assertTrue(html.contains("0 messages"));
         assertTrue(html.contains("No messages in this transcript"));
     }
+
+    @Test
+    void resistsPlaceholderCollisionAndExponentialExpansionInMarkdown() {
+        var mentions = new Mentions(Map.of("101", "Alice"), Map.of(), Map.of());
+        String codeOut = TranscriptMarkdownRenderer.render("`XDISCORDBOTTOKEN0X` <@101>", mentions);
+        assertTrue(codeOut.contains("<code>XDISCORDBOTTOKEN0X</code>"));
+        assertTrue(codeOut.contains("<span class=\"mention\">@Alice</span>"));
+
+        String subtextOut = TranscriptMarkdownRenderer.render("-# <@101> XDISCORDBOTTOKEN0X", mentions);
+        assertTrue(subtextOut.contains("<span class=\"mention\">@Alice</span> XDISCORDBOTTOKEN0X"));
+
+        var bomb = new StringBuilder("||a||");
+        for (int i = 0; i < 20; i++) {
+            bomb.append(" ||XDISCORDBOTTOKEN").append(i).append("XXDISCORDBOTTOKEN").append(i).append("X||");
+        }
+        String bombOut = TranscriptMarkdownRenderer.render(bomb.toString(), Mentions.EMPTY);
+        assertTrue(bombOut.length() < 10_000, "Output must stay linear, got length " + bombOut.length());
+    }
 }

@@ -62,8 +62,8 @@ class TranscriptController {
         if (oauth.settings() == null) {
             return htmlResponse(HttpStatus.SERVICE_UNAVAILABLE, renderer.renderOAuthUnavailablePage());
         }
-        Integer parsedNumber = parseTicketNumber(ticketNumber);
-        if (!TranscriptUrls.isValidGuildId(guildId) || parsedNumber == null) {
+        Integer parsedNumber = TranscriptUrls.parseTicketNumber(ticketNumber);
+        if (!TranscriptUrls.isValidDiscordId(guildId) || parsedNumber == null) {
             if (principal == null) {
                 return redirect(HttpStatus.FOUND, signInUri(null, "invalid_return"));
             }
@@ -97,8 +97,8 @@ class TranscriptController {
             return jsonResponse(HttpStatus.UNAUTHORIZED,
                     Map.of("error", "Transcript reader authentication is required."));
         }
-        Integer parsedNumber = parseTicketNumber(ticketNumber);
-        if (!TranscriptUrls.isValidGuildId(guildId) || parsedNumber == null
+        Integer parsedNumber = TranscriptUrls.parseTicketNumber(ticketNumber);
+        if (!TranscriptUrls.isValidDiscordId(guildId) || parsedNumber == null
                 || !transcripts.isAuthorizedReader(guildId, parsedNumber, principal.discordId())) {
             return jsonResponse(HttpStatus.NOT_FOUND, Map.of("error", "Transcript not found."));
         }
@@ -243,18 +243,6 @@ class TranscriptController {
             builder.queryParam("notice", notice);
         }
         return builder.build().encode().toUri();
-    }
-
-    private static @Nullable Integer parseTicketNumber(@Nullable String value) {
-        if (value == null || !value.matches("[1-9][0-9]{0,8}")) {
-            return null;
-        }
-        try {
-            int parsed = Integer.parseInt(value);
-            return parsed >= 1 ? parsed : null;
-        } catch (NumberFormatException _) {
-            return null;
-        }
     }
 
     private static @Nullable String noticeMessage(@Nullable String notice) {

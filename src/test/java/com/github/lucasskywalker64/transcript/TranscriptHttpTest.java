@@ -259,8 +259,20 @@ class TranscriptHttpTest {
             assertEquals(401, new Browser(app.adminOrigin())
                     .getWithCookie("/admin/api/configuration", "DISCORD_BOT_TRANSCRIPT=" + transcriptCookieValue).statusCode());
 
-            // 4. Denied reader & tampered selectors return uniform 404 and leave dashboard state untouched.
+            // 4. Denied reader & tampered selectors return uniform 404 and leave dashboard state untouched;
+            //    OAuth rejection (after consent prompt) also redirects cleanly without touching dashboard state.
             var deniedReader = new Browser(app.publicOrigin());
+            URI rejectedInitial = startTranscriptOAuth(deniedReader, ticket1Path);
+            var consentRetry = deniedReader.get("/transcripts/oauth/discord/callback?state="
+                    + encode(queryParam(rejectedInitial, "state")) + "&error=interaction_required&iss=https://discord.com");
+            assertEquals(303, consentRetry.statusCode());
+            URI consentAuthorize = URI.create(consentRetry.headers().firstValue("Location").orElseThrow());
+            assertEquals("consent", queryParam(consentAuthorize, "prompt"));
+            var deniedConsent = deniedReader.get("/transcripts/oauth/discord/callback?state="
+                    + encode(queryParam(consentAuthorize, "state")) + "&error=access_denied&iss=https://discord.com");
+            assertEquals(303, deniedConsent.statusCode());
+            assertTrue(deniedConsent.headers().firstValue("Location").orElseThrow().contains("notice=rejected"));
+
             signInTranscriptReader(deniedReader, UNAUTHORIZED_ID, ticket1Path);
             var deniedHtml = deniedReader.get(ticket1Path);
             assertEquals(404, deniedHtml.statusCode());
@@ -272,6 +284,11 @@ class TranscriptHttpTest {
 
             // 5. Dashboard session & local-admin session grant NO transcript access; dashboard state cannot replay at transcript callback.
             var dashboardUser = new Browser(app.publicOrigin());
+            providers.discovery = """
+                    [{"id":"111","name":"First","owner":true},{"id":"222","name":"Second","owner":true}]
+                    """;
+            providers.guildOwners.put(GUILD_A, OWNER_ID);
+            providers.guildOwners.put(GUILD_B, OWNER_ID);
             URI dashAuth = startDashboardSignIn(dashboardUser);
             String dashState = queryParam(dashAuth, "state");
             var crossReplayToTranscript = dashboardUser.get("/transcripts/oauth/discord/callback?state="
@@ -290,6 +307,12 @@ class TranscriptHttpTest {
             assertEquals(302, dashboardUser.get(ticket1Path).statusCode());
             assertEquals(401, dashboardUser.get(ticket1Attachments).statusCode());
 
+            // Denied transcript access in the SAME browser holding an active dashboard session leaves dashboard session intact.
+            signInTranscriptReader(dashboardUser, UNAUTHORIZED_ID, ticket1Path);
+            assertEquals(404, dashboardUser.get(ticket1Path).statusCode());
+            assertEquals(200, dashboardUser.get("/dashboard/api/account").statusCode());
+            assertEquals(OWNER_ID, JSON.readTree(dashboardUser.get("/dashboard/api/account").body()).get("discordId").asString());
+
             // Local-admin cookie presented to public listener grants NO transcript access.
             String adminCookie = admin.cookieValue("DISCORD_BOT_LOCAL_ADMIN");
             assertNotNull(adminCookie);
@@ -298,7 +321,9 @@ class TranscriptHttpTest {
             assertEquals(401, new Browser(app.publicOrigin())
                     .getWithCookie(ticket1Attachments, "DISCORD_BOT_LOCAL_ADMIN=" + adminCookie).statusCode());
 
-            // 6. Primary Discord login replacement on dashboard account leaves historical raw-ID access unchanged.
+            // 6. Guild enrollment + guild replacement (GUILD_A -> GUILD_B) and primary Discord login replacement leave historical raw-ID access unchanged.
+            enrollOrSwitchGuild(dashboardUser, GUILD_A);
+            enrollOrSwitchGuild(dashboardUser, GUILD_B);
             replaceDashboardDiscordLogin(dashboardUser, REPLACED_DISCORD_ID);
             var oldIdentityReader = new Browser(app.publicOrigin());
             signInTranscriptReader(oldIdentityReader, OWNER_ID, ticket1Path);
@@ -309,6 +334,7 @@ class TranscriptHttpTest {
             signInTranscriptReader(newIdentityReader, REPLACED_DISCORD_ID, ticket1Path);
             assertEquals(404, newIdentityReader.get(ticket1Path).statusCode());
             assertEquals(404, newIdentityReader.get(ticket1Attachments).statusCode());
+            assertEquals(404, newIdentityReader.get(TranscriptUrls.relativePath(GUILD_B, 1)).statusCode());
 
             // 7. Transcript-only reader (OPENER_ID) can later register a normal dashboard account independently.
             var openerDashboard = new Browser(app.publicOrigin());
@@ -388,6 +414,17 @@ class TranscriptHttpTest {
         var cb = browser.get("/dashboard/oauth/discord/callback?state="
                 + encode(queryParam(authorize, "state")) + "&code=" + discordId + "&iss=https://discord.com");
         assertEquals(303, cb.statusCode());
+    }
+
+    private void enrollOrSwitchGuild(Browser browser, String guildId) throws Exception {
+        String csrf = JSON.readTree(browser.get("/dashboard/api/session").body()).get("csrfToken").asString();
+        var prep = browser.postForm("/dashboard/api/guilds/prepare?id=" + guildId, Map.of(), csrf);
+        assertEquals(204, prep.statusCode(), prep::body);
+        JsonNode guilds = JSON.readTree(browser.get("/dashboard/api/guilds").body());
+        String attempt = guilds.path("preparation").path("attempt").asString();
+        csrf = JSON.readTree(browser.get("/dashboard/api/session").body()).get("csrfToken").asString();
+        var confirm = browser.postForm("/dashboard/api/guilds/confirm?attempt=" + encode(attempt), Map.of(), csrf);
+        assertEquals(204, confirm.statusCode(), confirm::body);
     }
 
     private void replaceDashboardDiscordLogin(Browser browser, String newDiscordId) throws Exception {

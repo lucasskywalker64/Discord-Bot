@@ -8,17 +8,21 @@ import org.commonmark.renderer.html.HtmlRenderer;
 import org.jspecify.annotations.Nullable;
 import org.jsoup.nodes.Entities;
 
+import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class TranscriptMarkdownRenderer {
 
+    private static final SecureRandom RANDOM = new SecureRandom();
     private static final DateTimeFormatter FALLBACK_TIMESTAMP =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'", Locale.ROOT).withZone(ZoneOffset.UTC);
 
@@ -52,87 +56,69 @@ public final class TranscriptMarkdownRenderer {
         }
         Mentions effectiveMentions = mentions == null ? Mentions.EMPTY : mentions;
         String normalized = rawMarkdown.replace("\r\n", "\n").replace("\r", "\n");
-
-        List<String> placeholders = new ArrayList<>();
-        String protectedText = transformOutsideCode(normalized, effectiveMentions, placeholders);
-
-        Node document = PARSER.parse(protectedText);
-        String html = RENDERER.render(document);
-        html = stripSingleParagraphWrapper(html);
-
-        for (int i = placeholders.size() - 1; i >= 0; i--) {
-            html = html.replace(token(i), placeholders.get(i));
-        }
+        var tokens = new PlaceholderScope(normalized);
+        String protectedText = transformOutsideCode(normalized, effectiveMentions, tokens);
+        String html = renderMarkdownAndRestore(protectedText, tokens);
         return TranscriptHtmlSanitizer.sanitizeRenderedMarkdown(html);
     }
 
-    private static String transformOutsideCode(String input, Mentions mentions, List<String> placeholders) {
+    private static String transformOutsideCode(String input, Mentions mentions, PlaceholderScope tokens) {
         Matcher matcher = CODE_SEGMENT.matcher(input);
         var out = new StringBuilder(input.length());
         int cursor = 0;
         while (matcher.find()) {
             if (matcher.start() > cursor) {
-                out.append(transformPlainSegment(input.substring(cursor, matcher.start()), mentions, placeholders));
+                out.append(transformPlainSegment(input.substring(cursor, matcher.start()), mentions, tokens));
             }
             out.append(matcher.group());
             cursor = matcher.end();
         }
         if (cursor < input.length()) {
-            out.append(transformPlainSegment(input.substring(cursor), mentions, placeholders));
+            out.append(transformPlainSegment(input.substring(cursor), mentions, tokens));
         }
         return out.toString();
     }
 
-    private static String transformPlainSegment(String segment, Mentions mentions, List<String> placeholders) {
-        String result = replaceSubtext(segment, mentions, placeholders);
-        result = replaceDiscordTokens(result, mentions, placeholders);
-        result = replaceSpoilers(result, mentions, placeholders);
-        result = replaceUnderline(result, mentions, placeholders);
+    private static String transformPlainSegment(String segment, Mentions mentions, PlaceholderScope tokens) {
+        String result = replacePattern(segment, SUBTEXT_LINE,
+                m -> "<span class=\"small-text\">" + renderSubtextBody(m.group(1), mentions) + "</span>", tokens);
+        result = replaceDiscordTokens(result, mentions, tokens);
+        result = replaceSpoilersAndUnderline(result, mentions, tokens);
         return result;
     }
 
-    private static String replaceSubtext(String text, Mentions mentions, List<String> placeholders) {
-        Matcher matcher = SUBTEXT_LINE.matcher(text);
-        var sb = new StringBuilder();
-        while (matcher.find()) {
-            String innerHtml = renderSubtextBody(matcher.group(1), mentions);
-            String rendered = "<span class=\"small-text\">" + innerHtml + "</span>";
-            matcher.appendReplacement(sb, Matcher.quoteReplacement(register(placeholders, rendered)));
-        }
-        matcher.appendTail(sb);
-        return sb.toString();
-    }
-
     private static String renderSubtextBody(String body, Mentions mentions) {
-        List<String> nested = new ArrayList<>();
-        String transformed = replaceDiscordTokens(body, mentions, nested);
-        transformed = replaceSpoilers(transformed, mentions, nested);
-        transformed = replaceUnderline(transformed, mentions, nested);
-        String rendered = stripSingleParagraphWrapper(RENDERER.render(PARSER.parse(transformed)));
-        for (int i = nested.size() - 1; i >= 0; i--) {
-            rendered = rendered.replace(token(i), nested.get(i));
-        }
-        return rendered;
+        var nested = new PlaceholderScope(body);
+        String transformed = replaceSpoilersAndUnderline(body, mentions, nested);
+        transformed = replaceDiscordTokens(transformed, mentions, nested);
+        return renderMarkdownAndRestore(transformed, nested);
     }
 
-    private static String replaceDiscordTokens(String text, Mentions mentions, List<String> placeholders) {
+    private static String replaceSpoilersAndUnderline(String text, Mentions mentions, PlaceholderScope tokens) {
+        String out = replacePattern(text, SPOILER,
+                m -> "<span class=\"spoiler\">" + renderInlineFragment(m.group(1), mentions) + "</span>", tokens);
+        return replacePattern(out, UNDERLINE,
+                m -> "<u>" + renderInlineFragment(m.group(1), mentions) + "</u>", tokens);
+    }
+
+    private static String replaceDiscordTokens(String text, Mentions mentions, PlaceholderScope tokens) {
         String out = replacePattern(text, USER_MENTION, m -> {
             String id = m.group(1);
             String label = mentions.users().getOrDefault(id, id);
             return "<span class=\"mention\">@" + escape(label) + "</span>";
-        }, placeholders);
+        }, tokens);
 
         out = replacePattern(out, ROLE_MENTION, m -> {
             String id = m.group(1);
             String label = mentions.roles().getOrDefault(id, "role");
             return "<span class=\"mention\">@" + escape(label) + "</span>";
-        }, placeholders);
+        }, tokens);
 
         out = replacePattern(out, CHANNEL_MENTION, m -> {
             String id = m.group(1);
             String label = mentions.channels().getOrDefault(id, "channel");
             return "<span class=\"mention\">#" + escape(label) + "</span>";
-        }, placeholders);
+        }, tokens);
 
         out = replacePattern(out, DISCORD_TIMESTAMP, m -> {
             long epochSeconds;
@@ -146,9 +132,9 @@ public final class TranscriptMarkdownRenderer {
             return "<time class=\"discord-timestamp\" datetime=\"" + escape(instant.toString())
                     + "\" data-style=\"" + escape(style) + "\">"
                     + escape(FALLBACK_TIMESTAMP.format(instant)) + "</time>";
-        }, placeholders);
+        }, tokens);
 
-        out = replacePattern(out, CUSTOM_EMOJI, m -> {
+        return replacePattern(out, CUSTOM_EMOJI, m -> {
             boolean animated = !m.group(1).isEmpty();
             String name = m.group(2);
             String id = m.group(3);
@@ -157,66 +143,32 @@ public final class TranscriptMarkdownRenderer {
             String alt = ":" + name + ":";
             return "<img class=\"custom-emoji\" src=\"" + src + "\" alt=\"" + escape(alt)
                     + "\" title=\"" + escape(alt) + "\">";
-        }, placeholders);
-
-        return out;
-    }
-
-    private static String replaceSpoilers(String text, Mentions mentions, List<String> placeholders) {
-        Matcher matcher = SPOILER.matcher(text);
-        var sb = new StringBuilder();
-        while (matcher.find()) {
-            String inner = renderInlineFragment(matcher.group(1), mentions);
-            String rendered = "<span class=\"spoiler\">" + inner + "</span>";
-            matcher.appendReplacement(sb, Matcher.quoteReplacement(register(placeholders, rendered)));
-        }
-        matcher.appendTail(sb);
-        return sb.toString();
-    }
-
-    private static String replaceUnderline(String text, Mentions mentions, List<String> placeholders) {
-        Matcher matcher = UNDERLINE.matcher(text);
-        var sb = new StringBuilder();
-        while (matcher.find()) {
-            String inner = renderInlineFragment(matcher.group(1), mentions);
-            String rendered = "<u>" + inner + "</u>";
-            matcher.appendReplacement(sb, Matcher.quoteReplacement(register(placeholders, rendered)));
-        }
-        matcher.appendTail(sb);
-        return sb.toString();
+        }, tokens);
     }
 
     private static String renderInlineFragment(String fragment, Mentions mentions) {
-        List<String> nested = new ArrayList<>();
+        var nested = new PlaceholderScope(fragment);
         String withTokens = replaceDiscordTokens(fragment, mentions, nested);
-        String rendered = stripSingleParagraphWrapper(RENDERER.render(PARSER.parse(withTokens)));
-        for (int i = nested.size() - 1; i >= 0; i--) {
-            rendered = rendered.replace(token(i), nested.get(i));
-        }
-        return rendered;
+        return renderMarkdownAndRestore(withTokens, nested);
+    }
+
+    private static String renderMarkdownAndRestore(String markdown, PlaceholderScope tokens) {
+        Node document = PARSER.parse(markdown);
+        String html = stripSingleParagraphWrapper(RENDERER.render(document));
+        return tokens.restoreSinglePass(html);
     }
 
     private static String replacePattern(String input, Pattern pattern,
-                                         java.util.function.Function<Matcher, String> mapper,
-                                         List<String> placeholders) {
+                                         Function<Matcher, String> mapper,
+                                         PlaceholderScope tokens) {
         Matcher matcher = pattern.matcher(input);
         var sb = new StringBuilder();
         while (matcher.find()) {
             String html = mapper.apply(matcher);
-            matcher.appendReplacement(sb, Matcher.quoteReplacement(register(placeholders, html)));
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(tokens.register(html)));
         }
         matcher.appendTail(sb);
         return sb.toString();
-    }
-
-    private static String register(List<String> placeholders, String html) {
-        int index = placeholders.size();
-        placeholders.add(html);
-        return token(index);
-    }
-
-    private static String token(int index) {
-        return "XDISCORDBOTTOKEN" + index + "X";
     }
 
     private static String stripSingleParagraphWrapper(String html) {
@@ -230,5 +182,47 @@ public final class TranscriptMarkdownRenderer {
 
     private static String escape(String text) {
         return Entities.escape(text);
+    }
+
+    private static final class PlaceholderScope {
+        private final String prefix;
+        private final Pattern tokenPattern;
+        private final List<String> values = new ArrayList<>();
+
+        private PlaceholderScope(String source) {
+            this.prefix = uniquePrefix(source);
+            this.tokenPattern = Pattern.compile(Pattern.quote(prefix) + "([0-9]+)Z");
+        }
+
+        private String register(String html) {
+            int index = values.size();
+            values.add(html);
+            return prefix + index + "Z";
+        }
+
+        private String restoreSinglePass(String html) {
+            if (values.isEmpty()) {
+                return html;
+            }
+            Matcher matcher = tokenPattern.matcher(html);
+            var sb = new StringBuilder(html.length());
+            while (matcher.find()) {
+                int index = Integer.parseInt(matcher.group(1));
+                String replacement = index >= 0 && index < values.size() ? values.get(index) : matcher.group(0);
+                matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+            }
+            matcher.appendTail(sb);
+            return sb.toString();
+        }
+
+        private static String uniquePrefix(String source) {
+            byte[] bytes = new byte[8];
+            String candidate;
+            do {
+                RANDOM.nextBytes(bytes);
+                candidate = "TRPH" + HexFormat.of().formatHex(bytes) + "P";
+            } while (source.contains(candidate));
+            return candidate;
+        }
     }
 }
