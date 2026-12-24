@@ -161,6 +161,36 @@ public class InstallationConfigurationService {
                 saved.discordOauthRevision);
     }
 
+    @Transactional(readOnly = true, timeout = 5)
+    public DiscordOAuthSettings transcriptDiscordOAuthSettings() {
+        var saved = configurations.findById(1).orElseThrow();
+        return new DiscordOAuthSettings(saved.discordOauthEnabled, saved.discordClientId, saved.discordClientSecret,
+                OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.TRANSCRIPT_DISCORD_PATH),
+                saved.discordOauthRevision);
+    }
+
+    @Transactional(readOnly = true, timeout = 5)
+    public String publicUrl() {
+        return configurations.findById(1).orElseThrow().publicUrl;
+    }
+
+    @Transactional(readOnly = true, timeout = 5)
+    public String storageLoopbackHttpOrigin() {
+        var saved = configurations.findById(1).orElseThrow();
+        if (!saved.storageEnabled || !present(saved.storageEndpoint)) {
+            return null;
+        }
+        try {
+            var uri = URI.create(saved.storageEndpoint);
+            if (!"http".equals(uri.getScheme()) || uri.getRawAuthority() == null) {
+                return null;
+            }
+            return OAuthCallbackUrls.origin(uri.getScheme() + "://" + uri.getRawAuthority());
+        } catch (IllegalArgumentException _) {
+            return null;
+        }
+    }
+
     public boolean recordDiscordOAuthVerification(long revision, Instant verifiedAt) {
         var saved = configurations.lock();
         if (!saved.discordOauthEnabled || saved.discordOauthRevision != revision) {
@@ -231,6 +261,7 @@ public class InstallationConfigurationService {
         return new Snapshot(new DiscordView(saved.discordBotEnabled, present(saved.discordBotToken),
                 saved.discordOauthEnabled, saved.discordClientId, present(saved.discordClientSecret),
                 OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.DISCORD_PATH),
+                OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.TRANSCRIPT_DISCORD_PATH),
                 saved.discordOauthRevision, saved.discordOauthVerifiedAt, status),
                 new TwitchView(saved.twitchEnabled, saved.twitchClientId, present(saved.twitchClientSecret),
                         OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.TWITCH_PATH),

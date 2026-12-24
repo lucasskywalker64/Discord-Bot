@@ -1,0 +1,437 @@
+package com.github.lucasskywalker64.commands.ticket;
+
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptCaptureGateway;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.Attachment;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.ContentFormat;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.Embed;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.EmbedAuthor;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.EmbedField;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.EmbedFooter;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.Mentions;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.ReplyReference;
+import net.dv8tion.jda.api.Permission;
+import net.dv8tion.jda.api.entities.Guild;
+import net.dv8tion.jda.api.entities.Member;
+import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.MessageEmbed;
+import net.dv8tion.jda.api.entities.MessageType;
+import net.dv8tion.jda.api.entities.Role;
+import net.dv8tion.jda.api.entities.User;
+import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
+import net.dv8tion.jda.api.entities.channel.middleman.GuildChannel;
+import net.dv8tion.jda.api.requests.RestAction;
+import net.dv8tion.jda.api.requests.Route;
+import net.dv8tion.jda.api.utils.data.DataArray;
+import net.dv8tion.jda.api.utils.data.DataObject;
+import net.dv8tion.jda.internal.requests.RestActionImpl;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.awt.Color;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGateway {
+
+    private static final Logger log = LoggerFactory.getLogger(JdaTranscriptCaptureGateway.class);
+    private static final int PAGE_SIZE = 100;
+    private static final int MAX_REPLY_PREVIEW_LENGTH = 160;
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(15);
+    private static final Pattern USER_MENTION_PATTERN = Pattern.compile("<@!?([1-9][0-9]{0,19})>");
+
+    private final Guild guild;
+    private final ChannelOverwriteFetcher overwriteFetcher;
+
+    public JdaTranscriptCaptureGateway(Guild guild) {
+        this(guild, JdaTranscriptCaptureGateway::fetchOverwritesViaRest);
+    }
+
+    JdaTranscriptCaptureGateway(Guild guild, ChannelOverwriteFetcher overwriteFetcher) {
+        this.guild = Objects.requireNonNull(guild, "guild");
+        this.overwriteFetcher = Objects.requireNonNull(overwriteFetcher, "overwriteFetcher");
+    }
+
+    @Override
+    public CaptureOutcome capture(String guildId, String channelId, int ticketNumber) {
+        if (!guild.getId().equals(guildId)) {
+            return new CaptureOutcome.Failed("Guild mismatch during transcript capture");
+        }
+        TextChannel channel = guild.getTextChannelById(channelId);
+        if (channel == null) {
+            return new CaptureOutcome.Failed("Ticket channel is unavailable");
+        }
+
+        List<Message> rawMessages;
+        try {
+            rawMessages = fetchChronologicalHistory(channel);
+        } catch (RuntimeException failure) {
+            log.warn("Failed capturing message history guildId={} channelId={} ticketNumber={}",
+                    guildId, channelId, ticketNumber, failure);
+            return new CaptureOutcome.Failed("Failed to retrieve complete ticket message history from Discord");
+        }
+
+        Map<String, String> knownUserNames = new HashMap<>();
+        Set<String> channelViewers;
+        try {
+            channelViewers = resolveChannelViewers(channel, knownUserNames);
+        } catch (RuntimeException failure) {
+            log.warn("Failed resolving channel viewers guildId={} channelId={} ticketNumber={}",
+                    guildId, channelId, ticketNumber, failure);
+            return new CaptureOutcome.Failed("Failed to resolve ticket channel access overrides from Discord");
+        }
+
+        List<TranscriptSnapshot.Message> mappedMessages = new ArrayList<>(rawMessages.size());
+        for (Message msg : rawMessages) {
+            mappedMessages.add(mapMessage(msg, knownUserNames));
+        }
+
+        String ownerId = guild.getOwnerIdLong() > 0 ? guild.getOwnerId() : null;
+        String botUserId = resolveBotUserId();
+        return new CaptureOutcome.Captured(channel.getName(), ownerId, botUserId, mappedMessages, channelViewers);
+    }
+
+    private List<Message> fetchChronologicalHistory(TextChannel channel) {
+        long timeoutMs = REQUEST_TIMEOUT.toMillis();
+        List<Message> newestFirst = new ArrayList<>();
+        List<Message> page = channel.getHistory()
+                .retrievePast(PAGE_SIZE)
+                .timeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .complete();
+        if (page == null || page.isEmpty()) {
+            return List.of();
+        }
+        newestFirst.addAll(page);
+        while (page.size() == PAGE_SIZE) {
+            String oldestId = page.getLast().getId();
+            var olderHistory = channel.getHistoryBefore(oldestId, PAGE_SIZE)
+                    .timeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .complete();
+            page = olderHistory == null ? List.of() : olderHistory.getRetrievedHistory();
+            if (page.isEmpty()) {
+                break;
+            }
+            newestFirst.addAll(page);
+        }
+        Collections.reverse(newestFirst);
+        return newestFirst;
+    }
+
+    private Set<String> resolveChannelViewers(TextChannel channel, Map<String, String> knownUserNames) {
+        List<ChannelOverwrite> overwrites = overwriteFetcher.fetch(guild, channel);
+        long publicRoleId = guild.getPublicRole().getIdLong();
+        Set<Long> allowedRoleIds = new HashSet<>();
+        Set<String> explicitMemberIds = new LinkedHashSet<>();
+        Set<String> deniedMemberIds = new HashSet<>();
+
+        for (ChannelOverwrite overwrite : overwrites) {
+            if (!overwrite.role() && deniesViewChannel(overwrite)) {
+                deniedMemberIds.add(overwrite.id());
+                continue;
+            }
+            if (!allowsViewChannel(overwrite)) {
+                continue;
+            }
+            if (overwrite.role()) {
+                long roleId = Long.parseUnsignedLong(overwrite.id());
+                if (roleId != publicRoleId) {
+                    allowedRoleIds.add(roleId);
+                }
+            } else {
+                explicitMemberIds.add(overwrite.id());
+            }
+        }
+
+        Map<String, Boolean> memberBotFlags = new HashMap<>();
+        Set<String> viewers = new LinkedHashSet<>();
+
+        if (!allowedRoleIds.isEmpty()) {
+            List<Member> members = findGuildMembers();
+            for (Member member : members) {
+                String memberId = member.getId();
+                boolean isBot = member.getUser().isBot();
+                memberBotFlags.put(memberId, isBot);
+                knownUserNames.putIfAbsent(memberId, member.getEffectiveName());
+                if (!isBot && !deniedMemberIds.contains(memberId) && hasAnyRole(member, allowedRoleIds)) {
+                    viewers.add(memberId);
+                }
+            }
+        }
+
+        String botUserId = resolveBotUserId();
+        for (String memberId : explicitMemberIds) {
+            if (memberId.equals(botUserId)) {
+                continue;
+            }
+            Boolean botFlag = memberBotFlags.get(memberId);
+            if (botFlag == null) {
+                Member cachedMember = guild.getMemberById(memberId);
+                if (cachedMember != null) {
+                    botFlag = cachedMember.getUser().isBot();
+                } else {
+                    var jda = guild.getJDA();
+                    User cachedUser = jda == null ? null : jda.getUserById(memberId);
+                    if (cachedUser != null) {
+                        botFlag = cachedUser.isBot();
+                    }
+                }
+            }
+            if (!Boolean.TRUE.equals(botFlag)) {
+                viewers.add(memberId);
+            }
+        }
+        return Set.copyOf(viewers);
+    }
+
+    private List<Member> findGuildMembers() {
+        var future = new CompletableFuture<List<Member>>();
+        var task = guild.findMembers(_ -> true);
+        task.onSuccess(future::complete).onError(future::completeExceptionally);
+        try {
+            List<Member> result = future.get(REQUEST_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            return result == null ? List.of() : result;
+        } catch (InterruptedException ex) {
+            task.cancel();
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while expanding guild role members", ex);
+        } catch (Exception ex) {
+            task.cancel();
+            throw new IllegalStateException("Failed expanding guild role members", ex);
+        }
+    }
+
+    private static boolean hasAnyRole(Member member, Set<Long> allowedRoleIds) {
+        for (Role role : member.getRoles()) {
+            if (allowedRoleIds.contains(role.getIdLong())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean allowsViewChannel(ChannelOverwrite overwrite) {
+        long viewMask = Permission.VIEW_CHANNEL.getRawValue();
+        return (overwrite.allow() & viewMask) != 0L && (overwrite.deny() & viewMask) == 0L;
+    }
+
+    private static boolean deniesViewChannel(ChannelOverwrite overwrite) {
+        return (overwrite.deny() & Permission.VIEW_CHANNEL.getRawValue()) != 0L;
+    }
+
+    private TranscriptSnapshot.Message mapMessage(Message msg, Map<String, String> knownUserNames) {
+        User author = msg.getAuthor();
+        Member member = msg.getMember();
+        String authorId = author.getId();
+        String authorName = member != null ? member.getEffectiveName() : author.getEffectiveName();
+        knownUserNames.put(authorId, authorName);
+
+        Map<String, String> userMentions = new LinkedHashMap<>();
+        Map<String, String> roleMentions = new LinkedHashMap<>();
+        Map<String, String> channelMentions = new LinkedHashMap<>();
+
+        var mentions = msg.getMentions();
+        for (Member mentionedMember : mentions.getMembers()) {
+            userMentions.put(mentionedMember.getId(), mentionedMember.getEffectiveName());
+            knownUserNames.put(mentionedMember.getId(), mentionedMember.getEffectiveName());
+        }
+        for (User mentionedUser : mentions.getUsers()) {
+            userMentions.putIfAbsent(mentionedUser.getId(), mentionedUser.getEffectiveName());
+            knownUserNames.putIfAbsent(mentionedUser.getId(), mentionedUser.getEffectiveName());
+        }
+        for (Role role : mentions.getRoles()) {
+            roleMentions.put(role.getId(), role.getName());
+        }
+        for (GuildChannel mentionedChannel : mentions.getChannels()) {
+            channelMentions.put(mentionedChannel.getId(), mentionedChannel.getName());
+        }
+
+        List<Embed> embeds = new ArrayList<>();
+        for (MessageEmbed embed : msg.getEmbeds()) {
+            if (embed.getDescription() != null) {
+                resolveInlineUserMentions(embed.getDescription(), userMentions, knownUserNames);
+            }
+            for (MessageEmbed.Field field : embed.getFields()) {
+                if (field.getValue() != null) {
+                    resolveInlineUserMentions(field.getValue(), userMentions, knownUserNames);
+                }
+            }
+            embeds.add(mapEmbed(embed));
+        }
+        if (!msg.getContentRaw().isEmpty()) {
+            resolveInlineUserMentions(msg.getContentRaw(), userMentions, knownUserNames);
+        }
+
+        List<Attachment> attachments = msg.getAttachments().stream()
+                .map(att -> new Attachment(att.getId(), att.getFileName(), att.getContentType(), att.getSize()))
+                .toList();
+
+        ReplyReference replyTo = mapReply(msg);
+        String contentRaw = msg.getContentRaw();
+        String systemNotice = resolveSystemNotice(msg, contentRaw, embeds, attachments);
+
+        return new TranscriptSnapshot.Message(
+                msg.getId(),
+                authorId,
+                authorName,
+                author.getEffectiveAvatarUrl(),
+                author.isBot(),
+                msg.getTimeCreated().toInstant(),
+                msg.isEdited() && msg.getTimeEdited() != null ? msg.getTimeEdited().toInstant() : null,
+                ContentFormat.MARKDOWN,
+                contentRaw,
+                new Mentions(userMentions, roleMentions, channelMentions),
+                replyTo,
+                embeds,
+                attachments,
+                systemNotice
+        );
+    }
+
+    private void resolveInlineUserMentions(String text, Map<String, String> userMentions,
+                                           Map<String, String> knownUserNames) {
+        Matcher matcher = USER_MENTION_PATTERN.matcher(text);
+        while (matcher.find()) {
+            String userId = matcher.group(1);
+            if (userMentions.containsKey(userId)) {
+                continue;
+            }
+            String name = knownUserNames.get(userId);
+            if (name == null) {
+                Member cachedMember = guild.getMemberById(userId);
+                if (cachedMember != null) {
+                    name = cachedMember.getEffectiveName();
+                } else {
+                    var jda = guild.getJDA();
+                    User cachedUser = jda == null ? null : jda.getUserById(userId);
+                    if (cachedUser != null) {
+                        name = cachedUser.getEffectiveName();
+                    }
+                }
+            }
+            if (name != null) {
+                userMentions.put(userId, name);
+                knownUserNames.put(userId, name);
+            }
+        }
+    }
+
+    private static @Nullable ReplyReference mapReply(Message msg) {
+        Message referenced = msg.getReferencedMessage();
+        if (referenced == null) {
+            return null;
+        }
+        User refAuthor = referenced.getAuthor();
+        Member refMember = referenced.getMember();
+        String refAuthorName = refMember != null ? refMember.getEffectiveName() : refAuthor.getEffectiveName();
+        String preview = referenced.getContentRaw().replaceAll("\\s+", " ").strip();
+        if (preview.isEmpty()) {
+            if (!referenced.getAttachments().isEmpty()) {
+                preview = "[Attachment]";
+            } else if (!referenced.getEmbeds().isEmpty()) {
+                preview = "[Embed]";
+            } else {
+                preview = "[Message]";
+            }
+        } else if (preview.length() > MAX_REPLY_PREVIEW_LENGTH) {
+            preview = preview.substring(0, MAX_REPLY_PREVIEW_LENGTH - 3) + "...";
+        }
+        return new ReplyReference(referenced.getId(), refAuthorName, preview);
+    }
+
+    private static Embed mapEmbed(MessageEmbed embed) {
+        Color color = embed.getColor();
+        String hexColor = color == null ? null : String.format("#%06x", color.getRGB() & 0xFFFFFF);
+        EmbedAuthor author = embed.getAuthor() == null ? null
+                : new EmbedAuthor(embed.getAuthor().getName(), embed.getAuthor().getUrl(), embed.getAuthor().getIconUrl());
+        EmbedFooter footer = embed.getFooter() == null ? null
+                : new EmbedFooter(embed.getFooter().getText(), embed.getFooter().getIconUrl());
+        String thumbnailUrl = embed.getThumbnail() == null ? null : embed.getThumbnail().getUrl();
+        String imageUrl = embed.getImage() == null ? null : embed.getImage().getUrl();
+        List<EmbedField> fields = embed.getFields().stream()
+                .map(field -> new EmbedField(field.getName(), field.getValue(), field.isInline()))
+                .toList();
+        return new Embed(
+                embed.getTitle(),
+                embed.getUrl(),
+                embed.getDescription(),
+                hexColor,
+                author,
+                footer,
+                thumbnailUrl,
+                imageUrl,
+                embed.getTimestamp() == null ? null : embed.getTimestamp().toInstant(),
+                fields
+        );
+    }
+
+    private static @Nullable String resolveSystemNotice(Message msg, String contentRaw,
+                                                        List<Embed> embeds, List<Attachment> attachments) {
+        if (!contentRaw.isBlank() || !embeds.isEmpty() || !attachments.isEmpty()) {
+            return null;
+        }
+        if (msg.getType() == MessageType.CHANNEL_PINNED_ADD) {
+            return "Pinned a message to this channel.";
+        }
+        if (!msg.getStickers().isEmpty()) {
+            return "Sent a sticker: " + msg.getStickers().getFirst().getName();
+        }
+        if (msg.getType().isSystem()) {
+            return "System message (" + msg.getType().name().toLowerCase().replace('_', ' ') + ").";
+        }
+        return "Non-text message content.";
+    }
+
+    private @Nullable String resolveBotUserId() {
+        Member self = guild.getSelfMember();
+        if (self != null) {
+            return self.getId();
+        }
+        var jda = guild.getJDA();
+        var selfUser = jda == null ? null : jda.getSelfUser();
+        return selfUser == null ? null : selfUser.getId();
+    }
+
+    private static List<ChannelOverwrite> fetchOverwritesViaRest(Guild guild, TextChannel channel) {
+        RestAction<DataObject> action = new RestActionImpl<>(
+                guild.getJDA(),
+                Route.Channels.GET_CHANNEL.compile(channel.getId()),
+                (response, _) -> response.getObject());
+        DataObject payload = action.timeout(REQUEST_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).complete();
+        if (payload == null) {
+            throw new IllegalStateException("Discord returned empty channel payload");
+        }
+        DataArray overwrites = payload.optArray("permission_overwrites").orElseGet(DataArray::empty);
+        List<ChannelOverwrite> parsed = new ArrayList<>(overwrites.length());
+        for (int i = 0; i < overwrites.length(); i++) {
+            DataObject item = overwrites.getObject(i);
+            String id = item.getString("id");
+            int type = item.getInt("type");
+            long allow = Long.parseUnsignedLong(item.getString("allow", "0"));
+            long deny = Long.parseUnsignedLong(item.getString("deny", "0"));
+            parsed.add(new ChannelOverwrite(id, type == 0, allow, deny));
+        }
+        return parsed;
+    }
+
+    @FunctionalInterface
+    interface ChannelOverwriteFetcher {
+        List<ChannelOverwrite> fetch(Guild guild, TextChannel channel);
+    }
+
+    record ChannelOverwrite(String id, boolean role, long allow, long deny) {
+    }
+}

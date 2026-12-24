@@ -72,7 +72,15 @@ A raw Discord user identity explicitly added to a **Support ticket** for direct 
 _Avoid_: Ticket member.
 
 **Transcript reader**:
-A person authorized to view a retained ticket transcript, independently of having a dashboard account.
+A person authorized to view a retained **Transcript snapshot** and its archived attachments, independently of having a **Dashboard account** or current **Guild** membership.
+
+**Transcript snapshot**:
+A versioned, close-time capture of a **Support ticket**'s message history and metadata, retained independently of the Discord channel and rendered on demand with the deployed template.
+_Avoid_: Rendered transcript, cached HTML.
+
+**Transcript access snapshot**:
+The immutable close-time set of raw Discord user identities authorized as **Transcript reader**s for a **Support ticket**, unaffected by later role, membership, ownership, or **Dashboard account** identity changes.
+_Avoid_: Ticket ACL, reader list.
 
 **Twitch account**:
 A Twitch identity that can fill the streamer role, the chat role, or both.

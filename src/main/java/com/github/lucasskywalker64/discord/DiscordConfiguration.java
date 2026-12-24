@@ -19,6 +19,7 @@ import com.github.lucasskywalker64.guild.ticket.TicketConfigurationHandler;
 import com.github.lucasskywalker64.guild.ticket.TicketService;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import net.dv8tion.jda.api.JDABuilder;
+import net.dv8tion.jda.api.requests.GatewayIntent;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
@@ -37,7 +38,9 @@ public class DiscordConfiguration {
     @Bean
     @ConditionalOnMissingBean
     DiscordGatewayFactory discordGatewayFactory() {
-        return (token, httpClient) -> JDABuilder.createLight(token).setHttpClient(httpClient);
+        return (token, httpClient) -> JDABuilder.createDefault(token)
+                .enableIntents(GatewayIntent.GUILD_MEMBERS)
+                .setHttpClient(httpClient);
     }
 
     @Bean

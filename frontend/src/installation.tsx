@@ -52,7 +52,13 @@ export function DiscordFields({ value, errors, setup }: {
       <SecretField name="discord.clientSecret" label="Client secret" configured={value.clientSecretConfigured}
         required={oauthEnabled} error={errors["discord.clientSecret"]} />
     </div>
-    <CallbackField name="discord.callbackUrl" value={value.callbackUrl} error={errors["discord.callbackUrl"]} />
+    <CallbackField name="discord.callbackUrl" label="Dashboard OAuth callback URL" value={value.callbackUrl}
+      template="<public-origin>/dashboard/oauth/discord/callback"
+      error={errors["discord.callbackUrl"]} />
+    <CallbackField name="discord.transcriptCallbackUrl" label="Transcript OAuth callback URL"
+      value={value.transcriptCallbackUrl}
+      template="<public-origin>/transcripts/oauth/discord/callback"
+      hint="Register both Discord redirect URLs under OAuth2 -> Redirects so public dashboard sign-in and ticket transcript viewing work independently." />
   </>;
 }
 
@@ -73,15 +79,16 @@ export function TwitchFields({ value, errors }: { value: Configuration["twitch"]
   </>;
 }
 
-function CallbackField({ name, value, template, hint, error }: {
+function CallbackField({ name, label = "OAuth callback URL", value, template, hint, error }: {
   name: string;
+  label?: string;
   value: string | null;
   template?: string;
   hint?: string;
   error?: string;
 }) {
   return <>
-    <Field name={name} label="OAuth callback URL" value={value ?? template ?? ""} readOnly
+    <Field name={name} label={label} value={value ?? template ?? ""} readOnly
       placeholder="Set the public base URL in Server settings" error={error}
       onFocus={({ currentTarget }) => currentTarget.select()} />
     {hint && <p className="muted">{hint}</p>}
