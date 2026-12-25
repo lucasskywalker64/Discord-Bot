@@ -385,6 +385,6 @@ public class TranscriptHtmlRenderer {
     }
 
     private static String esc(String text) {
-        return Entities.escape(text);
+        return Entities.escape(text).replace("\"", "&quot;").replace("'", "&#39;");
     }
 }

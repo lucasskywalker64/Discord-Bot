@@ -238,4 +238,34 @@ class TranscriptRenderingAndUrlsTest {
                 unsupportedVersion, "111111111111111111", 1, "ticket-1",
                 "101", null, "101", null, now, now, now, List.of()));
     }
+
+    @Test
+    void escapesQuotesInHtmlAttributesToPreventAttributeInjection() {
+        Instant now = Instant.parse("2026-11-21T19:00:00Z");
+        var message = new Message(
+                "1001\" data-evil=\"1",
+                "101",
+                "Bob \"Admin\" 'O'Reilly' x\" srcset=\"https://evil.example/track\" x=\"",
+                "https://cdn.discordapp.com/avatars/101/a.png",
+                false,
+                now, null, ContentFormat.MARKDOWN, "Hello",
+                Mentions.EMPTY, null, List.of(),
+                List.of(new Attachment("att\" onclick=\"alert(1)", "doc.txt", "text/plain", 12)),
+                null);
+        var snapshot = new TranscriptSnapshot(
+                TranscriptSnapshot.CURRENT_FORMAT_VERSION,
+                "111111111111111111", 5, "ticket-5",
+                "101", null, "101", null, now, now, now, List.of(message));
+
+        String html = renderer.renderTranscript(snapshot, "Reader", "csrf-1",
+                "/transcripts/guilds/111111111111111111/tickets/5");
+
+        assertTrue(html.contains(
+                "alt=\"Bob &quot;Admin&quot; &apos;O&apos;Reilly&apos; x&quot; srcset=&quot;https://evil.example/track&quot; x=&quot; avatar\""), html);
+        assertTrue(html.contains("id=\"msg-1001&quot; data-evil=&quot;1\""), html);
+        assertTrue(html.contains("data-attachment-id=\"att&quot; onclick=&quot;alert(1)\""), html);
+        assertFalse(html.contains(" srcset=\""));
+        assertFalse(html.contains(" onclick=\""));
+        assertFalse(html.contains(" data-evil=\""));
+    }
 }
