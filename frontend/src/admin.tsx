@@ -22,7 +22,8 @@ const serverGuide = "Use the address people open to reach your public dashboard,
   + "Required for public Discord sign-in and Twitch. Leave it blank for a bot-only installation.";
 const discordGuide = <>Find your token on your application's <strong>Bot</strong> page in the
   {" "}<a href="https://discord.com/developers/applications" target="_blank" rel="noreferrer">Discord Developer Portal</a>
-  {" "}and enable <strong>Server Members Intent</strong> under <strong>Privileged Gateway Intents</strong>.
+  {" "}and enable <strong>Server Members Intent</strong> and <strong>Message Content Intent</strong> under{" "}
+  <strong>Privileged Gateway Intents</strong>.
   For public sign-in and ticket transcripts, open <strong>OAuth2</strong>, register both callback URLs below under{" "}
   <strong>Redirects</strong>, and enter your application ID and client secret here.</>;
 const twitchGuide = <>Open your application in the <a href="https://dev.twitch.tv/console/apps"

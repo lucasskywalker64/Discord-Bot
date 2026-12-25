@@ -262,6 +262,10 @@ a:hover {
   background: transparent;
 }
 
+.spoiler:not(.revealed) img {
+  opacity: 0;
+}
+
 .spoiler.revealed {
   background: rgba(148, 155, 164, 0.2);
   color: inherit;

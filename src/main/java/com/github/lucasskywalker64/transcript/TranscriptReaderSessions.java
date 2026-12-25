@@ -38,7 +38,14 @@ public class TranscriptReaderSessions {
     }
 
     public String createSession(DiscordOAuthClient.Identity identity) {
+        return createSession(identity, null);
+    }
+
+    public String createSession(DiscordOAuthClient.Identity identity, @Nullable String previousSessionId) {
         Objects.requireNonNull(identity, "identity");
+        if (previousSessionId != null) {
+            db.update("DELETE FROM transcript_reader_session WHERE id = ?", previousSessionId);
+        }
         Instant now = clock.instant();
         db.update("DELETE FROM transcript_reader_session WHERE expires_at <= ?", Timestamp.from(now));
         String token = DashboardTokens.create();

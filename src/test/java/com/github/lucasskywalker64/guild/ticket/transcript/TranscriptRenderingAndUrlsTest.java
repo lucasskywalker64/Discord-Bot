@@ -20,6 +20,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TranscriptRenderingAndUrlsTest {
@@ -200,5 +201,41 @@ class TranscriptRenderingAndUrlsTest {
         }
         String bombOut = TranscriptMarkdownRenderer.render(bomb.toString(), Mentions.EMPTY);
         assertTrue(bombOut.length() < 10_000, "Output must stay linear, got length " + bombOut.length());
+    }
+
+    @Test
+    void rendersNestedMentionsEmojiTimestampsAndMultiBacktickCodeSpansCleanly() {
+        var mentions = new Mentions(
+                Map.of("101", "Alice"),
+                Map.of("202", "Support"),
+                Map.of());
+
+        String raw = """
+                ||<@101>|| __<@&202>__ ||<t:1760555907:F>|| ||<:wave:999888777>|| __||secret||__
+                <:a__b__c:999888777>
+                -# <:a__b__c:999888777>
+                ``a ` <@101> b``
+                """;
+
+        String html = TranscriptMarkdownRenderer.render(raw, mentions);
+
+        assertFalse(html.contains("TRPH"), "Placeholder token leaked in rendered HTML: " + html);
+        assertTrue(html.contains("<span class=\"spoiler\" tabindex=\"0\" role=\"button\" aria-label=\"Reveal spoiler\"><span class=\"mention\">@Alice</span></span>"));
+        assertTrue(html.contains("<u><span class=\"mention\">@Support</span></u>"));
+        assertTrue(html.contains("<span class=\"spoiler\" tabindex=\"0\" role=\"button\" aria-label=\"Reveal spoiler\"><time class=\"discord-timestamp\""));
+        assertTrue(html.contains("<span class=\"spoiler\" tabindex=\"0\" role=\"button\" aria-label=\"Reveal spoiler\"><img class=\"custom-emoji\" src=\"https://cdn.discordapp.com/emojis/999888777.png?size=48\""));
+        assertTrue(html.contains("<u><span class=\"spoiler\" tabindex=\"0\" role=\"button\" aria-label=\"Reveal spoiler\">secret</span></u>"));
+        assertTrue(html.contains("alt=\":a__b__c:\""));
+        assertTrue(html.contains("<span class=\"small-text\"><img class=\"custom-emoji\" src=\"https://cdn.discordapp.com/emojis/999888777.png?size=48\" alt=\":a__b__c:\""));
+        assertTrue(html.contains("<code>a ` &lt;@101&gt; b</code>"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1, 2, 99})
+    void rejectsUnsupportedTranscriptSnapshotFormatVersions(int unsupportedVersion) {
+        Instant now = Instant.parse("2026-11-21T19:00:00Z");
+        assertThrows(IllegalArgumentException.class, () -> new TranscriptSnapshot(
+                unsupportedVersion, "111111111111111111", 1, "ticket-1",
+                "101", null, "101", null, now, now, now, List.of()));
     }
 }

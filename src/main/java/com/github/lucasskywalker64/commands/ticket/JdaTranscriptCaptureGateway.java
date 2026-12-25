@@ -2,6 +2,7 @@ package com.github.lucasskywalker64.commands.ticket;
 
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptCaptureGateway;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptUrls;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.Attachment;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.ContentFormat;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.Embed;
@@ -342,7 +343,7 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         Matcher userMatcher = USER_MENTION_PATTERN.matcher(text);
         while (userMatcher.find()) {
             String userId = userMatcher.group(1);
-            if (userMentions.containsKey(userId)) {
+            if (userMentions.containsKey(userId) || !TranscriptUrls.isValidDiscordId(userId)) {
                 continue;
             }
             String name = knownUserNames.get(userId);
@@ -357,7 +358,7 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         Matcher roleMatcher = ROLE_MENTION_PATTERN.matcher(text);
         while (roleMatcher.find()) {
             String roleId = roleMatcher.group(1);
-            if (!roleMentions.containsKey(roleId)) {
+            if (!roleMentions.containsKey(roleId) && TranscriptUrls.isValidDiscordId(roleId)) {
                 Role role = guild.getRoleById(roleId);
                 if (role != null) {
                     roleMentions.put(roleId, role.getName());
@@ -367,7 +368,7 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         Matcher channelMatcher = CHANNEL_MENTION_PATTERN.matcher(text);
         while (channelMatcher.find()) {
             String channelId = channelMatcher.group(1);
-            if (!channelMentions.containsKey(channelId)) {
+            if (!channelMentions.containsKey(channelId) && TranscriptUrls.isValidDiscordId(channelId)) {
                 GuildChannel mentioned = guild.getGuildChannelById(channelId);
                 if (mentioned != null) {
                     channelMentions.put(channelId, mentioned.getName());

@@ -37,7 +37,6 @@ public final class TranscriptMarkdownRenderer {
             .softbreak("<br>\n")
             .build();
 
-    private static final Pattern CODE_SEGMENT = Pattern.compile("```[\\s\\S]*?```|`[^`\\n]+`");
     private static final Pattern USER_MENTION = Pattern.compile("<@!?([1-9][0-9]{0,19})>");
     private static final Pattern ROLE_MENTION = Pattern.compile("<@&([1-9][0-9]{0,19})>");
     private static final Pattern CHANNEL_MENTION = Pattern.compile("<#([1-9][0-9]{0,19})>");
@@ -63,20 +62,61 @@ public final class TranscriptMarkdownRenderer {
     }
 
     private static String transformOutsideCode(String input, Mentions mentions, PlaceholderScope tokens) {
-        Matcher matcher = CODE_SEGMENT.matcher(input);
         var out = new StringBuilder(input.length());
-        int cursor = 0;
-        while (matcher.find()) {
-            if (matcher.start() > cursor) {
-                out.append(transformPlainSegment(input.substring(cursor, matcher.start()), mentions, tokens));
+        int plainStart = 0;
+        int pos = 0;
+        int len = input.length();
+        while (pos < len) {
+            if (input.charAt(pos) != '`') {
+                pos++;
+                continue;
             }
-            out.append(matcher.group());
-            cursor = matcher.end();
+            int runEnd = pos;
+            while (runEnd < len && input.charAt(runEnd) == '`') {
+                runEnd++;
+            }
+            int tickCount = runEnd - pos;
+            int closeEnd = findCodeClosing(input, runEnd, tickCount);
+            if (closeEnd != -1) {
+                if (pos > plainStart) {
+                    out.append(transformPlainSegment(input.substring(plainStart, pos), mentions, tokens));
+                }
+                out.append(input, pos, closeEnd);
+                plainStart = closeEnd;
+                pos = closeEnd;
+            } else {
+                pos = runEnd;
+            }
         }
-        if (cursor < input.length()) {
-            out.append(transformPlainSegment(input.substring(cursor), mentions, tokens));
+        if (plainStart < len) {
+            out.append(transformPlainSegment(input.substring(plainStart), mentions, tokens));
         }
         return out.toString();
+    }
+
+    private static int findCodeClosing(String input, int searchFrom, int tickCount) {
+        int len = input.length();
+        boolean fenced = tickCount >= 3;
+        int i = searchFrom;
+        while (i < len) {
+            if (!fenced && input.charAt(i) == '\n' && i + 1 < len && input.charAt(i + 1) == '\n') {
+                return -1;
+            }
+            if (input.charAt(i) != '`') {
+                i++;
+                continue;
+            }
+            int runEnd = i;
+            while (runEnd < len && input.charAt(runEnd) == '`') {
+                runEnd++;
+            }
+            int runLen = runEnd - i;
+            if (fenced ? runLen >= tickCount : runLen == tickCount) {
+                return runEnd;
+            }
+            i = runEnd;
+        }
+        return -1;
     }
 
     private static String transformPlainSegment(String segment, Mentions mentions, PlaceholderScope tokens) {
@@ -89,16 +129,17 @@ public final class TranscriptMarkdownRenderer {
 
     private static String renderSubtextBody(String body, Mentions mentions) {
         var nested = new PlaceholderScope(body);
-        String transformed = replaceSpoilersAndUnderline(body, mentions, nested);
-        transformed = replaceDiscordTokens(transformed, mentions, nested);
+        String transformed = replaceDiscordTokens(body, mentions, nested);
+        transformed = replaceSpoilersAndUnderline(transformed, mentions, nested);
         return renderMarkdownAndRestore(transformed, nested);
     }
 
     private static String replaceSpoilersAndUnderline(String text, Mentions mentions, PlaceholderScope tokens) {
         String out = replacePattern(text, SPOILER,
-                m -> "<span class=\"spoiler\">" + renderInlineFragment(m.group(1), mentions) + "</span>", tokens);
+                m -> "<span class=\"spoiler\">"
+                        + tokens.restoreSinglePass(renderInlineFragment(m.group(1), mentions)) + "</span>", tokens);
         return replacePattern(out, UNDERLINE,
-                m -> "<u>" + renderInlineFragment(m.group(1), mentions) + "</u>", tokens);
+                m -> "<u>" + tokens.restoreSinglePass(renderInlineFragment(m.group(1), mentions)) + "</u>", tokens);
     }
 
     private static String replaceDiscordTokens(String text, Mentions mentions, PlaceholderScope tokens) {

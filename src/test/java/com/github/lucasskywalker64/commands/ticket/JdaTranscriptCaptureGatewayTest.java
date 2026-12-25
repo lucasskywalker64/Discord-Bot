@@ -221,6 +221,40 @@ class JdaTranscriptCaptureGatewayTest {
         assertEquals("ticket-logs", captured.messages().getFirst().mentions().channels().get("6001"));
     }
 
+    @Test
+    void ignoresOutOfRangeSnowflakeMentionsWithoutThrowing() {
+        Guild guild = mockGuild();
+        TextChannel channel = mock(TextChannel.class);
+        when(guild.getTextChannelById(CHANNEL_ID)).thenReturn(channel);
+        when(channel.getName()).thenReturn("ticket-12");
+
+        String oversized = "18446744073709551616";
+        String rawContent = "User <@" + oversized + "> role <@&" + oversized + "> channel <#" + oversized + ">";
+        Message msg = mockMessage("3002", "201", "Alice", false, rawContent, Instant.parse("2026-11-21T12:00:00Z"));
+        MessageEmbed embed = mock(MessageEmbed.class);
+        when(embed.getDescription()).thenReturn("Embed <@" + oversized + "> <@&" + oversized + "> <#" + oversized + ">");
+        when(embed.getFields()).thenReturn(List.of());
+        when(msg.getEmbeds()).thenReturn(List.of(embed));
+
+        when(guild.getMemberById(oversized)).thenThrow(new NumberFormatException("overflow"));
+        when(guild.getRoleById(oversized)).thenThrow(new NumberFormatException("overflow"));
+        when(guild.getGuildChannelById(oversized)).thenThrow(new NumberFormatException("overflow"));
+
+        MessageHistory history = mock(MessageHistory.class);
+        RestAction<List<Message>> retrievePast = mockRestAction(List.of(msg));
+        when(channel.getHistory()).thenReturn(history);
+        when(history.retrievePast(100)).thenReturn(retrievePast);
+
+        var gateway = new JdaTranscriptCaptureGateway(guild, (_, _) -> List.of());
+        var captured = assertInstanceOf(CaptureOutcome.Captured.class, gateway.capture(GUILD_ID, CHANNEL_ID, 12));
+
+        assertEquals(1, captured.messages().size());
+        assertEquals(rawContent, captured.messages().getFirst().content());
+        assertTrue(captured.messages().getFirst().mentions().users().isEmpty());
+        assertTrue(captured.messages().getFirst().mentions().roles().isEmpty());
+        assertTrue(captured.messages().getFirst().mentions().channels().isEmpty());
+    }
+
     private static Guild mockGuild() {
         Guild guild = mock(Guild.class);
         when(guild.getId()).thenReturn(GUILD_ID);

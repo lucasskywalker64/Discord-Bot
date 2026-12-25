@@ -39,7 +39,7 @@ public class DiscordConfiguration {
     @ConditionalOnMissingBean
     DiscordGatewayFactory discordGatewayFactory() {
         return (token, httpClient) -> JDABuilder.createDefault(token)
-                .enableIntents(GatewayIntent.GUILD_MEMBERS)
+                .enableIntents(GatewayIntent.GUILD_MEMBERS, GatewayIntent.MESSAGE_CONTENT)
                 .setHttpClient(httpClient);
     }
 

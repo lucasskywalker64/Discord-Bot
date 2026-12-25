@@ -148,6 +148,7 @@ class TranscriptController {
                                @RequestParam(required = false) @Nullable String code,
                                @RequestParam(required = false) @Nullable String error,
                                @RequestParam(required = false) @Nullable String iss,
+                               @AuthenticationPrincipal @Nullable Principal principal,
                                HttpServletRequest request,
                                HttpServletResponse response) {
         boolean validIssuer = iss == null || "https://discord.com".equals(iss);
@@ -179,7 +180,8 @@ class TranscriptController {
             return redirect(HttpStatus.SEE_OTHER, signInUri(attempt.returnPath(), "expired"));
         }
 
-        String sessionToken = sessions.createSession(profile.identity());
+        String sessionToken = sessions.createSession(profile.identity(),
+                principal == null ? null : principal.sessionId());
         boolean secure = TranscriptWeb.secureCallback(settings.callbackUrl());
         TranscriptWeb.setCookie(response, TranscriptWeb.OAUTH_COOKIE, "", Duration.ZERO, secure);
         TranscriptWeb.setCookie(response, TranscriptWeb.SESSION_COOKIE, sessionToken,

@@ -259,6 +259,29 @@ class TranscriptHttpTest {
             assertEquals(401, new Browser(app.adminOrigin())
                     .getWithCookie("/admin/api/configuration", "DISCORD_BOT_TRANSCRIPT=" + transcriptCookieValue).statusCode());
 
+            // Re-authenticating while holding a transcript cookie revokes the prior session row atomically.
+            int sessionsBeforeReauth = count(db, "transcript_reader_session");
+            String reauthCsrf = extractCsrf(htmlRes.body());
+            var reauthStart = reader.postForm("/transcripts/auth/discord",
+                    Map.of("_csrf", reauthCsrf, "returnTo", ticket1Path));
+            assertEquals(303, reauthStart.statusCode());
+            URI reauthAuthorize = URI.create(reauthStart.headers().firstValue("Location").orElseThrow());
+            providers.expectDiscordChallenge(OPENER_ID, queryParam(reauthAuthorize, "code_challenge"));
+            var reauthCb = reader.get("/transcripts/oauth/discord/callback?state="
+                    + encode(queryParam(reauthAuthorize, "state")) + "&code=" + OPENER_ID + "&iss=https://discord.com");
+            assertEquals(303, reauthCb.statusCode());
+            assertEquals(ticket1Path, reauthCb.headers().firstValue("Location").orElseThrow());
+            String rotatedTranscriptCookie = reader.cookieValue("DISCORD_BOT_TRANSCRIPT");
+            assertNotNull(rotatedTranscriptCookie);
+            assertFalse(transcriptCookieValue.equals(rotatedTranscriptCookie));
+            assertEquals(sessionsBeforeReauth, count(db, "transcript_reader_session"));
+            assertEquals(302, new Browser(app.publicOrigin())
+                    .getWithCookie(ticket1Path, "DISCORD_BOT_TRANSCRIPT=" + transcriptCookieValue).statusCode());
+            assertEquals(401, new Browser(app.publicOrigin())
+                    .getWithCookie(ticket1Attachments, "DISCORD_BOT_TRANSCRIPT=" + transcriptCookieValue).statusCode());
+            htmlRes = reader.get(ticket1Path);
+            assertEquals(200, htmlRes.statusCode());
+
             // 4. Denied reader & tampered selectors return uniform 404 and leave dashboard state untouched;
             //    OAuth rejection (after consent prompt) also redirects cleanly without touching dashboard state.
             var deniedReader = new Browser(app.publicOrigin());

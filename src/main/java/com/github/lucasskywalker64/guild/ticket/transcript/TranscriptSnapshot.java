@@ -25,8 +25,8 @@ public record TranscriptSnapshot(
     public static final int CURRENT_FORMAT_VERSION = 1;
 
     public TranscriptSnapshot {
-        if (formatVersion < 1) {
-            throw new IllegalArgumentException("formatVersion must be >= 1");
+        if (formatVersion != CURRENT_FORMAT_VERSION) {
+            throw new IllegalArgumentException("Unsupported transcript formatVersion: " + formatVersion);
         }
         Objects.requireNonNull(guildId, "guildId");
         if (ticketNumber < 1) {

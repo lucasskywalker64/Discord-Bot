@@ -49,12 +49,24 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.querySelectorAll(".spoiler").forEach((el) => {
-    const reveal = () => el.classList.toggle("revealed");
-    el.addEventListener("click", reveal);
+    el.addEventListener("click", (event) => {
+      if (!el.classList.contains("revealed")) {
+        event.preventDefault();
+        el.classList.add("revealed");
+        return;
+      }
+      if (event.target instanceof Element && event.target.closest("a")) {
+        return;
+      }
+      el.classList.remove("revealed");
+    });
     el.addEventListener("keydown", (event) => {
+      if (event.target !== el) {
+        return;
+      }
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        reveal();
+        el.classList.toggle("revealed");
       }
     });
   });
