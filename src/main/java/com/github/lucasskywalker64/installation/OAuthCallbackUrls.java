@@ -7,6 +7,7 @@ import java.net.URI;
 
 public final class OAuthCallbackUrls {
     public static final String DISCORD_PATH = "/dashboard/oauth/discord/callback";
+    public static final String TRANSCRIPT_DISCORD_PATH = "/transcripts/oauth/discord/callback";
     public static final String TWITCH_PATH = "/dashboard/oauth/twitch/callback";
 
     private OAuthCallbackUrls() {

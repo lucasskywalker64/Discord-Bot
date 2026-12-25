@@ -19,19 +19,19 @@ import java.util.List;
 import java.util.regex.Pattern;
 
 @Component
-class DiscordOAuthClient {
+public class DiscordOAuthClient {
     private static final Pattern SNOWFLAKE = Pattern.compile("[1-9][0-9]{0,19}");
     private static final int MAX_USERNAME_LENGTH = 64;
     private final RestClient api;
 
-    DiscordOAuthClient(@Value("${dashboard.discord.api-base:https://discord.com/api/v10}") String apiBase) {
+    public DiscordOAuthClient(@Value("${dashboard.discord.api-base:https://discord.com/api/v10}") String apiBase) {
         var transport = new JdkClientHttpRequestFactory(HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5)).build());
         transport.setReadTimeout(Duration.ofSeconds(5));
         api = RestClient.builder().baseUrl(apiBase).requestFactory(transport).build();
     }
 
-    URI authorization(DiscordOAuthSettings settings, String state, String verifier, boolean promptForConsent,
+    public URI authorization(DiscordOAuthSettings settings, String state, String verifier, boolean promptForConsent,
                       boolean discoverGuilds) {
         return UriComponentsBuilder.fromUriString("https://discord.com/oauth2/authorize")
                 .queryParam("response_type", "code")
@@ -45,7 +45,7 @@ class DiscordOAuthClient {
                 .encode().buildAndExpand(settings.clientId(), settings.callbackUrl(), state).toUri();
     }
 
-    String exchange(DiscordOAuthSettings settings, String code, String verifier) {
+    public String exchange(DiscordOAuthSettings settings, String code, String verifier) {
         var form = new LinkedMultiValueMap<String, String>();
         form.add("grant_type", "authorization_code");
         form.add("client_id", settings.clientId());
@@ -62,7 +62,7 @@ class DiscordOAuthClient {
         return token.accessToken();
     }
 
-    Profile identify(DiscordOAuthSettings settings, String code, String verifier, boolean discoverGuilds) {
+    public Profile identify(DiscordOAuthSettings settings, String code, String verifier, boolean discoverGuilds) {
         String token = exchange(settings, code, verifier);
         var identity = api.get().uri("/users/@me").headers(headers -> headers.setBearerAuth(token))
                 .retrieve().body(Identity.class);
@@ -81,9 +81,9 @@ class DiscordOAuthClient {
         return new Profile(identity, Arrays.stream(guilds).filter(g -> g.owner() && validId(g.id())).toList());
     }
 
-    record Guild(String id, String name, boolean owner) {}
+    public record Guild(String id, String name, boolean owner) {}
 
-    record Profile(Identity identity, List<Guild> owned) {}
+    public record Profile(Identity identity, List<Guild> owned) {}
 
     private static boolean validId(String id) {
         if (id == null || !SNOWFLAKE.matcher(id).matches()) {
@@ -97,7 +97,7 @@ class DiscordOAuthClient {
         }
     }
 
-    record Identity(String id, String username) {
+    public record Identity(String id, String username) {
     }
 
     private record Token(@JsonProperty("access_token") String accessToken,

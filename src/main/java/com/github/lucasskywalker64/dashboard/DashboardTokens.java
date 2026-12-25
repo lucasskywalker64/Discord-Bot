@@ -10,7 +10,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.regex.Pattern;
 
-final class DashboardTokens {
+public final class DashboardTokens {
     private static final int TOKEN_BYTES = 32;
     private static final int ENCODED_LENGTH = 43; // Unpadded Base64 length for TOKEN_BYTES.
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -19,21 +19,21 @@ final class DashboardTokens {
     private DashboardTokens() {
     }
 
-    static String create() {
+    public static String create() {
         byte[] bytes = new byte[TOKEN_BYTES];
         RANDOM.nextBytes(bytes);
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
-    static boolean valid(@Nullable String token) {
+    public static boolean valid(@Nullable String token) {
         return token != null && TOKEN.matcher(token).matches();
     }
 
-    static String hash(String token) {
+    public static String hash(String token) {
         return HexFormat.of().formatHex(digest(token));
     }
 
-    static String challenge(String verifier) {
+    public static String challenge(String verifier) {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(digest(verifier));
     }
 
