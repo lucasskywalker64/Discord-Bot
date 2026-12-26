@@ -160,7 +160,8 @@ class TicketAttachmentArchivalIntegrationTest {
             // Repeated processing must be a strict no-op: no extra uploads, keys unchanged.
             int uploadsBefore = fakeStorage.uploadCalls.get();
             TicketRecord savedTicket = ticketRepo.findById(closed.ticket().id()).orElseThrow();
-            attachmentService.archiveBeforeDeletion(savedTicket, captured, (_, _, _, _) -> captured, () -> true);
+            attachmentService.archiveBeforeDeletion(
+                    savedTicket, captured, (_, _, _, _) -> captured, () -> true, () -> clock.instant().plusSeconds(60));
             assertEquals(uploadsBefore, fakeStorage.uploadCalls.get());
             assertEquals(r1.objectKey(), attachmentService.listAttachmentsForTicket(closed.ticket().id()).get(att1.id()).objectKey());
         }
@@ -377,7 +378,8 @@ class TicketAttachmentArchivalIntegrationTest {
                 tmpBefore = listing.filter(p -> p.getFileName().toString().startsWith("ticket-attachment-"))
                         .collect(java.util.stream.Collectors.toSet());
             }
-            tightService.archiveBeforeDeletion(created2.ticket(), cap2, (_, _, _, _) -> cap2, () -> true);
+            Instant lease2 = markClosingWithLease(context.getBean(JdbcTemplate.class), created2.ticket().id());
+            tightService.archiveBeforeDeletion(created2.ticket(), cap2, (_, _, _, _) -> cap2, () -> true, () -> lease2);
             releaseSlowOpen.countDown();
             assertTrue(lateStreamReturned.await(5, TimeUnit.SECONDS));
             Map<String, TicketAttachmentRecord> bounded = attachmentRepo.findByTicketIdMap(created2.ticket().id());
@@ -396,6 +398,8 @@ class TicketAttachmentArchivalIntegrationTest {
                         .collect(java.util.stream.Collectors.toSet());
             }
             assertTrue(tmpAfter.isEmpty(), "Expected zero leaked temp files, found " + tmpAfter);
+            context.getBean(JdbcTemplate.class).update(
+                    "UPDATE ticket SET status = 'CLOSED', in_flight_until = NULL WHERE id = ?", created2.ticket().id());
 
             // 3. Lease stays renewed across long attachment archival so cleanup worker cannot steal the ticket mid-upload.
             var created3 = assertInstanceOf(TicketService.CreationOutcome.Created.class,
@@ -527,23 +531,29 @@ class TicketAttachmentArchivalIntegrationTest {
             // 1. Transient DB failure while persisting ARCHIVED outcome propagates without falling back to FAILED.
             TicketAttachmentRepository failingRepo = org.mockito.Mockito.spy(attachmentRepo);
             org.mockito.Mockito.doThrow(new TransientDataAccessResourceException("DB write failed"))
-                    .when(failingRepo).insertIfAbsent(org.mockito.ArgumentMatchers.argThat(
-                            record -> record.status() == TicketAttachmentStatus.ARCHIVED));
+                    .when(failingRepo).insertIfAbsentHoldingLease(
+                            org.mockito.ArgumentMatchers.argThat(
+                                    record -> record.status() == TicketAttachmentStatus.ARCHIVED),
+                            org.mockito.ArgumentMatchers.any());
             var serviceWithFailingRepo = new TicketAttachmentService(
                     failingRepo, transcriptService, fakeStorage, clock, txManager,
                     TicketAttachmentService.DEFAULT_LIMITS);
 
+            var jdbc = context.getBean(JdbcTemplate.class);
+            Instant lease1 = markClosingWithLease(jdbc, created1.ticket().id());
             org.junit.jupiter.api.Assertions.assertThrows(TransientDataAccessResourceException.class,
                     () -> serviceWithFailingRepo.archiveBeforeDeletion(
-                            created1.ticket(), cap1, (_, _, _, _) -> cap1, () -> true));
+                            created1.ticket(), cap1, (_, _, _, _) -> cap1, () -> true, () -> lease1));
             assertTrue(attachmentRepo.findByTicketIdMap(created1.ticket().id()).isEmpty(),
                     "DB write failure after successful upload must not record a FAILED fallback row");
-            org.mockito.Mockito.verify(failingRepo, org.mockito.Mockito.never()).insertIfAbsent(
-                    org.mockito.ArgumentMatchers.argThat(record -> record.status() == TicketAttachmentStatus.FAILED));
+            org.mockito.Mockito.verify(failingRepo, org.mockito.Mockito.never()).insertIfAbsentHoldingLease(
+                    org.mockito.ArgumentMatchers.argThat(record -> record.status() == TicketAttachmentStatus.FAILED),
+                    org.mockito.ArgumentMatchers.any());
 
             // 2. Interrupting the archiving thread during download aborts cleanly without recording FAILED.
             var created2 = assertInstanceOf(TicketService.CreationOutcome.Created.class,
                     ticketService.createTicket(GUILD_A, OPENER, ticketGateway));
+            Instant lease2 = markClosingWithLease(jdbc, created2.ticket().id());
             var attA = new TranscriptSnapshot.Attachment("200000000000000082", "first.bin", "application/octet-stream", 4L);
             var attB = new TranscriptSnapshot.Attachment("200000000000000083", "second.bin", "application/octet-stream", 4L);
             var msg2 = new TranscriptSnapshot.Message(
@@ -569,7 +579,7 @@ class TicketAttachmentArchivalIntegrationTest {
             var interruptedAfterReturn = new java.util.concurrent.atomic.AtomicBoolean();
             Thread archiveThread = Thread.ofPlatform().start(() -> {
                 outcomeRef.set(attachmentService.archiveBeforeDeletion(
-                        created2.ticket(), cap2, (_, _, _, _) -> cap2, () -> true));
+                        created2.ticket(), cap2, (_, _, _, _) -> cap2, () -> true, () -> lease2));
                 interruptedAfterReturn.set(Thread.currentThread().isInterrupted());
             });
             try {
@@ -587,6 +597,181 @@ class TicketAttachmentArchivalIntegrationTest {
             assertTrue(attachmentRepo.findByTicketIdMap(created2.ticket().id()).isEmpty(),
                     "Interrupted download must not persist FAILED rows for interrupted or remaining attachments");
         }
+    }
+
+    @Test
+    void abortsOnUploadOrLookupInterruptPropagatesDbUploadSettingsErrorAndFencesStaleLeaseWrites() {
+        var fakeStorage = new FakeAttachmentStorage();
+        try (var context = startApplication(fakeStorage)) {
+            seedGuildAndConfig(context);
+            var ticketService = context.getBean(TicketService.class);
+            var attachmentRepo = context.getBean(TicketAttachmentRepository.class);
+            var transcriptService = context.getBean(TranscriptService.class);
+            var attachmentService = context.getBean(TicketAttachmentService.class);
+            var jdbc = context.getBean(JdbcTemplate.class);
+            var ticketGateway = new FakeTicketGateway();
+
+            // 1. Interrupting the worker thread during storage.uploadFile aborts without writing FAILED.
+            var created1 = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    ticketService.createTicket(GUILD_A, OPENER, ticketGateway));
+            Instant lease1 = markClosingWithLease(jdbc, created1.ticket().id());
+            var attUploadInt = new TranscriptSnapshot.Attachment("200000000000000091", "up.bin", "application/octet-stream", 4L);
+            var msg1 = new TranscriptSnapshot.Message(
+                    "300000000000000091", OPENER, "opener", null, false, clock.instant(), null,
+                    TranscriptSnapshot.ContentFormat.MARKDOWN, "",
+                    TranscriptSnapshot.Mentions.EMPTY, null, List.of(), List.of(attUploadInt), null);
+            var cap1 = new CaptureOutcome.Captured("ticket-1", OWNER_A, BOT_ID, List.of(msg1), Set.of(OPENER),
+                    Map.of(attUploadInt.id(), _ -> new ByteArrayInputStream("data".getBytes(StandardCharsets.UTF_8))));
+            var uploadInterruptResult = new AtomicReference<com.github.lucasskywalker64.guild.ticket.TicketCloseAttachmentHook.ArchiveResult>();
+            var uploadInterrupted = new java.util.concurrent.atomic.AtomicBoolean();
+            fakeStorage.onUpload = _ -> {
+                Thread.currentThread().interrupt();
+                throw new AttachmentObjectStorage.StorageUnavailableException("Interrupted S3 upload");
+            };
+            Thread uploadThread = Thread.ofPlatform().start(() -> {
+                uploadInterruptResult.set(attachmentService.archiveBeforeDeletion(
+                        created1.ticket(), cap1, (_, _, _, _) -> cap1, () -> true, () -> lease1));
+                uploadInterrupted.set(Thread.currentThread().isInterrupted());
+            });
+            try {
+                uploadThread.join(5000);
+                assertFalse(uploadThread.isAlive());
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(ex);
+            } finally {
+                fakeStorage.onUpload = null;
+            }
+            assertEquals(com.github.lucasskywalker64.guild.ticket.TicketCloseAttachmentHook.ArchiveResult.ABORTED,
+                    uploadInterruptResult.get());
+            assertTrue(uploadInterrupted.get(), "Interrupt status must remain set after upload abort");
+            assertTrue(attachmentRepo.findByTicketIdMap(created1.ticket().id()).isEmpty(),
+                    "Interrupted upload must not persist FAILED");
+
+            // 2. Interrupting the worker thread during crash-resume attachment lookup aborts without writing FAILED.
+            var created2 = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    ticketService.createTicket(GUILD_A, OPENER, ticketGateway));
+            Instant lease2 = markClosingWithLease(jdbc, created2.ticket().id());
+            var attResume = new TranscriptSnapshot.Attachment("200000000000000092", "resume.bin", "application/octet-stream", 4L);
+            var msg2 = new TranscriptSnapshot.Message(
+                    "300000000000000092", OPENER, "opener", null, false, clock.instant(), null,
+                    TranscriptSnapshot.ContentFormat.MARKDOWN, "",
+                    TranscriptSnapshot.Mentions.EMPTY, null, List.of(), List.of(attResume), null);
+            transcriptService.importSnapshot(created2.ticket().id(),
+                    new TranscriptSnapshot(TranscriptSnapshot.CURRENT_FORMAT_VERSION, GUILD_A, 2, "ticket-2",
+                            OPENER, null, OPENER, null, clock.instant(), clock.instant(), clock.instant(), List.of(msg2)),
+                    Set.of(OPENER));
+            var lookupInterruptResult = new AtomicReference<com.github.lucasskywalker64.guild.ticket.TicketCloseAttachmentHook.ArchiveResult>();
+            var lookupInterrupted = new java.util.concurrent.atomic.AtomicBoolean();
+            TranscriptCaptureGateway interruptingGateway = new TranscriptCaptureGateway() {
+                @Override
+                public CaptureOutcome capture(String guildId, String channelId, int ticketNumber,
+                                              @Nullable Instant cutoff) {
+                    throw new AssertionError("Should not recapture during resume");
+                }
+
+                @Override
+                public AttachmentSourceLookup fetchAttachmentSources(String guildId, String channelId,
+                                                                     Set<String> messageIds,
+                                                                     java.util.function.BooleanSupplier keepAlive,
+                                                                     java.util.function.LongSupplier remainingBudgetMs) {
+                    Thread.currentThread().interrupt();
+                    assertFalse(keepAlive.getAsBoolean(), "lookupKeepAlive must stop immediately on interrupt");
+                    return new AttachmentSourceLookup.Unavailable("Interrupted");
+                }
+            };
+            Thread lookupThread = Thread.ofPlatform().start(() -> {
+                lookupInterruptResult.set(attachmentService.archiveBeforeDeletion(
+                        created2.ticket(), null, interruptingGateway, () -> true, () -> lease2));
+                lookupInterrupted.set(Thread.currentThread().isInterrupted());
+            });
+            try {
+                lookupThread.join(5000);
+                assertFalse(lookupThread.isAlive());
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(ex);
+            }
+            assertEquals(com.github.lucasskywalker64.guild.ticket.TicketCloseAttachmentHook.ArchiveResult.ABORTED,
+                    lookupInterruptResult.get());
+            assertTrue(lookupInterrupted.get(), "Interrupt status must remain set after lookup abort");
+            assertTrue(attachmentRepo.findByTicketIdMap(created2.ticket().id()).isEmpty(),
+                    "Interrupted crash-resume lookup must not persist FAILED");
+
+            // 3. Transient DB settings-read failure during uploadFile propagates for retry without recording FAILED.
+            var created3 = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    ticketService.createTicket(GUILD_A, OPENER, ticketGateway));
+            Instant lease3 = markClosingWithLease(jdbc, created3.ticket().id());
+            var attDb = new TranscriptSnapshot.Attachment("200000000000000093", "db.bin", "application/octet-stream", 4L);
+            var msg3 = new TranscriptSnapshot.Message(
+                    "300000000000000093", OPENER, "opener", null, false, clock.instant(), null,
+                    TranscriptSnapshot.ContentFormat.MARKDOWN, "",
+                    TranscriptSnapshot.Mentions.EMPTY, null, List.of(), List.of(attDb), null);
+            var cap3 = new CaptureOutcome.Captured("ticket-3", OWNER_A, BOT_ID, List.of(msg3), Set.of(OPENER),
+                    Map.of(attDb.id(), _ -> new ByteArrayInputStream("data".getBytes(StandardCharsets.UTF_8))));
+            fakeStorage.onUpload = _ -> {
+                throw new TransientDataAccessResourceException("settings DB read failed");
+            };
+            try {
+                org.junit.jupiter.api.Assertions.assertThrows(TransientDataAccessResourceException.class,
+                        () -> attachmentService.archiveBeforeDeletion(
+                                created3.ticket(), cap3, (_, _, _, _) -> cap3, () -> true, () -> lease3));
+            } finally {
+                fakeStorage.onUpload = null;
+            }
+            assertTrue(attachmentRepo.findByTicketIdMap(created3.ticket().id()).isEmpty(),
+                    "DB settings failure during upload must not record terminal FAILED");
+
+            // 4. Stale worker that lost its CLOSING lease cannot write FAILED and aborts so successor can archive.
+            var created4 = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    ticketService.createTicket(GUILD_A, "900000000000000002", ticketGateway));
+            Instant staleLease = markClosingWithLease(jdbc, created4.ticket().id());
+            Instant successorLease = staleLease.plusSeconds(120);
+            var attFenced = new TranscriptSnapshot.Attachment("200000000000000094", "fenced.bin", "application/octet-stream", 4L);
+            var msg4 = new TranscriptSnapshot.Message(
+                    "300000000000000094", OPENER, "opener", null, false, clock.instant(), null,
+                    TranscriptSnapshot.ContentFormat.MARKDOWN, "",
+                    TranscriptSnapshot.Mentions.EMPTY, null, List.of(), List.of(attFenced), null);
+            var cap4 = new CaptureOutcome.Captured("ticket-4", OWNER_A, BOT_ID, List.of(msg4), Set.of(OPENER),
+                    Map.of(attFenced.id(), _ -> new ByteArrayInputStream("data".getBytes(StandardCharsets.UTF_8))));
+            fakeStorage.onUpload = _ -> {
+                // Simulate successor taking over the lease while stale worker's upload was stalled/failing.
+                jdbc.update("UPDATE ticket SET in_flight_until = ? WHERE id = ?",
+                        Timestamp.from(successorLease), created4.ticket().id());
+                throw new AttachmentObjectStorage.StorageUnavailableException("Stale worker timed out");
+            };
+            com.github.lucasskywalker64.guild.ticket.TicketCloseAttachmentHook.ArchiveResult staleResult;
+            try {
+                staleResult = attachmentService.archiveBeforeDeletion(
+                        created4.ticket(), cap4, (_, _, _, _) -> cap4, () -> true, () -> staleLease);
+            } finally {
+                fakeStorage.onUpload = null;
+            }
+            assertEquals(com.github.lucasskywalker64.guild.ticket.TicketCloseAttachmentHook.ArchiveResult.ABORTED,
+                    staleResult);
+            assertTrue(attachmentRepo.findByTicketIdMap(created4.ticket().id()).isEmpty(),
+                    "Stale worker that lost its lease must not write a FAILED row");
+
+            // Successor holding successorLease archives the attachment cleanly.
+            var successorResult = attachmentService.archiveBeforeDeletion(
+                    created4.ticket(), cap4, (_, _, _, _) -> cap4, () -> true, () -> successorLease);
+            assertEquals(com.github.lucasskywalker64.guild.ticket.TicketCloseAttachmentHook.ArchiveResult.COMPLETED,
+                    successorResult);
+            assertEquals(TicketAttachmentStatus.ARCHIVED,
+                    attachmentRepo.findByTicketIdMap(created4.ticket().id()).get(attFenced.id()).status());
+        }
+    }
+
+    private Instant markClosingWithLease(JdbcTemplate jdbc, UUID ticketId) {
+        Instant leaseUntil = clock.instant().plusSeconds(60).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        jdbc.update("""
+                UPDATE ticket
+                SET status = 'CLOSING',
+                    in_flight_until = ?,
+                    close_transcript_retained = TRUE
+                WHERE id = ?
+                """, Timestamp.from(leaseUntil), ticketId);
+        return leaseUntil;
     }
 
     private ConfigurableApplicationContext startApplication(AttachmentObjectStorage storage) {
@@ -658,9 +843,15 @@ class TicketAttachmentArchivalIntegrationTest {
             return enabled ? "https://s3.example.test" : null;
         }
 
+        volatile java.util.function.@Nullable Consumer<String> onUpload;
+
         @Override
         public void uploadFile(String objectKey, Path file, long contentLength, String contentType, Duration timeout) {
             uploadCalls.incrementAndGet();
+            var hook = onUpload;
+            if (hook != null) {
+                hook.accept(objectKey);
+            }
             for (String pattern : failKeysContaining) {
                 if (objectKey.contains(pattern)) {
                     throw new StorageUnavailableException("Simulated S3 upload error");

@@ -5,12 +5,15 @@ import com.github.lucasskywalker64.guild.ticket.TicketRecord;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptCaptureGateway.AttachmentDownloader;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptCaptureGateway.AttachmentSourceLookup;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptCaptureGateway.CaptureOutcome;
+import jakarta.persistence.PersistenceException;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.IOException;
@@ -38,6 +41,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 @Service
 public class TicketAttachmentService implements TicketCloseAttachmentHook {
@@ -95,10 +99,12 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
     public ArchiveResult archiveBeforeDeletion(TicketRecord ticket,
                                                CaptureOutcome.@Nullable Captured captured,
                                                TranscriptCaptureGateway captureGateway,
-                                               BooleanSupplier keepAlive) {
+                                               BooleanSupplier keepAlive,
+                                               Supplier<Instant> activeLease) {
         Objects.requireNonNull(ticket, "ticket");
         Objects.requireNonNull(captureGateway, "captureGateway");
         Objects.requireNonNull(keepAlive, "keepAlive");
+        Objects.requireNonNull(activeLease, "activeLease");
 
         List<TranscriptSnapshot.Message> messages;
         if (captured != null) {
@@ -132,8 +138,10 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
         if (!storage.isEnabledOrThrow()) {
             Instant recordedAt = nowMicros();
             for (PendingAttachment item : pending) {
-                persistOutcome(ticket.id(), item,
-                        AttachmentOutcome.skipped("Attachment storage was disabled", recordedAt));
+                if (!persistOutcome(ticket.id(), item,
+                        AttachmentOutcome.skipped("Attachment storage was disabled", recordedAt), activeLease)) {
+                    return ArchiveResult.ABORTED;
+                }
             }
             return ArchiveResult.COMPLETED;
         }
@@ -144,8 +152,8 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
             sources = captured.attachmentSources();
         } else {
             if (ticket.channelId() == null) {
-                recordAllFailed(ticket.id(), pending, "Ticket channel unavailable before attachment archival");
-                return ArchiveResult.COMPLETED;
+                return recordAllFailed(ticket.id(), pending,
+                        "Ticket channel unavailable before attachment archival", activeLease);
             }
             Set<String> neededMessageIds = new LinkedHashSet<>();
             for (PendingAttachment item : pending) {
@@ -154,13 +162,13 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                 }
             }
             if (neededMessageIds.isEmpty()) {
-                recordAllFailed(ticket.id(), pending, "Attachment source unavailable during archival");
-                return ArchiveResult.COMPLETED;
+                return recordAllFailed(ticket.id(), pending,
+                        "Attachment source unavailable during archival", activeLease);
             }
-            var leaseAborted = new AtomicBoolean(false);
+            var abortedForResume = new AtomicBoolean(false);
             BooleanSupplier lookupKeepAlive = () -> {
-                if (!keepAlive.getAsBoolean()) {
-                    leaseAborted.set(true);
+                if (Thread.currentThread().isInterrupted() || !keepAlive.getAsBoolean()) {
+                    abortedForResume.set(true);
                     return false;
                 }
                 return clock.instant().isBefore(ticketDeadline);
@@ -171,25 +179,31 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                         ticket.guildId(), ticket.channelId(), neededMessageIds, lookupKeepAlive,
                         () -> Duration.between(clock.instant(), ticketDeadline).toMillis());
             } catch (RuntimeException failure) {
-                log.warn("Failed re-fetching attachment sources guildId={} ticketNumber={}",
-                        ticket.guildId(), ticket.ticketNumber(), failure);
-                recordAllFailed(ticket.id(), pending, "Attachment source unavailable during archival");
-                return ArchiveResult.COMPLETED;
-            }
-            if (lookup instanceof AttachmentSourceLookup.Aborted) {
-                if (leaseAborted.get()) {
+                if (Thread.currentThread().isInterrupted()) {
                     return ArchiveResult.ABORTED;
                 }
-                recordAllFailed(ticket.id(), pending, "Attachment archival time budget exceeded");
-                return ArchiveResult.COMPLETED;
+                log.warn("Failed re-fetching attachment sources guildId={} ticketNumber={}",
+                        ticket.guildId(), ticket.ticketNumber(), failure);
+                return recordAllFailed(ticket.id(), pending,
+                        "Attachment source unavailable during archival", activeLease);
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                return ArchiveResult.ABORTED;
+            }
+            if (lookup instanceof AttachmentSourceLookup.Aborted) {
+                if (abortedForResume.get()) {
+                    return ArchiveResult.ABORTED;
+                }
+                return recordAllFailed(ticket.id(), pending,
+                        "Attachment archival time budget exceeded", activeLease);
             }
             if (lookup instanceof AttachmentSourceLookup.ChannelMissing) {
-                recordAllFailed(ticket.id(), pending, "Ticket channel unavailable before attachment archival");
-                return ArchiveResult.COMPLETED;
+                return recordAllFailed(ticket.id(), pending,
+                        "Ticket channel unavailable before attachment archival", activeLease);
             }
             if (lookup instanceof AttachmentSourceLookup.Unavailable) {
-                recordAllFailed(ticket.id(), pending, "Attachment source unavailable during archival");
-                return ArchiveResult.COMPLETED;
+                return recordAllFailed(ticket.id(), pending,
+                        "Attachment source unavailable during archival", activeLease);
             }
             sources = ((AttachmentSourceLookup.Found) lookup).sources();
         }
@@ -198,7 +212,7 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
             if (Thread.currentThread().isInterrupted() || !keepAlive.getAsBoolean()) {
                 return ArchiveResult.ABORTED;
             }
-            if (archiveOne(ticket, item, sources.get(item.attachment().id()), ticketDeadline, keepAlive)
+            if (archiveOne(ticket, item, sources.get(item.attachment().id()), ticketDeadline, keepAlive, activeLease)
                     == ArchiveResult.ABORTED) {
                 return ArchiveResult.ABORTED;
             }
@@ -292,22 +306,20 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
 
     private ArchiveResult archiveOne(TicketRecord ticket, PendingAttachment item,
                                      @Nullable AttachmentDownloader downloader, Instant ticketDeadline,
-                                     BooleanSupplier keepAlive) {
+                                     BooleanSupplier keepAlive, Supplier<Instant> activeLease) {
         TranscriptSnapshot.Attachment meta = item.attachment();
         Instant start = clock.instant();
         if (!start.isBefore(ticketDeadline)) {
-            persistOutcome(ticket.id(), item,
-                    AttachmentOutcome.failed("Attachment archival time budget exceeded", nowMicros()));
-            return ArchiveResult.COMPLETED;
+            return persistOutcomeResult(ticket.id(), item,
+                    AttachmentOutcome.failed("Attachment archival time budget exceeded", nowMicros()), activeLease);
         }
         if (meta.size() > limits.maxAttachmentBytes()) {
-            persistOutcome(ticket.id(), item,
-                    AttachmentOutcome.skipped("Attachment exceeds the 50 MB archival limit", nowMicros()));
-            return ArchiveResult.COMPLETED;
+            return persistOutcomeResult(ticket.id(), item,
+                    AttachmentOutcome.skipped("Attachment exceeds the 50 MB archival limit", nowMicros()), activeLease);
         }
         if (downloader == null) {
-            persistOutcome(ticket.id(), item, AttachmentOutcome.failed("Attachment source unavailable", nowMicros()));
-            return ArchiveResult.COMPLETED;
+            return persistOutcomeResult(ticket.id(), item,
+                    AttachmentOutcome.failed("Attachment source unavailable", nowMicros()), activeLease);
         }
 
         Instant perAttachmentDeadline = start.plus(limits.perAttachmentTimeout());
@@ -315,9 +327,8 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                 ? perAttachmentDeadline : ticketDeadline;
         Duration downloadBudget = Duration.between(start, effectiveDeadline);
         if (downloadBudget.isZero() || downloadBudget.isNegative()) {
-            persistOutcome(ticket.id(), item,
-                    AttachmentOutcome.failed("Attachment archival time budget exceeded", nowMicros()));
-            return ArchiveResult.COMPLETED;
+            return persistOutcomeResult(ticket.id(), item,
+                    AttachmentOutcome.failed("Attachment archival time budget exceeded", nowMicros()), activeLease);
         }
 
         Path tempFile = null;
@@ -327,20 +338,21 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
             if (Thread.currentThread().isInterrupted()) {
                 return ArchiveResult.ABORTED;
             }
-            switch (download) {
-                case DownloadOutcome.TooLarge _ -> persistOutcome(ticket.id(), item,
-                        AttachmentOutcome.skipped("Attachment exceeds the 50 MB archival limit", nowMicros()));
-                case DownloadOutcome.TimedOut _ -> persistOutcome(ticket.id(), item,
-                        AttachmentOutcome.failed("Attachment download timed out", nowMicros()));
+            return switch (download) {
+                case DownloadOutcome.TooLarge _ -> persistOutcomeResult(ticket.id(), item,
+                        AttachmentOutcome.skipped("Attachment exceeds the 50 MB archival limit", nowMicros()),
+                        activeLease);
+                case DownloadOutcome.TimedOut _ -> persistOutcomeResult(ticket.id(), item,
+                        AttachmentOutcome.failed("Attachment download timed out", nowMicros()), activeLease);
                 case DownloadOutcome.Failed(var reason) -> {
                     log.warn("Attachment download failed guildId={} ticketNumber={} attachmentId={}: {}",
                             ticket.guildId(), ticket.ticketNumber(), meta.id(), reason);
-                    persistOutcome(ticket.id(), item,
-                            AttachmentOutcome.failed("Attachment download failed", nowMicros()));
+                    yield persistOutcomeResult(ticket.id(), item,
+                            AttachmentOutcome.failed("Attachment download failed", nowMicros()), activeLease);
                 }
                 case DownloadOutcome.Downloaded(long exactBytes) -> {
                     if (Thread.currentThread().isInterrupted() || !keepAlive.getAsBoolean()) {
-                        return ArchiveResult.ABORTED;
+                        yield ArchiveResult.ABORTED;
                     }
                     Instant beforeUpload = clock.instant();
                     Duration uploadBudget = Duration.between(beforeUpload, effectiveDeadline);
@@ -348,8 +360,8 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                         String reason = !beforeUpload.isBefore(ticketDeadline)
                                 ? "Attachment archival time budget exceeded"
                                 : "Attachment upload timed out";
-                        persistOutcome(ticket.id(), item, AttachmentOutcome.failed(reason, nowMicros()));
-                        return ArchiveResult.COMPLETED;
+                        yield persistOutcomeResult(ticket.id(), item,
+                                AttachmentOutcome.failed(reason, nowMicros()), activeLease);
                     }
                     String objectKey = TicketAttachmentKeys.buildObjectKey(
                             ticket.guildId(), ticket.ticketNumber(), meta.id(), meta.fileName());
@@ -361,25 +373,31 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                     try {
                         storage.uploadFile(objectKey, tempFile, exactBytes, uploadContentType, uploadBudget);
                         uploaded = true;
+                    } catch (DataAccessException | TransactionException | PersistenceException dbFailure) {
+                        throw dbFailure;
                     } catch (RuntimeException uploadFailure) {
+                        if (Thread.currentThread().isInterrupted()) {
+                            yield ArchiveResult.ABORTED;
+                        }
                         log.warn("Attachment upload failed guildId={} ticketNumber={} attachmentId={}",
                                 ticket.guildId(), ticket.ticketNumber(), meta.id(), uploadFailure);
                     }
                     if (uploaded) {
-                        persistOutcome(ticket.id(), item,
-                                AttachmentOutcome.archived(exactBytes, objectKey, nowMicros()));
-                    } else {
-                        persistOutcome(ticket.id(), item,
-                                AttachmentOutcome.failed("Attachment upload failed", nowMicros()));
+                        yield persistOutcomeResult(ticket.id(), item,
+                                AttachmentOutcome.archived(exactBytes, objectKey, nowMicros()), activeLease);
                     }
+                    if (Thread.currentThread().isInterrupted()) {
+                        yield ArchiveResult.ABORTED;
+                    }
+                    yield persistOutcomeResult(ticket.id(), item,
+                            AttachmentOutcome.failed("Attachment upload failed", nowMicros()), activeLease);
                 }
-            }
-            return ArchiveResult.COMPLETED;
+            };
         } catch (IOException ioFailure) {
             log.warn("Failed creating temporary file for attachment guildId={} ticketNumber={} attachmentId={}",
                     ticket.guildId(), ticket.ticketNumber(), meta.id(), ioFailure);
-            persistOutcome(ticket.id(), item, AttachmentOutcome.failed("Attachment download failed", nowMicros()));
-            return ArchiveResult.COMPLETED;
+            return persistOutcomeResult(ticket.id(), item,
+                    AttachmentOutcome.failed("Attachment download failed", nowMicros()), activeLease);
         } finally {
             deleteTempFileQuietly(tempFile);
         }
@@ -463,14 +481,26 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
         }
     }
 
-    private void recordAllFailed(UUID ticketId, List<PendingAttachment> items, String reason) {
+    private ArchiveResult recordAllFailed(UUID ticketId, List<PendingAttachment> items,
+                                          String reason, Supplier<Instant> activeLease) {
         Instant recordedAt = nowMicros();
         for (PendingAttachment item : items) {
-            persistOutcome(ticketId, item, AttachmentOutcome.failed(reason, recordedAt));
+            if (!persistOutcome(ticketId, item, AttachmentOutcome.failed(reason, recordedAt), activeLease)) {
+                return ArchiveResult.ABORTED;
+            }
         }
+        return ArchiveResult.COMPLETED;
     }
 
-    private void persistOutcome(UUID ticketId, PendingAttachment item, AttachmentOutcome outcome) {
+    private ArchiveResult persistOutcomeResult(UUID ticketId, PendingAttachment item,
+                                               AttachmentOutcome outcome, Supplier<Instant> activeLease) {
+        return persistOutcome(ticketId, item, outcome, activeLease)
+                ? ArchiveResult.COMPLETED : ArchiveResult.ABORTED;
+    }
+
+    private boolean persistOutcome(UUID ticketId, PendingAttachment item,
+                                   AttachmentOutcome outcome, Supplier<Instant> activeLease) {
+        Instant expectedLease = Objects.requireNonNull(activeLease.get(), "activeLease");
         TranscriptSnapshot.Attachment meta = item.attachment();
         var record = new TicketAttachmentRecord(
                 ticketId,
@@ -485,7 +515,7 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                 outcome.failureReason(),
                 outcome.recordedAt()
         );
-        tx.executeWithoutResult(_ -> attachments.insertIfAbsent(record));
+        return Boolean.TRUE.equals(tx.execute(_ -> attachments.insertIfAbsentHoldingLease(record, expectedLease)));
     }
 
     private static List<PendingAttachment> collectUniqueAttachments(List<TranscriptSnapshot.Message> messages) {

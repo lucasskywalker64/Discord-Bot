@@ -60,7 +60,7 @@ public class TicketService {
         this.transcripts = transcripts;
         this.installationConfiguration = installationConfiguration;
         this.attachmentHook = attachmentHookProvider.getIfAvailable(
-                () -> (_, _, _, _) -> TicketCloseAttachmentHook.ArchiveResult.COMPLETED);
+                () -> (_, _, _, _, _) -> TicketCloseAttachmentHook.ArchiveResult.COMPLETED);
         this.readTransactions = new TransactionTemplate(transactionManager);
         this.readTransactions.setReadOnly(true);
         this.readTransactions.setTimeout(TRANSACTION_TIMEOUT_SECONDS);
@@ -1020,7 +1020,8 @@ public class TicketService {
 
         TicketCloseAttachmentHook.ArchiveResult archiveResult = TicketCloseAttachmentHook.ArchiveResult.COMPLETED;
         try {
-            archiveResult = attachmentHook.archiveBeforeDeletion(current, captured, captureGateway, keepAlive);
+            archiveResult = attachmentHook.archiveBeforeDeletion(
+                    current, captured, captureGateway, keepAlive, leaseRef::get);
         } catch (DataAccessException | TransactionException | PersistenceException failure) {
             log.warn("Attachment archival persistence failed during close guildId={} ticketNumber={}",
                     current.guildId(), current.ticketNumber(), failure);

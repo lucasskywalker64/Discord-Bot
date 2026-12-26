@@ -138,7 +138,7 @@ class TicketCloseUnitTest {
         when(configuredGuilds.contains(GUILD_ID)).thenReturn(true);
         ObjectProvider<TicketCloseAttachmentHook> attachmentHookProvider = mock(ObjectProvider.class);
         when(attachmentHookProvider.getIfAvailable(any()))
-                .thenReturn((_, _, _, _) -> TicketCloseAttachmentHook.ArchiveResult.COMPLETED);
+                .thenReturn((_, _, _, _, _) -> TicketCloseAttachmentHook.ArchiveResult.COMPLETED);
         PlatformTransactionManager txManager = new AbstractPlatformTransactionManager() {
             @Override
             protected Object doGetTransaction() {

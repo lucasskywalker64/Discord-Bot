@@ -216,11 +216,17 @@ class TicketAttachmentKeysAndStorageTest {
                 assertEquals(0, putRequests.get());
             }
 
-            // 2. isEnabledOrThrow propagates configuration read errors while isEnabled degrades to false.
+            // 2. isEnabledOrThrow and uploadFile propagate DB settings read errors while isEnabled degrades to false.
             try (var failingSettingsStorage = new S3AttachmentObjectStorage(() -> {
-                throw new IllegalStateException("postgres unreachable");
+                throw new org.springframework.dao.TransientDataAccessResourceException("postgres unreachable");
             })) {
-                assertThrows(IllegalStateException.class, failingSettingsStorage::isEnabledOrThrow);
+                Path tempFile = tempDir.resolve("db-fail.bin");
+                Files.writeString(tempFile, "abc");
+                assertThrows(org.springframework.dao.TransientDataAccessResourceException.class,
+                        failingSettingsStorage::isEnabledOrThrow);
+                assertThrows(org.springframework.dao.TransientDataAccessResourceException.class,
+                        () -> failingSettingsStorage.uploadFile(
+                                "guild-111/ticket-1/124-db-fail.bin", tempFile, 3L, "text/plain", Duration.ofSeconds(5)));
                 assertFalse(failingSettingsStorage.isEnabled());
             }
         } finally {

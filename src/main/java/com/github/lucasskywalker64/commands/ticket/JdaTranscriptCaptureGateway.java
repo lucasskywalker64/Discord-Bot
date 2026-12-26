@@ -215,7 +215,7 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
                         guildId, channelId, messageId, err);
                 return new AttachmentSourceLookup.Unavailable("Failed retrieving message attachments from Discord");
             } catch (RuntimeException failure) {
-                if (remainingBudgetMs.getAsLong() <= 0L) {
+                if (Thread.currentThread().isInterrupted() || remainingBudgetMs.getAsLong() <= 0L) {
                     return new AttachmentSourceLookup.Aborted();
                 }
                 log.warn("Failed retrieving message attachments guildId={} channelId={} messageId={}",

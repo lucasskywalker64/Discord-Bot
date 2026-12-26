@@ -3,11 +3,14 @@ package com.github.lucasskywalker64.guild.ticket.transcript;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService.StorageSettings;
 import jakarta.annotation.PreDestroy;
+import jakarta.persistence.PersistenceException;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.TransactionException;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
@@ -179,6 +182,8 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
         StorageSettings settings;
         try {
             settings = settingsSupplier.get();
+        } catch (DataAccessException | TransactionException | PersistenceException failure) {
+            throw failure;
         } catch (RuntimeException failure) {
             throw new StorageUnavailableException("Unable to read installation storage settings", failure);
         }

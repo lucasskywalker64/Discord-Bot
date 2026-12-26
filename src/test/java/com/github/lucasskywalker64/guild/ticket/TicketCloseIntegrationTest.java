@@ -84,7 +84,7 @@ class TicketCloseIntegrationTest {
     @Test
     void authorizedParticipantClosesWithoutDashboardAccountAndRetainsHistoricalAccessAfterPrimaryLinkSwitch() {
         var hookCalls = new AtomicInteger();
-        TicketCloseAttachmentHook failingHook = (_, _, _, _) -> {
+        TicketCloseAttachmentHook failingHook = (_, _, _, _, _) -> {
             hookCalls.incrementAndGet();
             throw new IllegalStateException("S3 unavailable");
         };

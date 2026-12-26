@@ -6,6 +6,7 @@ import org.springframework.stereotype.Repository;
 
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -71,6 +72,20 @@ public class TicketAttachmentRepository {
             ps.setTimestamp(11, Timestamp.from(record.recordedAt()));
         });
         return inserted == 1;
+    }
+
+    public boolean insertIfAbsentHoldingLease(TicketAttachmentRecord record, Instant expectedLease) {
+        List<Integer> locked = db.queryForList("""
+                SELECT 1
+                FROM ticket
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ?
+                FOR SHARE
+                """, Integer.class, record.ticketId(), Timestamp.from(expectedLease));
+        if (locked.isEmpty()) {
+            return false;
+        }
+        insertIfAbsent(record);
+        return true;
     }
 
     public Set<String> findRecordedAttachmentIds(UUID ticketId) {
