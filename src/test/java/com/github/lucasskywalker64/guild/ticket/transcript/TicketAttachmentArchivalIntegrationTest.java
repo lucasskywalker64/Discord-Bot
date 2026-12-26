@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.SpringApplication;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.testcontainers.junit.jupiter.Container;
@@ -443,6 +444,151 @@ class TicketAttachmentArchivalIntegrationTest {
         }
     }
 
+    @Test
+    void storageConfigDbOutageDuringArchivalReturnsStorageUnavailableWithoutRecordingSkippedOrDeletingChannel() {
+        var fakeStorage = new FakeAttachmentStorage();
+        fakeStorage.failEnabledCheck.set(new TransientDataAccessResourceException("PostgreSQL read timeout"));
+
+        try (var context = startApplication(fakeStorage)) {
+            seedGuildAndConfig(context);
+            var ticketService = context.getBean(TicketService.class);
+            var attachmentRepo = context.getBean(TicketAttachmentRepository.class);
+            var ticketRepo = context.getBean(TicketRepository.class);
+
+            var created = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    ticketService.createTicket(GUILD_A, OPENER, new FakeTicketGateway()));
+            String channelId = created.ticket().channelId();
+            assertNotNull(channelId);
+
+            var att = new TranscriptSnapshot.Attachment("200000000000000071", "important.png", "image/png", 10L);
+            var msg = new TranscriptSnapshot.Message(
+                    "300000000000000071", OPENER, "opener", null, false, clock.instant(), null,
+                    TranscriptSnapshot.ContentFormat.MARKDOWN, "proof",
+                    TranscriptSnapshot.Mentions.EMPTY, null, List.of(), List.of(att), null);
+            var captured = new CaptureOutcome.Captured("ticket-1", OWNER_A, BOT_ID, List.of(msg), Set.of(OPENER),
+                    Map.of(att.id(), _ -> new ByteArrayInputStream("0123456789".getBytes(StandardCharsets.UTF_8))));
+            var closeGateway = new FakeCloseGateway();
+            var actor = new TicketCloseActor(OPENER, false, false, Set.of(), true);
+
+            assertInstanceOf(TicketService.CloseOutcome.StorageUnavailable.class,
+                    ticketService.closeTicket(GUILD_A, channelId, "done", actor, closeGateway,
+                            (_, _, _, _) -> captured));
+            assertTrue(closeGateway.deletedChannels.isEmpty(), "Channel must not be deleted on Postgres outage");
+            assertTrue(attachmentRepo.findByTicketIdMap(created.ticket().id()).isEmpty(),
+                    "Must not record SKIPPED when storage config read failed");
+            TicketRecord closing = ticketRepo.findById(created.ticket().id()).orElseThrow();
+            assertEquals(TicketStatus.CLOSING, closing.status());
+            assertFalse(closing.closeAttachmentsAttempted());
+
+            // Once Postgres recovers, resuming archives the attachment and closes the ticket.
+            fakeStorage.failEnabledCheck.set(null);
+            clock.advance(Duration.ofSeconds(120));
+            TranscriptCaptureGateway resumeGateway = new TranscriptCaptureGateway() {
+                @Override
+                public CaptureOutcome capture(String guildId, String chId, int ticketNumber, @Nullable Instant cutoffAt) {
+                    throw new AssertionError("Transcript already retained");
+                }
+
+                @Override
+                public AttachmentSourceLookup fetchAttachmentSources(String guildId, String chId, Set<String> messageIds) {
+                    return new AttachmentSourceLookup.Found(Map.of(
+                            att.id(), _ -> new ByteArrayInputStream("0123456789".getBytes(StandardCharsets.UTF_8))));
+                }
+            };
+            var closed = assertInstanceOf(TicketService.CloseOutcome.Closed.class,
+                    ticketService.resumeClosingTicket(created.ticket().id(), closeGateway, resumeGateway));
+            assertEquals(TicketStatus.CLOSED, closed.ticket().status());
+            assertEquals(TicketAttachmentStatus.ARCHIVED,
+                    attachmentRepo.findByTicketIdMap(created.ticket().id()).get(att.id()).status());
+        }
+    }
+
+    @Test
+    void uploadPersistenceDbFailureDoesNotWriteFailedRowAndThreadInterruptAbortsCleanly() {
+        var fakeStorage = new FakeAttachmentStorage();
+        try (var context = startApplication(fakeStorage)) {
+            seedGuildAndConfig(context);
+            var ticketService = context.getBean(TicketService.class);
+            var attachmentRepo = context.getBean(TicketAttachmentRepository.class);
+            var transcriptService = context.getBean(TranscriptService.class);
+            var txManager = context.getBean(PlatformTransactionManager.class);
+
+            var ticketGateway = new FakeTicketGateway();
+            var created1 = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    ticketService.createTicket(GUILD_A, OPENER, ticketGateway));
+            var att1 = new TranscriptSnapshot.Attachment("200000000000000081", "evidence.png", "image/png", 6L);
+            var msg1 = new TranscriptSnapshot.Message(
+                    "300000000000000081", OPENER, "opener", null, false, clock.instant(), null,
+                    TranscriptSnapshot.ContentFormat.MARKDOWN, "",
+                    TranscriptSnapshot.Mentions.EMPTY, null, List.of(), List.of(att1), null);
+            var cap1 = new CaptureOutcome.Captured("ticket-1", OWNER_A, BOT_ID, List.of(msg1), Set.of(OPENER),
+                    Map.of(att1.id(), _ -> new ByteArrayInputStream("upload".getBytes(StandardCharsets.UTF_8))));
+
+            // 1. Transient DB failure while persisting ARCHIVED outcome propagates without falling back to FAILED.
+            TicketAttachmentRepository failingRepo = org.mockito.Mockito.spy(attachmentRepo);
+            org.mockito.Mockito.doThrow(new TransientDataAccessResourceException("DB write failed"))
+                    .when(failingRepo).insertIfAbsent(org.mockito.ArgumentMatchers.argThat(
+                            record -> record.status() == TicketAttachmentStatus.ARCHIVED));
+            var serviceWithFailingRepo = new TicketAttachmentService(
+                    failingRepo, transcriptService, fakeStorage, clock, txManager,
+                    TicketAttachmentService.DEFAULT_LIMITS);
+
+            org.junit.jupiter.api.Assertions.assertThrows(TransientDataAccessResourceException.class,
+                    () -> serviceWithFailingRepo.archiveBeforeDeletion(
+                            created1.ticket(), cap1, (_, _, _, _) -> cap1, () -> true));
+            assertTrue(attachmentRepo.findByTicketIdMap(created1.ticket().id()).isEmpty(),
+                    "DB write failure after successful upload must not record a FAILED fallback row");
+            org.mockito.Mockito.verify(failingRepo, org.mockito.Mockito.never()).insertIfAbsent(
+                    org.mockito.ArgumentMatchers.argThat(record -> record.status() == TicketAttachmentStatus.FAILED));
+
+            // 2. Interrupting the archiving thread during download aborts cleanly without recording FAILED.
+            var created2 = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    ticketService.createTicket(GUILD_A, OPENER, ticketGateway));
+            var attA = new TranscriptSnapshot.Attachment("200000000000000082", "first.bin", "application/octet-stream", 4L);
+            var attB = new TranscriptSnapshot.Attachment("200000000000000083", "second.bin", "application/octet-stream", 4L);
+            var msg2 = new TranscriptSnapshot.Message(
+                    "300000000000000082", OPENER, "opener", null, false, clock.instant(), null,
+                    TranscriptSnapshot.ContentFormat.MARKDOWN, "",
+                    TranscriptSnapshot.Mentions.EMPTY, null, List.of(), List.of(attA, attB), null);
+            var downloadStarted = new CountDownLatch(1);
+            var cap2 = new CaptureOutcome.Captured("ticket-2", OWNER_A, BOT_ID, List.of(msg2), Set.of(OPENER),
+                    Map.of(
+                            attA.id(), _ -> {
+                                downloadStarted.countDown();
+                                try {
+                                    new CountDownLatch(1).await(5, TimeUnit.SECONDS);
+                                } catch (InterruptedException _) {
+                                    Thread.currentThread().interrupt();
+                                }
+                                return new ByteArrayInputStream("late".getBytes(StandardCharsets.UTF_8));
+                            },
+                            attB.id(), _ -> new ByteArrayInputStream("next".getBytes(StandardCharsets.UTF_8))
+                    ));
+            var attachmentService = context.getBean(TicketAttachmentService.class);
+            var outcomeRef = new AtomicReference<com.github.lucasskywalker64.guild.ticket.TicketCloseAttachmentHook.ArchiveResult>();
+            var interruptedAfterReturn = new java.util.concurrent.atomic.AtomicBoolean();
+            Thread archiveThread = Thread.ofPlatform().start(() -> {
+                outcomeRef.set(attachmentService.archiveBeforeDeletion(
+                        created2.ticket(), cap2, (_, _, _, _) -> cap2, () -> true));
+                interruptedAfterReturn.set(Thread.currentThread().isInterrupted());
+            });
+            try {
+                assertTrue(downloadStarted.await(5, TimeUnit.SECONDS));
+                archiveThread.interrupt();
+                archiveThread.join(5000);
+                assertFalse(archiveThread.isAlive());
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(ex);
+            }
+            assertEquals(com.github.lucasskywalker64.guild.ticket.TicketCloseAttachmentHook.ArchiveResult.ABORTED,
+                    outcomeRef.get());
+            assertTrue(interruptedAfterReturn.get(), "Interrupt status must remain set after aborting");
+            assertTrue(attachmentRepo.findByTicketIdMap(created2.ticket().id()).isEmpty(),
+                    "Interrupted download must not persist FAILED rows for interrupted or remaining attachments");
+        }
+    }
+
     private ConfigurableApplicationContext startApplication(AttachmentObjectStorage storage) {
         var application = new SpringApplication(DiscordBotApplication.class);
         application.addInitializers(context -> {
@@ -486,6 +632,7 @@ class TicketAttachmentArchivalIntegrationTest {
 
     private static final class FakeAttachmentStorage implements AttachmentObjectStorage {
         volatile boolean enabled = true;
+        final AtomicReference<@Nullable RuntimeException> failEnabledCheck = new AtomicReference<>();
         final Map<String, byte[]> objects = new ConcurrentHashMap<>();
         final Map<String, Long> uploadedLengths = new ConcurrentHashMap<>();
         final Map<String, String> uploadedContentTypes = new ConcurrentHashMap<>();
@@ -494,6 +641,15 @@ class TicketAttachmentArchivalIntegrationTest {
 
         @Override
         public boolean isEnabled() {
+            return enabled;
+        }
+
+        @Override
+        public boolean isEnabledOrThrow() {
+            RuntimeException failure = failEnabledCheck.get();
+            if (failure != null) {
+                throw failure;
+            }
             return enabled;
         }
 

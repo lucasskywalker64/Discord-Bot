@@ -1021,6 +1021,11 @@ public class TicketService {
         TicketCloseAttachmentHook.ArchiveResult archiveResult = TicketCloseAttachmentHook.ArchiveResult.COMPLETED;
         try {
             archiveResult = attachmentHook.archiveBeforeDeletion(current, captured, captureGateway, keepAlive);
+        } catch (DataAccessException | TransactionException | PersistenceException failure) {
+            log.warn("Attachment archival persistence failed during close guildId={} ticketNumber={}",
+                    current.guildId(), current.ticketNumber(), failure);
+            clearCloseLeaseBestEffort(ticketId, leaseRef.get());
+            return new ClosePhaseStep.Failed(new CloseOutcome.StorageUnavailable());
         } catch (RuntimeException failure) {
             log.warn("Attachment archival hook failed during close guildId={} ticketNumber={}",
                     current.guildId(), current.ticketNumber(), failure);

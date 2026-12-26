@@ -51,6 +51,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -158,7 +159,15 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
     @Override
     public AttachmentSourceLookup fetchAttachmentSources(String guildId, String channelId,
                                                          Set<String> messageIds, BooleanSupplier keepAlive) {
+        return fetchAttachmentSources(guildId, channelId, messageIds, keepAlive, REQUEST_TIMEOUT::toMillis);
+    }
+
+    @Override
+    public AttachmentSourceLookup fetchAttachmentSources(String guildId, String channelId,
+                                                         Set<String> messageIds, BooleanSupplier keepAlive,
+                                                         LongSupplier remainingBudgetMs) {
         Objects.requireNonNull(keepAlive, "keepAlive");
+        Objects.requireNonNull(remainingBudgetMs, "remainingBudgetMs");
         if (!guild.getId().equals(guildId)) {
             return new AttachmentSourceLookup.Unavailable("Guild mismatch during attachment lookup");
         }
@@ -172,7 +181,7 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
                     : new AttachmentSourceLookup.Unavailable("Ticket channel is unavailable");
         }
         Map<String, AttachmentDownloader> sources = new LinkedHashMap<>();
-        long timeoutMs = REQUEST_TIMEOUT.toMillis();
+        long maxTimeoutMs = REQUEST_TIMEOUT.toMillis();
         for (String messageId : messageIds) {
             if (!keepAlive.getAsBoolean()) {
                 return new AttachmentSourceLookup.Aborted();
@@ -180,6 +189,11 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
             if (!TranscriptUrls.isValidDiscordId(messageId)) {
                 continue;
             }
+            long remainingMs = remainingBudgetMs.getAsLong();
+            if (remainingMs <= 0L) {
+                return new AttachmentSourceLookup.Aborted();
+            }
+            long timeoutMs = Math.min(maxTimeoutMs, remainingMs);
             try {
                 Message msg = channel.retrieveMessageById(messageId)
                         .timeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -201,6 +215,9 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
                         guildId, channelId, messageId, err);
                 return new AttachmentSourceLookup.Unavailable("Failed retrieving message attachments from Discord");
             } catch (RuntimeException failure) {
+                if (remainingBudgetMs.getAsLong() <= 0L) {
+                    return new AttachmentSourceLookup.Aborted();
+                }
                 log.warn("Failed retrieving message attachments guildId={} channelId={} messageId={}",
                         guildId, channelId, messageId, failure);
                 return new AttachmentSourceLookup.Unavailable("Failed retrieving message attachments from Discord");

@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 public interface TranscriptCaptureGateway {
 
@@ -32,6 +33,12 @@ public interface TranscriptCaptureGateway {
     default AttachmentSourceLookup fetchAttachmentSources(String guildId, String channelId,
                                                           Set<String> messageIds, BooleanSupplier keepAlive) {
         return fetchAttachmentSources(guildId, channelId, messageIds);
+    }
+
+    default AttachmentSourceLookup fetchAttachmentSources(String guildId, String channelId,
+                                                          Set<String> messageIds, BooleanSupplier keepAlive,
+                                                          LongSupplier remainingBudgetMs) {
+        return fetchAttachmentSources(guildId, channelId, messageIds, keepAlive);
     }
 
     @FunctionalInterface

@@ -9,6 +9,10 @@ public interface AttachmentObjectStorage {
 
     boolean isEnabled();
 
+    default boolean isEnabledOrThrow() {
+        return isEnabled();
+    }
+
     @Nullable String configuredEndpointOrigin();
 
     default void uploadFile(String objectKey, Path file, long contentLength, String contentType) {

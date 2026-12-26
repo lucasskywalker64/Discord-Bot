@@ -118,12 +118,14 @@ class TicketAttachmentKeysAndStorageTest {
             assertArrayEquals(payload, response.body());
             assertTrue(lastGetQuery.get().contains("X-Amz-Signature="));
 
-            // Disabling storage at runtime takes effect immediately.
+            // Disabling storage at runtime retires cached clients and takes effect immediately.
+            assertTrue(storage.hasCachedClients());
             settings.set(new StorageSettings(false, endpoint, "bucket-a", "auto", "access-key", "secret-key"));
-            assertFalse(storage.isEnabled());
-            assertNull(storage.configuredEndpointOrigin());
             assertThrows(AttachmentObjectStorage.StorageUnavailableException.class,
                     () -> storage.presignDownload(key, "hello.bin", Duration.ofMinutes(5)));
+            assertFalse(storage.hasCachedClients());
+            assertFalse(storage.isEnabled());
+            assertNull(storage.configuredEndpointOrigin());
         } finally {
             server.stop(0);
         }
@@ -176,6 +178,51 @@ class TicketAttachmentKeysAndStorageTest {
             releaseUpload.countDown();
             uploadFuture.get(5, TimeUnit.SECONDS);
             assertArrayEquals(payload, objects.get("/bucket-a/" + key));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void uploadBudgetAccountsForClientAcquisitionTimeAndIsEnabledOrThrowPropagatesErrors(@TempDir Path tempDir)
+            throws Exception {
+        var putRequests = new java.util.concurrent.atomic.AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/bucket-a/", exchange -> {
+            try (exchange) {
+                putRequests.incrementAndGet();
+                exchange.sendResponseHeaders(200, -1);
+            }
+        });
+        server.start();
+        String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+        var configured = new StorageSettings(true, endpoint, "bucket-a", "auto", "access-1", "secret-1");
+
+        try {
+            // 1. Sub-budget acquisition delay exhausts the upload budget before calling S3.
+            try (var slowAcquisitionStorage = new S3AttachmentObjectStorage(() -> {
+                long waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5);
+                while (System.nanoTime() < waitUntil) {
+                    Thread.onSpinWait();
+                }
+                return configured;
+            })) {
+                Path tempFile = tempDir.resolve("budget.bin");
+                Files.writeString(tempFile, "abc");
+                var ex = assertThrows(AttachmentObjectStorage.StorageUnavailableException.class,
+                        () -> slowAcquisitionStorage.uploadFile(
+                                "guild-111/ticket-1/123-budget.bin", tempFile, 3L, "text/plain", Duration.ofMillis(2)));
+                assertTrue(ex.getMessage().contains("budget"));
+                assertEquals(0, putRequests.get());
+            }
+
+            // 2. isEnabledOrThrow propagates configuration read errors while isEnabled degrades to false.
+            try (var failingSettingsStorage = new S3AttachmentObjectStorage(() -> {
+                throw new IllegalStateException("postgres unreachable");
+            })) {
+                assertThrows(IllegalStateException.class, failingSettingsStorage::isEnabledOrThrow);
+                assertFalse(failingSettingsStorage.isEnabled());
+            }
         } finally {
             server.stop(0);
         }

@@ -350,6 +350,18 @@ class JdaTranscriptCaptureGatewayTest {
         when(channel.retrieveMessageById("4004")).thenReturn(errorAction);
         assertInstanceOf(AttachmentSourceLookup.Unavailable.class,
                 gateway.fetchAttachmentSources(GUILD_ID, CHANNEL_ID, Set.of("4004")));
+
+        // Remaining ticket budget caps per-message timeout and aborts when exhausted.
+        RestAction<Message> cappedAction = mockRestAction(msg);
+        when(channel.retrieveMessageById("4005")).thenReturn(cappedAction);
+        var capped = assertInstanceOf(AttachmentSourceLookup.Found.class,
+                gateway.fetchAttachmentSources(GUILD_ID, CHANNEL_ID, Set.of("4005"), () -> true, () -> 4200L));
+        assertEquals(Set.of("5001"), capped.sources().keySet());
+        org.mockito.Mockito.verify(cappedAction).timeout(4200L, java.util.concurrent.TimeUnit.MILLISECONDS);
+
+        assertInstanceOf(AttachmentSourceLookup.Aborted.class,
+                gateway.fetchAttachmentSources(GUILD_ID, CHANNEL_ID, Set.of("4006"), () -> true, () -> 0L));
+        org.mockito.Mockito.verify(channel, org.mockito.Mockito.never()).retrieveMessageById("4006");
     }
 
     private static Guild mockGuild() {

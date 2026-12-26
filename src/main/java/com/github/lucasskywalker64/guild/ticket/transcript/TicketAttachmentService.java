@@ -125,11 +125,11 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
             return ArchiveResult.COMPLETED;
         }
 
-        if (!keepAlive.getAsBoolean()) {
+        if (Thread.currentThread().isInterrupted() || !keepAlive.getAsBoolean()) {
             return ArchiveResult.ABORTED;
         }
 
-        if (!storage.isEnabled()) {
+        if (!storage.isEnabledOrThrow()) {
             Instant recordedAt = nowMicros();
             for (PendingAttachment item : pending) {
                 persistOutcome(ticket.id(), item,
@@ -168,7 +168,8 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
             AttachmentSourceLookup lookup;
             try {
                 lookup = captureGateway.fetchAttachmentSources(
-                        ticket.guildId(), ticket.channelId(), neededMessageIds, lookupKeepAlive);
+                        ticket.guildId(), ticket.channelId(), neededMessageIds, lookupKeepAlive,
+                        () -> Duration.between(clock.instant(), ticketDeadline).toMillis());
             } catch (RuntimeException failure) {
                 log.warn("Failed re-fetching attachment sources guildId={} ticketNumber={}",
                         ticket.guildId(), ticket.ticketNumber(), failure);
@@ -194,7 +195,7 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
         }
 
         for (PendingAttachment item : pending) {
-            if (!keepAlive.getAsBoolean()) {
+            if (Thread.currentThread().isInterrupted() || !keepAlive.getAsBoolean()) {
                 return ArchiveResult.ABORTED;
             }
             if (archiveOne(ticket, item, sources.get(item.attachment().id()), ticketDeadline, keepAlive)
@@ -323,6 +324,9 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
         try {
             tempFile = Files.createTempFile("ticket-attachment-", ".tmp");
             DownloadOutcome download = downloadToTempFile(downloader, tempFile, downloadBudget);
+            if (Thread.currentThread().isInterrupted()) {
+                return ArchiveResult.ABORTED;
+            }
             switch (download) {
                 case DownloadOutcome.TooLarge _ -> persistOutcome(ticket.id(), item,
                         AttachmentOutcome.skipped("Attachment exceeds the 50 MB archival limit", nowMicros()));
@@ -335,7 +339,7 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                             AttachmentOutcome.failed("Attachment download failed", nowMicros()));
                 }
                 case DownloadOutcome.Downloaded(long exactBytes) -> {
-                    if (!keepAlive.getAsBoolean()) {
+                    if (Thread.currentThread().isInterrupted() || !keepAlive.getAsBoolean()) {
                         return ArchiveResult.ABORTED;
                     }
                     Instant beforeUpload = clock.instant();
@@ -353,13 +357,18 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                     if (uploadContentType == null) {
                         uploadContentType = DEFAULT_UPLOAD_CONTENT_TYPE;
                     }
+                    boolean uploaded = false;
                     try {
                         storage.uploadFile(objectKey, tempFile, exactBytes, uploadContentType, uploadBudget);
-                        persistOutcome(ticket.id(), item,
-                                AttachmentOutcome.archived(exactBytes, objectKey, nowMicros()));
+                        uploaded = true;
                     } catch (RuntimeException uploadFailure) {
                         log.warn("Attachment upload failed guildId={} ticketNumber={} attachmentId={}",
                                 ticket.guildId(), ticket.ticketNumber(), meta.id(), uploadFailure);
+                    }
+                    if (uploaded) {
+                        persistOutcome(ticket.id(), item,
+                                AttachmentOutcome.archived(exactBytes, objectKey, nowMicros()));
+                    } else {
                         persistOutcome(ticket.id(), item,
                                 AttachmentOutcome.failed("Attachment upload failed", nowMicros()));
                     }

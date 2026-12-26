@@ -27,6 +27,7 @@ import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 @Component
@@ -34,7 +35,6 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
 
     private static final Logger log = LoggerFactory.getLogger(S3AttachmentObjectStorage.class);
     private static final Duration DEFAULT_UPLOAD_TIMEOUT = Duration.ofSeconds(30);
-    private static final Duration MIN_UPLOAD_TIMEOUT = Duration.ofMillis(100);
     private static final String DEFAULT_CONTENT_TYPE = "application/octet-stream";
 
     private final Supplier<StorageSettings> settingsSupplier;
@@ -53,7 +53,7 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
     @Override
     public boolean isEnabled() {
         try {
-            return settingsSupplier.get().isConfigured();
+            return isEnabledOrThrow();
         } catch (RuntimeException failure) {
             log.warn("Failed reading installation storage configuration", failure);
             return false;
@@ -61,10 +61,21 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
     }
 
     @Override
+    public boolean isEnabledOrThrow() {
+        StorageSettings settings = settingsSupplier.get();
+        if (!settings.isConfigured()) {
+            close();
+            return false;
+        }
+        return true;
+    }
+
+    @Override
     public @Nullable String configuredEndpointOrigin() {
         try {
             StorageSettings settings = settingsSupplier.get();
             if (!settings.isConfigured()) {
+                close();
                 return null;
             }
             URI uri = URI.create(settings.endpoint());
@@ -89,12 +100,21 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
         if (contentLength < 0) {
             throw new IllegalArgumentException("contentLength must be >= 0");
         }
-        Duration effectiveTimeout = timeout.compareTo(MIN_UPLOAD_TIMEOUT) < 0 ? MIN_UPLOAD_TIMEOUT : timeout;
+        long timeoutNanos = timeout.toNanos();
+        if (timeoutNanos <= 0L) {
+            throw new StorageUnavailableException("Attachment upload time budget exceeded");
+        }
+        long deadlineNanos = System.nanoTime() + timeoutNanos;
         String effectiveContentType = (contentType == null || contentType.isBlank())
                 ? DEFAULT_CONTENT_TYPE
                 : contentType.strip();
         CachedClients active = acquireActiveClients();
         try {
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            if (remainingMs < 1L) {
+                throw new StorageUnavailableException("Attachment upload time budget exceeded");
+            }
+            Duration effectiveTimeout = Duration.ofMillis(remainingMs);
             PutObjectRequest request = PutObjectRequest.builder()
                     .bucket(active.settings().bucket())
                     .key(objectKey)
@@ -103,6 +123,8 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
                     .overrideConfiguration(config -> config.apiCallTimeout(effectiveTimeout))
                     .build();
             active.client().putObject(request, RequestBody.fromFile(file));
+        } catch (StorageUnavailableException failure) {
+            throw failure;
         } catch (RuntimeException failure) {
             throw new StorageUnavailableException("Failed uploading attachment to object storage", failure);
         } finally {
@@ -147,6 +169,12 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
         }
     }
 
+    boolean hasCachedClients() {
+        synchronized (clientLock) {
+            return cached != null;
+        }
+    }
+
     private CachedClients acquireActiveClients() {
         StorageSettings settings;
         try {
@@ -155,6 +183,7 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
             throw new StorageUnavailableException("Unable to read installation storage settings", failure);
         }
         if (!settings.isConfigured()) {
+            close();
             throw new StorageUnavailableException("Attachment storage is disabled");
         }
         CachedClients stale = null;
