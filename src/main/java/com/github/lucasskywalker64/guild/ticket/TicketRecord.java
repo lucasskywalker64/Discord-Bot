@@ -26,6 +26,7 @@ public record TicketRecord(
         @Nullable TicketStatus closePriorStatus,
         @Nullable Instant closeCutoffAt,
         boolean closeTranscriptRetained,
+        boolean closeAttachmentsAttempted,
         boolean closeLogAttempted,
         boolean closeDmAttempted,
         @Nullable Instant closeChannelDeletedAt

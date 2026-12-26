@@ -1,6 +1,7 @@
 package com.github.lucasskywalker64.transcript;
 
 import com.github.lucasskywalker64.dashboard.DashboardTokens;
+import com.github.lucasskywalker64.guild.ticket.transcript.AttachmentObjectStorage;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptUrls;
 import com.github.lucasskywalker64.installation.OAuthCallbackUrls;
 import jakarta.servlet.http.HttpServletRequest;
@@ -37,11 +38,17 @@ class TranscriptWeb {
     static final String SESSION_COOKIE = "DISCORD_BOT_TRANSCRIPT";
     static final String OAUTH_COOKIE = "DISCORD_BOT_TRANSCRIPT_OAUTH";
     static final String CSRF_COOKIE = "DISCORD_BOT_TRANSCRIPT_CSRF";
-    private static final String CSP_DIRECTIVES =
-            "default-src 'self'; script-src 'self'; style-src 'self'; "
-                    + "img-src 'self' https:; media-src 'self' https:; "
-                    + "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; "
-                    + "form-action 'self' https://discord.com";
+
+    static String buildContentSecurityPolicy(AttachmentObjectStorage storage) {
+        String origin = storage.configuredEndpointOrigin();
+        String mediaSources = (origin != null && origin.startsWith("http://"))
+                ? "'self' https: " + origin
+                : "'self' https:";
+        return "default-src 'self'; script-src 'self'; style-src 'self'; "
+                + "img-src " + mediaSources + "; media-src " + mediaSources
+                + "; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; "
+                + "form-action 'self' https://discord.com";
+    }
 
     @Bean
     TranscriptCsrfTokens transcriptCsrfTokens() {
@@ -55,7 +62,7 @@ class TranscriptWeb {
     @Bean
     @Order(3)
     SecurityFilterChain transcripts(HttpSecurity http, TranscriptReaderSessions sessions,
-                                    TranscriptCsrfTokens csrfTokens) {
+                                    TranscriptCsrfTokens csrfTokens, AttachmentObjectStorage storage) {
         return http.securityMatcher(TranscriptUrls.BASE_PATH, TranscriptUrls.BASE_PATH + "/**")
                 .sessionManagement(AbstractHttpConfigurer::disable)
                 .securityContext(context -> context.securityContextRepository(new RequestAttributeSecurityContextRepository()))
@@ -74,14 +81,16 @@ class TranscriptWeb {
                         .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
                 .headers(headers -> headers
                         .referrerPolicy(policy -> policy.policy(ReferrerPolicy.NO_REFERRER))
-                        .contentSecurityPolicy(csp -> csp.policyDirectives(CSP_DIRECTIVES)))
+                        .addHeaderWriter((_, response) ->
+                                response.setHeader("Content-Security-Policy", buildContentSecurityPolicy(storage))))
                 .authorizeHttpRequests(requests -> requests
                         .requestMatchers(HttpMethod.GET,
                                 TranscriptUrls.ASSETS_PREFIX + "**",
                                 TranscriptUrls.SIGN_IN_PATH,
                                 OAuthCallbackUrls.TRANSCRIPT_DISCORD_PATH,
                                 TranscriptUrls.BASE_PATH + "/guilds/{guildId}/tickets/{ticketNumber}",
-                                TranscriptUrls.BASE_PATH + "/guilds/{guildId}/tickets/{ticketNumber}/attachments")
+                                TranscriptUrls.BASE_PATH + "/guilds/{guildId}/tickets/{ticketNumber}/attachments",
+                                TranscriptUrls.BASE_PATH + "/guilds/{guildId}/tickets/{ticketNumber}/attachments/{attachmentId}")
                         .permitAll()
                         .requestMatchers(HttpMethod.POST,
                                 TranscriptUrls.AUTH_START_PATH,

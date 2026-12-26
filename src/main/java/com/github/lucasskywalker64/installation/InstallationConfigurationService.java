@@ -186,6 +186,19 @@ public class InstallationConfigurationService {
                 saved.twitchOauthRevision);
     }
 
+    @Transactional(readOnly = true, timeout = 5)
+    public StorageSettings storageSettings() {
+        var saved = configurations.findById(1).orElseThrow();
+        return new StorageSettings(
+                saved.storageEnabled,
+                saved.storageEndpoint,
+                saved.storageBucket,
+                present(saved.storageRegion) ? saved.storageRegion.strip() : "auto",
+                saved.storageAccessKey,
+                saved.storageSecretKey
+        );
+    }
+
     public boolean recordTwitchOAuthVerification(long revision, Instant verifiedAt) {
         var saved = configurations.lock();
         if (!saved.twitchEnabled || saved.twitchOauthRevision != revision) {
@@ -208,6 +221,19 @@ public class InstallationConfigurationService {
         @Override
         public String toString() {
             return "TwitchOAuthSettings[enabled=" + enabled + ", revision=" + revision + "]";
+        }
+    }
+
+    public record StorageSettings(boolean enabled, String endpoint, String bucket, String region,
+                                  @JsonIgnore String accessKey, @JsonIgnore String secretKey) {
+        public boolean isConfigured() {
+            return enabled && present(endpoint) && present(bucket) && present(accessKey) && present(secretKey);
+        }
+
+        @Override
+        public String toString() {
+            return "StorageSettings[enabled=" + enabled + ", endpoint=" + endpoint
+                    + ", bucket=" + bucket + ", region=" + region + "]";
         }
     }
 

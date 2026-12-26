@@ -79,13 +79,17 @@ public class TranscriptRepository {
     }
 
     public boolean isAuthorizedReader(String guildId, int ticketNumber, String discordUserId) {
-        return !db.queryForList("""
-                SELECT 1
+        return findAuthorizedTicketId(guildId, ticketNumber, discordUserId).isPresent();
+    }
+
+    public Optional<UUID> findAuthorizedTicketId(String guildId, int ticketNumber, String discordUserId) {
+        return db.queryForList("""
+                SELECT t.id
                 FROM ticket t
                 JOIN ticket_transcript tt ON tt.ticket_id = t.id
                 JOIN ticket_transcript_reader r ON r.ticket_id = t.id
                 WHERE t.guild_id = ? AND t.ticket_number = ? AND r.user_id = ?
-                """, Integer.class, guildId, ticketNumber, discordUserId).isEmpty();
+                """, UUID.class, guildId, ticketNumber, discordUserId).stream().findFirst();
     }
 
     public record StoredTranscript(

@@ -67,11 +67,11 @@ class TicketCloseUnitTest {
         var openTicket = new TicketRecord(
                 ticketId, GUILD_ID, 1, OPENER_ID, CHANNEL_ID, TicketStatus.OPEN,
                 UUID.randomUUID(), null, start, null, start, start, null, null,
-                null, null, null, null, false, false, false, null);
+                null, null, null, null, false, false, false, false, null);
         var closingTicket = new TicketRecord(
                 ticketId, GUILD_ID, 1, OPENER_ID, CHANNEL_ID, TicketStatus.CLOSING,
                 openTicket.correlationId(), leaseUntil, start, null, start, start, null, null,
-                OPENER_ID, "Done", TicketStatus.OPEN, start, false, false, false, null);
+                OPENER_ID, "Done", TicketStatus.OPEN, start, false, false, false, false, null);
 
         when(tickets.findActiveConfigurationForShare(GUILD_ID)).thenReturn(Optional.of(config));
         when(tickets.findByGuildAndChannelForUpdate(GUILD_ID, CHANNEL_ID)).thenReturn(Optional.of(openTicket));
@@ -107,11 +107,11 @@ class TicketCloseUnitTest {
         var openTicket = new TicketRecord(
                 ticketId, GUILD_ID, 1, OPENER_ID, CHANNEL_ID, TicketStatus.OPEN,
                 UUID.randomUUID(), null, start, null, start, start, null, null,
-                null, null, null, null, false, false, false, null);
+                null, null, null, null, false, false, false, false, null);
         var closingTicket = new TicketRecord(
                 ticketId, GUILD_ID, 1, OPENER_ID, CHANNEL_ID, TicketStatus.CLOSING,
                 openTicket.correlationId(), leaseUntil, start, null, start, start, null, null,
-                OPENER_ID, "Done", TicketStatus.OPEN, start, false, false, false, null);
+                OPENER_ID, "Done", TicketStatus.OPEN, start, false, false, false, false, null);
 
         when(tickets.findActiveConfigurationForShare(GUILD_ID)).thenReturn(Optional.of(config));
         when(tickets.findByGuildAndChannelForUpdate(GUILD_ID, CHANNEL_ID)).thenReturn(Optional.of(openTicket));
@@ -137,7 +137,8 @@ class TicketCloseUnitTest {
         var configuredGuilds = mock(ConfiguredGuilds.class);
         when(configuredGuilds.contains(GUILD_ID)).thenReturn(true);
         ObjectProvider<TicketCloseAttachmentHook> attachmentHookProvider = mock(ObjectProvider.class);
-        when(attachmentHookProvider.getIfAvailable(any())).thenReturn((_, _) -> {});
+        when(attachmentHookProvider.getIfAvailable(any()))
+                .thenReturn((_, _, _, _, _) -> TicketCloseAttachmentHook.ArchiveResult.COMPLETED);
         PlatformTransactionManager txManager = new AbstractPlatformTransactionManager() {
             @Override
             protected Object doGetTransaction() {

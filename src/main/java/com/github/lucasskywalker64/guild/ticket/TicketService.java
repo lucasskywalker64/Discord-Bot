@@ -59,7 +59,8 @@ public class TicketService {
         this.configuredGuilds = configuredGuilds;
         this.transcripts = transcripts;
         this.installationConfiguration = installationConfiguration;
-        this.attachmentHook = attachmentHookProvider.getIfAvailable(() -> (_, _) -> {});
+        this.attachmentHook = attachmentHookProvider.getIfAvailable(
+                () -> (_, _, _, _, _) -> TicketCloseAttachmentHook.ArchiveResult.COMPLETED);
         this.readTransactions = new TransactionTemplate(transactionManager);
         this.readTransactions.setReadOnly(true);
         this.readTransactions.setTimeout(TRANSACTION_TIMEOUT_SECONDS);
@@ -760,8 +761,8 @@ public class TicketService {
                     existing.createdAt(), existing.firstReplyDeadlineAt(), existing.openedAt(), existing.closedAt(),
                     existing.claimerId(), existing.claimedAt(),
                     existing.closerId(), existing.closeReason(), existing.closePriorStatus(),
-                    existing.closeCutoffAt(), existing.closeTranscriptRetained(), existing.closeLogAttempted(),
-                    existing.closeDmAttempted(), existing.closeChannelDeletedAt());
+                    existing.closeCutoffAt(), existing.closeTranscriptRetained(), existing.closeAttachmentsAttempted(),
+                    existing.closeLogAttempted(), existing.closeDmAttempted(), existing.closeChannelDeletedAt());
             return new ReservationStep.Acquired(renewed, config, true);
         }
 
@@ -954,6 +955,7 @@ public class TicketService {
                                       TicketCloseGateway closeGateway, TranscriptCaptureGateway captureGateway) {
         TicketRecord current = ticket;
         Instant leaseUntil = initialLeaseUntil;
+        TranscriptCaptureGateway.CaptureOutcome.@Nullable Captured captured = null;
 
         if (!current.closeTranscriptRetained()) {
             var capturePhase = captureAndRetainTranscript(current, config, leaseUntil, closeGateway, captureGateway);
@@ -963,6 +965,15 @@ public class TicketService {
             var retained = (CapturePhaseStep.Retained) capturePhase;
             current = retained.ticket();
             leaseUntil = retained.leaseUntil();
+            captured = retained.captured();
+        }
+
+        if (!current.closeAttachmentsAttempted()) {
+            var attachmentPhase = archiveAttachmentsBeforeDeletion(current, leaseUntil, captured, captureGateway);
+            if (attachmentPhase instanceof ClosePhaseStep.Failed(var outcome)) {
+                return outcome;
+            }
+            leaseUntil = ((ClosePhaseStep.Completed) attachmentPhase).leaseUntil();
         }
 
         TicketRecord activeTicket = current;
@@ -973,40 +984,94 @@ public class TicketService {
             var logStep = attemptCloseNotice(activeTicket, leaseUntil,
                     () -> sendCloseLogBestEffort(config.logChannelId(), activeTicket, transcriptUrl, false, closeGateway),
                     tickets::claimCloseLogAttempt);
-            if (logStep instanceof NoticePhaseStep.Failed(var outcome)) {
+            if (logStep instanceof ClosePhaseStep.Failed(var outcome)) {
                 return outcome;
             }
-            leaseUntil = ((NoticePhaseStep.Completed) logStep).leaseUntil();
+            leaseUntil = ((ClosePhaseStep.Completed) logStep).leaseUntil();
         }
 
         if (!activeTicket.closeDmAttempted()) {
             var dmStep = attemptCloseNotice(activeTicket, leaseUntil,
                     () -> sendOpenerDmBestEffort(activeTicket, transcriptUrl, false, closeGateway),
                     tickets::claimCloseDmAttempt);
-            if (dmStep instanceof NoticePhaseStep.Failed(var outcome)) {
+            if (dmStep instanceof ClosePhaseStep.Failed(var outcome)) {
                 return outcome;
             }
-            leaseUntil = ((NoticePhaseStep.Completed) dmStep).leaseUntil();
+            leaseUntil = ((ClosePhaseStep.Completed) dmStep).leaseUntil();
         }
 
         return deleteAndFinalizeChannel(activeTicket, leaseUntil, closeGateway);
     }
 
-    private CapturePhaseStep captureAndRetainTranscript(TicketRecord current, TicketConfiguration config,
-                                                        Instant leaseUntil, TicketCloseGateway closeGateway,
-                                                        TranscriptCaptureGateway captureGateway) {
+    private ClosePhaseStep archiveAttachmentsBeforeDeletion(
+            TicketRecord current,
+            Instant initialLeaseUntil,
+            TranscriptCaptureGateway.CaptureOutcome.@Nullable Captured captured,
+            TranscriptCaptureGateway captureGateway) {
+        if (!configuredGuilds.contains(current.guildId())) {
+            return new ClosePhaseStep.Failed(new CloseOutcome.NotConfigured());
+        }
         UUID ticketId = current.id();
-        String channelId = current.channelId();
-        var leaseRef = new AtomicReference<>(leaseUntil);
+        var leaseRef = new AtomicReference<>(initialLeaseUntil);
         var renewalStorageFailed = new AtomicBoolean(false);
-        BooleanSupplier keepAlive = () -> {
-            Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
-            Instant held = leaseRef.get();
-            if (held.isAfter(now.plus(TicketConstants.CLOSE_LEASE_RENEW_THRESHOLD))) {
-                return true;
+        BooleanSupplier keepAlive = createCloseLeaseKeepAlive(
+                ticketId, current.guildId(), leaseRef, renewalStorageFailed,
+                TicketConstants.CLOSE_ATTACHMENT_LEASE_RENEW_THRESHOLD);
+
+        TicketCloseAttachmentHook.ArchiveResult archiveResult = TicketCloseAttachmentHook.ArchiveResult.COMPLETED;
+        try {
+            archiveResult = attachmentHook.archiveBeforeDeletion(
+                    current, captured, captureGateway, keepAlive, leaseRef::get);
+        } catch (DataAccessException | TransactionException | PersistenceException failure) {
+            log.warn("Attachment archival persistence failed during close guildId={} ticketNumber={}",
+                    current.guildId(), current.ticketNumber(), failure);
+            clearCloseLeaseBestEffort(ticketId, leaseRef.get());
+            return new ClosePhaseStep.Failed(new CloseOutcome.StorageUnavailable());
+        } catch (RuntimeException failure) {
+            log.warn("Attachment archival hook failed during close guildId={} ticketNumber={}",
+                    current.guildId(), current.ticketNumber(), failure);
+        }
+
+        Instant heldLease = leaseRef.get();
+        if (archiveResult == TicketCloseAttachmentHook.ArchiveResult.ABORTED) {
+            if (renewalStorageFailed.get()) {
+                clearCloseLeaseBestEffort(ticketId, heldLease);
+                return new ClosePhaseStep.Failed(new CloseOutcome.StorageUnavailable());
             }
             if (!configuredGuilds.contains(current.guildId())) {
+                return new ClosePhaseStep.Failed(new CloseOutcome.NotConfigured());
+            }
+            return new ClosePhaseStep.Failed(new CloseOutcome.InProgress());
+        }
+
+        if (!configuredGuilds.contains(current.guildId())) {
+            return new ClosePhaseStep.Failed(new CloseOutcome.NotConfigured());
+        }
+        Instant nextLease = nextLeaseInstant(heldLease);
+        LeaseUpdateStep marked = updateLeaseStep(ticketId,
+                () -> tickets.markCloseAttachmentsAttempted(ticketId, heldLease, nextLease));
+        if (marked == LeaseUpdateStep.LOST) {
+            return new ClosePhaseStep.Failed(new CloseOutcome.InProgress());
+        }
+        if (marked == LeaseUpdateStep.STORAGE_ERROR) {
+            clearCloseLeaseBestEffort(ticketId, heldLease);
+            return new ClosePhaseStep.Failed(new CloseOutcome.StorageUnavailable());
+        }
+        return new ClosePhaseStep.Completed(nextLease);
+    }
+
+    private BooleanSupplier createCloseLeaseKeepAlive(UUID ticketId, String guildId,
+                                                      AtomicReference<Instant> leaseRef,
+                                                      AtomicBoolean renewalStorageFailed,
+                                                      Duration renewThreshold) {
+        return () -> {
+            if (!configuredGuilds.contains(guildId)) {
                 return false;
+            }
+            Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+            Instant held = leaseRef.get();
+            if (held.isAfter(now.plus(renewThreshold))) {
+                return true;
             }
             var extended = extendHeldLease(ticketId, held);
             if (extended instanceof LeaseExtendStep.Extended(var renewed)) {
@@ -1018,6 +1083,18 @@ public class TicketService {
             }
             return false;
         };
+    }
+
+    private CapturePhaseStep captureAndRetainTranscript(TicketRecord current, TicketConfiguration config,
+                                                        Instant leaseUntil, TicketCloseGateway closeGateway,
+                                                        TranscriptCaptureGateway captureGateway) {
+        UUID ticketId = current.id();
+        String channelId = current.channelId();
+        var leaseRef = new AtomicReference<>(leaseUntil);
+        var renewalStorageFailed = new AtomicBoolean(false);
+        BooleanSupplier keepAlive = createCloseLeaseKeepAlive(
+                ticketId, current.guildId(), leaseRef, renewalStorageFailed,
+                TicketConstants.CLOSE_LEASE_RENEW_THRESHOLD);
 
         TranscriptCaptureGateway.CaptureOutcome captureOutcome;
         if (channelId == null) {
@@ -1086,34 +1163,28 @@ public class TicketService {
                     rollbackPreRetentionCloseBestEffort(ticketId, activeLease);
                     yield new CapturePhaseStep.Finished(new CloseOutcome.StorageUnavailable());
                 }
-                try {
-                    attachmentHook.archiveBeforeDeletion(retained, captured);
-                } catch (RuntimeException failure) {
-                    log.warn("Attachment archival hook failed during close guildId={} ticketNumber={}",
-                            retained.guildId(), retained.ticketNumber(), failure);
-                }
-                yield new CapturePhaseStep.Retained(retained, renewedLease);
+                yield new CapturePhaseStep.Retained(retained, renewedLease, captured);
             }
         };
     }
 
-    private NoticePhaseStep attemptCloseNotice(TicketRecord current, Instant currentLease,
-                                               Runnable sendNotice, NoticeAttemptClaimer claimAttempt) {
+    private ClosePhaseStep attemptCloseNotice(TicketRecord current, Instant currentLease,
+                                              Runnable sendNotice, NoticeAttemptClaimer claimAttempt) {
         if (!configuredGuilds.contains(current.guildId())) {
-            return new NoticePhaseStep.Failed(new CloseOutcome.NotConfigured());
+            return new ClosePhaseStep.Failed(new CloseOutcome.NotConfigured());
         }
         Instant nextLease = nextLeaseInstant(currentLease);
         LeaseUpdateStep claimStep = updateLeaseStep(current.id(),
                 () -> claimAttempt.claim(current.id(), currentLease, nextLease));
         if (claimStep == LeaseUpdateStep.LOST) {
-            return new NoticePhaseStep.Failed(new CloseOutcome.InProgress());
+            return new ClosePhaseStep.Failed(new CloseOutcome.InProgress());
         }
         if (claimStep == LeaseUpdateStep.STORAGE_ERROR) {
             clearCloseLeaseBestEffort(current.id(), currentLease);
-            return new NoticePhaseStep.Failed(new CloseOutcome.StorageUnavailable());
+            return new ClosePhaseStep.Failed(new CloseOutcome.StorageUnavailable());
         }
         sendNotice.run();
-        return new NoticePhaseStep.Completed(nextLease);
+        return new ClosePhaseStep.Completed(nextLease);
     }
 
     private CloseOutcome deleteAndFinalizeChannel(TicketRecord current, Instant currentLease,
@@ -1435,15 +1506,16 @@ public class TicketService {
     }
 
     private sealed interface CapturePhaseStep {
-        record Retained(TicketRecord ticket, Instant leaseUntil) implements CapturePhaseStep {}
+        record Retained(TicketRecord ticket, Instant leaseUntil,
+                        TranscriptCaptureGateway.CaptureOutcome.Captured captured) implements CapturePhaseStep {}
 
         record Finished(CloseOutcome outcome) implements CapturePhaseStep {}
     }
 
-    private sealed interface NoticePhaseStep {
-        record Completed(Instant leaseUntil) implements NoticePhaseStep {}
+    private sealed interface ClosePhaseStep {
+        record Completed(Instant leaseUntil) implements ClosePhaseStep {}
 
-        record Failed(CloseOutcome outcome) implements NoticePhaseStep {}
+        record Failed(CloseOutcome outcome) implements ClosePhaseStep {}
     }
 
     private sealed interface LeaseExtendStep {

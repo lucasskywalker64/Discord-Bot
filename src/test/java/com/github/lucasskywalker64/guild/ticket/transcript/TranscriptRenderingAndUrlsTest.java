@@ -14,8 +14,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -33,6 +35,10 @@ class TranscriptRenderingAndUrlsTest {
                 TranscriptUrls.relativePath("111111111111111111", 3));
         assertEquals("/transcripts/guilds/111111111111111111/tickets/3/attachments",
                 TranscriptUrls.attachmentsPath("111111111111111111", 3));
+        assertEquals("/transcripts/guilds/111111111111111111/tickets/3/attachments/1441518057536356503",
+                TranscriptUrls.attachmentPath("111111111111111111", 3, "1441518057536356503"));
+        assertThrows(IllegalArgumentException.class,
+                () -> TranscriptUrls.attachmentPath("111111111111111111", 3, "guild-1/ticket-3/bad.png"));
         assertEquals("https://bot.example.test/transcripts/guilds/111111111111111111/tickets/3",
                 TranscriptUrls.canonicalUrl("https://bot.example.test", "111111111111111111", 3));
         assertNull(TranscriptUrls.canonicalUrl(null, "111111111111111111", 3));
@@ -267,5 +273,74 @@ class TranscriptRenderingAndUrlsTest {
         assertFalse(html.contains(" srcset=\""));
         assertFalse(html.contains(" onclick=\""));
         assertFalse(html.contains(" data-evil=\""));
+    }
+
+    @Test
+    void rendersArchivedMediaSafeDownloadCardsMissingMimeUnavailableStatesAndAdditionalLegacyAttachments() {
+        Instant now = Instant.parse("2026-12-26T16:00:00Z");
+        UUID ticketId = UUID.randomUUID();
+        var png = new Attachment("1001", "スクリーン ショット.png", "image/png", 999);
+        var svg = new Attachment("1002", "vector.svg", "image/svg+xml", 250);
+        var video = new Attachment("1003", "clip.mp4", "video/mp4", 2_097_152);
+        var audio = new Attachment("1004", "voice.ogg", "audio/ogg; codecs=opus", 4096);
+        var noMime = new Attachment("1005", "mystery blob", null, 512);
+        var failed = new Attachment("1006", "failed.pdf", "application/pdf", 1024);
+        var skipped = new Attachment("1007", "huge.zip", "application/zip", 99_000_000);
+
+        var msg = new Message("2001", "101", "Alice", null, false, now, null,
+                ContentFormat.MARKDOWN, "Files", Mentions.EMPTY, null, List.of(),
+                List.of(png, svg, video, audio, noMime, failed, skipped), null);
+        var snapshot = new TranscriptSnapshot(
+                TranscriptSnapshot.CURRENT_FORMAT_VERSION, "111", 9, "ticket-9",
+                "101", null, "101", null, now, now, now, List.of(msg));
+
+        Map<String, TicketAttachmentRecord> records = new LinkedHashMap<>();
+        records.put("1001", new TicketAttachmentRecord(ticketId, "1001", "2001", "スクリーン ショット.png", "image/png",
+                999, 2048L, TicketAttachmentStatus.ARCHIVED, "guild-111/ticket-9/1001-file.png", null, now));
+        records.put("1002", new TicketAttachmentRecord(ticketId, "1002", "2001", "vector.svg", "image/svg+xml",
+                250, 250L, TicketAttachmentStatus.ARCHIVED, "guild-111/ticket-9/1002-vector.svg", null, now));
+        records.put("1003", new TicketAttachmentRecord(ticketId, "1003", "2001", "clip.mp4", "video/mp4",
+                2_097_152, 2_097_152L, TicketAttachmentStatus.ARCHIVED, "guild-111/ticket-9/1003-clip.mp4", null, now));
+        records.put("1004", new TicketAttachmentRecord(ticketId, "1004", "2001", "voice.ogg", "audio/ogg; codecs=opus",
+                4096, 4096L, TicketAttachmentStatus.ARCHIVED, "guild-111/ticket-9/1004-voice.ogg", null, now));
+        records.put("1005", new TicketAttachmentRecord(ticketId, "1005", "2001", "mystery blob", null,
+                512, 512L, TicketAttachmentStatus.ARCHIVED, "guild-111/ticket-9/1005-mystery_blob", null, now));
+        records.put("1006", new TicketAttachmentRecord(ticketId, "1006", "2001", "failed.pdf", "application/pdf",
+                1024, null, TicketAttachmentStatus.FAILED, null, "Attachment upload failed", now));
+        records.put("1007", new TicketAttachmentRecord(ticketId, "1007", "2001", "huge.zip", "application/zip",
+                99_000_000, null, TicketAttachmentStatus.SKIPPED, null, "Attachment exceeds the 50 MB archival limit", now));
+        records.put("1008", new TicketAttachmentRecord(ticketId, "1008", null, "legacy-extra.txt", "text/plain",
+                42, 42L, TicketAttachmentStatus.ARCHIVED, "guild-111/ticket-9/1008-legacy-extra.txt", null, now));
+
+        String html = renderer.renderTranscript(snapshot, records, true, "Reader", "csrf-1",
+                "/transcripts/guilds/111/tickets/9");
+
+        // Safe raster image, video, and audio render inline media containers + download links.
+        assertTrue(html.contains("data-attachment-id=\"1001\" data-media-kind=\"image\""));
+        assertTrue(html.contains("2 KB &middot; image/png")); // stored size (2048), not advertised (999)
+        assertTrue(html.contains("href=\"/transcripts/guilds/111/tickets/9/attachments/1001\""));
+        assertTrue(html.contains("data-attachment-id=\"1003\" data-media-kind=\"video\""));
+        assertTrue(html.contains("data-attachment-id=\"1004\" data-media-kind=\"audio\""));
+
+        // SVG and null MIME render strictly as download-only cards (no inline img/media).
+        assertTrue(html.contains("class=\"message-attachment attachment-file\" data-attachment-id=\"1002\""));
+        assertFalse(html.contains("data-attachment-id=\"1002\" data-media-kind"));
+        assertTrue(html.contains("class=\"message-attachment attachment-file\" data-attachment-id=\"1005\""));
+        assertTrue(html.contains("512 B &middot; Unknown file type"));
+
+        // Failed & skipped render explicitly as unavailable cards; raw S3 keys never appear in HTML.
+        assertTrue(html.contains("Attachment upload failed"));
+        assertTrue(html.contains("Attachment exceeds the 50 MB archival limit"));
+        assertFalse(html.contains("guild-111/ticket-9/"));
+
+        // Unmatched archived attachments (such as #74 legacy imports) render in an explicit section.
+        assertTrue(html.contains("Additional archived attachments"));
+        assertTrue(html.contains("legacy-extra.txt"));
+
+        // When storage is disabled at read time, archived attachments degrade to unavailable without failing page render.
+        String disabledHtml = renderer.renderTranscript(snapshot, records, false, "Reader", "csrf-1",
+                "/transcripts/guilds/111/tickets/9");
+        assertTrue(disabledHtml.contains("Attachment storage unavailable"));
+        assertFalse(disabledHtml.contains("class=\"attachment-download\""));
     }
 }

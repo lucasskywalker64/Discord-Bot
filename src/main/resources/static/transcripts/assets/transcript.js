@@ -70,4 +70,64 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
   });
+
+  hydrateInlineMedia();
+
+  async function hydrateInlineMedia() {
+    const mediaCards = Array.from(document.querySelectorAll(".message-attachment[data-media-kind][data-attachment-id]"));
+    if (mediaCards.length === 0) {
+      return;
+    }
+
+    const PREVIEW_UNAVAILABLE = "Inline preview unavailable; use Download.";
+    const MEDIA_SELECTORS = {
+      image: "img.attachment-image",
+      video: "video.attachment-video",
+      audio: "audio.attachment-audio",
+    };
+
+    const showFallback = (card, message) => {
+      const media = card.querySelector("img.attachment-image, video.attachment-video, audio.attachment-audio");
+      if (media) {
+        media.hidden = true;
+      }
+      const status = card.querySelector(".attachment-preview-status");
+      if (status) {
+        status.textContent = message;
+        status.hidden = false;
+      }
+    };
+
+    const basePath = window.location.pathname.replace(/\/$/, "");
+    let urls;
+    try {
+      const response = await fetch(`${basePath}/attachments`, { credentials: "same-origin" });
+      if (!response.ok) {
+        mediaCards.forEach((card) => showFallback(card, PREVIEW_UNAVAILABLE));
+        return;
+      }
+      urls = await response.json();
+    } catch {
+      mediaCards.forEach((card) => showFallback(card, PREVIEW_UNAVAILABLE));
+      return;
+    }
+
+    mediaCards.forEach((card) => {
+      const attachmentId = card.getAttribute("data-attachment-id");
+      const kind = card.getAttribute("data-media-kind");
+      const selector = kind ? MEDIA_SELECTORS[kind] : null;
+      const signedUrl = attachmentId && urls && typeof urls[attachmentId] === "string" ? urls[attachmentId] : null;
+      if (!selector || !signedUrl) {
+        showFallback(card, PREVIEW_UNAVAILABLE);
+        return;
+      }
+      const media = card.querySelector(selector);
+      if (!media) {
+        return;
+      }
+      media.addEventListener("error", () => showFallback(card, PREVIEW_UNAVAILABLE), { once: true });
+      media.src = signedUrl;
+      media.hidden = false;
+    });
+  }
 });

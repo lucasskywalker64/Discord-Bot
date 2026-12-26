@@ -193,7 +193,7 @@ class TicketInteractionHandlerTest {
                 UUID.randomUUID(), "100", 2, "9001", "701", TicketStatus.CLOSING,
                 UUID.randomUUID(), null, failingTicket.createdAt(), null, failingTicket.createdAt(),
                 failingTicket.createdAt(), null, null, "9001", null, TicketStatus.OPEN,
-                failingTicket.createdAt(), true, true, true, null);
+                failingTicket.createdAt(), true, true, true, true, null);
         when(ticketService.findResumableClosingTickets(List.of("100"), List.of(), TicketConstants.CLOSE_SWEEP_BATCH_SIZE))
                 .thenReturn(List.of(failingTicket, healthyTicket));
         when(ticketService.findResumableClosingTickets(
@@ -245,7 +245,7 @@ class TicketInteractionHandlerTest {
         var flakyTicket = new TicketRecord(
                 UUID.randomUUID(), "100", 1, "9001", "701", TicketStatus.CLOSING,
                 UUID.randomUUID(), start.minusSeconds(120), start, null, start, start, null, null,
-                "9001", null, TicketStatus.OPEN, start, false, false, false, null);
+                "9001", null, TicketStatus.OPEN, start, false, false, false, false, null);
 
         when(ticketService.findResumableClosingTickets(List.of("100"), List.of(), TicketConstants.CLOSE_SWEEP_BATCH_SIZE))
                 .thenReturn(List.of(flakyTicket));
@@ -392,6 +392,6 @@ class TicketInteractionHandlerTest {
         return new TicketRecord(
                 UUID.randomUUID(), "100", 1, "9001", "700", TicketStatus.CLOSED,
                 UUID.randomUUID(), null, now, null, now, now, null, null,
-                "9001", null, null, now, true, true, true, now);
+                "9001", null, null, now, true, true, true, true, now);
     }
 }

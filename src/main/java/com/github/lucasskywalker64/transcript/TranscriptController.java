@@ -1,6 +1,11 @@
 package com.github.lucasskywalker64.transcript;
 
 import com.github.lucasskywalker64.dashboard.DiscordOAuthClient;
+import com.github.lucasskywalker64.guild.ticket.transcript.TicketAttachmentRecord;
+import com.github.lucasskywalker64.guild.ticket.transcript.TicketAttachmentService;
+import com.github.lucasskywalker64.guild.ticket.transcript.TicketAttachmentService.PresignMapResult;
+import com.github.lucasskywalker64.guild.ticket.transcript.TicketAttachmentService.PresignSingleResult;
+import com.github.lucasskywalker64.guild.ticket.transcript.TicketAttachmentStatus;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptHtmlRenderer;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptService;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptUrls;
@@ -28,6 +33,7 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 @RestController
@@ -37,16 +43,19 @@ class TranscriptController {
     private static final MediaType HTML_UTF8 = new MediaType(MediaType.TEXT_HTML, java.nio.charset.StandardCharsets.UTF_8);
 
     private final TranscriptService transcripts;
+    private final TicketAttachmentService ticketAttachments;
     private final TranscriptHtmlRenderer renderer;
     private final TranscriptDiscordOAuth oauth;
     private final DiscordOAuthClient discord;
     private final TranscriptReaderSessions sessions;
     private final TranscriptCsrfTokens csrfTokens;
 
-    TranscriptController(TranscriptService transcripts, TranscriptHtmlRenderer renderer,
-                         TranscriptDiscordOAuth oauth, DiscordOAuthClient discord,
-                         TranscriptReaderSessions sessions, TranscriptCsrfTokens csrfTokens) {
+    TranscriptController(TranscriptService transcripts, TicketAttachmentService ticketAttachments,
+                         TranscriptHtmlRenderer renderer, TranscriptDiscordOAuth oauth,
+                         DiscordOAuthClient discord, TranscriptReaderSessions sessions,
+                         TranscriptCsrfTokens csrfTokens) {
         this.transcripts = transcripts;
+        this.ticketAttachments = ticketAttachments;
         this.renderer = renderer;
         this.oauth = oauth;
         this.discord = discord;
@@ -79,7 +88,14 @@ class TranscriptController {
             return htmlResponse(HttpStatus.NOT_FOUND,
                     renderer.renderUnavailablePage(principal.discordUsername(), csrf.getToken(), returnPath));
         }
-        String html = renderer.renderTranscript(loaded.orElseThrow().snapshot(),
+        var found = loaded.orElseThrow();
+        Map<String, TicketAttachmentRecord> attachmentsById =
+                ticketAttachments.listAttachmentsForTicket(found.stored().ticketId());
+        boolean hasArchived = attachmentsById.values().stream()
+                .anyMatch(record -> record.status() == TicketAttachmentStatus.ARCHIVED);
+        boolean attachmentsSignable = !hasArchived
+                || ticketAttachments.presignArchivedAttachments(found.stored().ticketId()) instanceof PresignMapResult.Signed;
+        String html = renderer.renderTranscript(found.snapshot(), attachmentsById, attachmentsSignable,
                 principal.discordUsername(), csrf.getToken(), returnPath);
         return htmlResponse(HttpStatus.OK, html);
     }
@@ -98,11 +114,54 @@ class TranscriptController {
                     Map.of("error", "Transcript reader authentication is required."));
         }
         Integer parsedNumber = TranscriptUrls.parseTicketNumber(ticketNumber);
-        if (!TranscriptUrls.isValidDiscordId(guildId) || parsedNumber == null
-                || !transcripts.isAuthorizedReader(guildId, parsedNumber, principal.discordId())) {
+        if (!TranscriptUrls.isValidDiscordId(guildId) || parsedNumber == null) {
             return jsonResponse(HttpStatus.NOT_FOUND, Map.of("error", "Transcript not found."));
         }
-        return jsonResponse(HttpStatus.OK, Map.of());
+        var ticketId = transcripts.findAuthorizedTicketId(guildId, parsedNumber, principal.discordId());
+        if (ticketId.isEmpty()) {
+            return jsonResponse(HttpStatus.NOT_FOUND, Map.of("error", "Transcript not found."));
+        }
+        return switch (ticketAttachments.presignArchivedAttachments(ticketId.get())) {
+            case PresignMapResult.Signed(var urls) -> jsonResponse(HttpStatus.OK, new LinkedHashMap<>(urls));
+            case PresignMapResult.StorageUnavailable _ -> jsonResponse(HttpStatus.SERVICE_UNAVAILABLE,
+                    Map.of("error", "Attachment storage is currently unavailable."));
+        };
+    }
+
+    @GetMapping(TranscriptUrls.BASE_PATH + "/guilds/{guildId}/tickets/{ticketNumber}/attachments/{attachmentId}")
+    ResponseEntity<?> downloadAttachment(@PathVariable String guildId,
+                                         @PathVariable String ticketNumber,
+                                         @PathVariable String attachmentId,
+                                         @AuthenticationPrincipal @Nullable Principal principal,
+                                         CsrfToken csrf) {
+        if (oauth.settings() == null) {
+            return htmlResponse(HttpStatus.SERVICE_UNAVAILABLE, renderer.renderOAuthUnavailablePage());
+        }
+        Integer parsedNumber = TranscriptUrls.parseTicketNumber(ticketNumber);
+        boolean validTicketSelector = TranscriptUrls.isValidDiscordId(guildId) && parsedNumber != null;
+        if (principal == null) {
+            return validTicketSelector
+                    ? redirect(HttpStatus.FOUND, signInUri(TranscriptUrls.relativePath(guildId, parsedNumber), null))
+                    : redirect(HttpStatus.FOUND, signInUri(null, "invalid_return"));
+        }
+        if (!validTicketSelector || !TranscriptUrls.isValidDiscordId(attachmentId)) {
+            return htmlResponse(HttpStatus.NOT_FOUND,
+                    renderer.renderUnavailablePage(principal.discordUsername(), csrf.getToken(),
+                            validTicketSelector ? TranscriptUrls.relativePath(guildId, parsedNumber) : null));
+        }
+        String returnPath = TranscriptUrls.relativePath(guildId, parsedNumber);
+        var ticketId = transcripts.findAuthorizedTicketId(guildId, parsedNumber, principal.discordId());
+        if (ticketId.isEmpty()) {
+            return htmlResponse(HttpStatus.NOT_FOUND,
+                    renderer.renderUnavailablePage(principal.discordUsername(), csrf.getToken(), returnPath));
+        }
+        return switch (ticketAttachments.presignSingleAttachment(ticketId.get(), attachmentId)) {
+            case PresignSingleResult.Signed(var url) -> redirect(HttpStatus.FOUND, URI.create(url));
+            case PresignSingleResult.NotFound _ -> htmlResponse(HttpStatus.NOT_FOUND,
+                    renderer.renderUnavailablePage(principal.discordUsername(), csrf.getToken(), returnPath));
+            case PresignSingleResult.StorageUnavailable _ -> htmlResponse(HttpStatus.SERVICE_UNAVAILABLE,
+                    renderer.renderAttachmentStorageUnavailablePage(returnPath));
+        };
     }
 
     @GetMapping(TranscriptUrls.SIGN_IN_PATH)
