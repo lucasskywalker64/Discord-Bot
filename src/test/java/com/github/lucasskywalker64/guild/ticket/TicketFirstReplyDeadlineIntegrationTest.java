@@ -43,6 +43,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -587,13 +588,30 @@ class TicketFirstReplyDeadlineIntegrationTest {
                 // Opener message arrives while detach holds guild_claim/ticket locks and before configuredGuilds.refresh().
                 var replyFuture = pool.submit(() ->
                         service.markOpenedByOpenerMessage(GUILD_A, pending.channelId(), OPENER));
-                // Give replyFuture a moment to enqueue behind the guild_claim lock, then commit detach.
-                Thread.sleep(100);
+                long waitDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                boolean blockedOnLock = false;
+                while (System.nanoTime() < waitDeadlineNanos) {
+                    Integer waiting = jdbc.queryForObject("""
+                            SELECT COUNT(*)
+                            FROM pg_stat_activity
+                            WHERE datname = current_database()
+                              AND pid <> pg_backend_pid()
+                              AND state = 'active'
+                              AND wait_event_type = 'Lock'
+                            """, Integer.class);
+                    if (waiting != null && waiting > 0) {
+                        blockedOnLock = true;
+                        break;
+                    }
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+                }
+                assertTrue(blockedOnLock, "Expected markOpenedByOpenerMessage to block on the active detach lock");
                 releaseDetach.countDown();
 
                 detachFuture.get(5, TimeUnit.SECONDS);
                 assertFalse(replyFuture.get(5, TimeUnit.SECONDS));
             } finally {
+                releaseDetach.countDown();
                 pool.shutdownNow();
             }
 
