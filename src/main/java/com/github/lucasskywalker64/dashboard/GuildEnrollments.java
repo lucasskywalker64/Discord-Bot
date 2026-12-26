@@ -5,6 +5,7 @@ import com.github.lucasskywalker64.dashboard.DashboardAccounts.Principal;
 import com.github.lucasskywalker64.discord.DiscordLifecycle;
 import com.github.lucasskywalker64.discord.DiscordListener;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
+import com.github.lucasskywalker64.guild.ticket.TicketRepository;
 import jakarta.annotation.PreDestroy;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -35,18 +36,21 @@ class GuildEnrollments {
     private final DiscordGuilds discord;
     private final DiscordLifecycle gateway;
     private final ConfiguredGuilds routing;
+    private final TicketRepository tickets;
     private final Clock clock;
     private final ExecutorService membershipAudit = Executors.newSingleThreadExecutor(
             Thread.ofVirtual().name("guild-membership-audit").factory());
 
     GuildEnrollments(DashboardAccounts accounts, JdbcTemplate db, TransactionTemplate tx,
-                     DiscordGuilds discord, ConfiguredGuilds routing, DiscordLifecycle gateway, Clock clock) {
+                     DiscordGuilds discord, ConfiguredGuilds routing, DiscordLifecycle gateway,
+                     TicketRepository tickets, Clock clock) {
         this.gateway = gateway;
         this.accounts = accounts;
         this.db = db;
         this.tx = tx;
         this.discord = discord;
         this.routing = routing;
+        this.tickets = tickets;
         this.clock = clock;
     }
 
@@ -209,7 +213,7 @@ class GuildEnrollments {
     void leave(UUID account, Claim current, @Nullable String destination, String action) {
         db.update("UPDATE guild_claim SET state='LEAVING' WHERE enrollment=?", current.enrollment());
         db.update("DELETE FROM guild_configuration WHERE guild_id=?", current.id());
-        db.update("DELETE FROM ticket WHERE guild_id=? AND status='CREATING'", current.id());
+        tickets.detachGuildTickets(current.id());
         db.update("DELETE FROM guild_preparation WHERE account_id=?", account);
         audit(account, current.id(), destination, action, "LEAVING");
     }

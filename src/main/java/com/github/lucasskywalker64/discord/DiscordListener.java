@@ -10,6 +10,7 @@ import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
 import net.dv8tion.jda.api.events.guild.GuildJoinEvent;
 import net.dv8tion.jda.api.events.guild.GuildReadyEvent;
 import net.dv8tion.jda.api.events.guild.GuildUnavailableEvent;
+import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
@@ -125,6 +126,17 @@ public class DiscordListener extends ListenerAdapter {
             return;
         }
         ticketInteractions.handleButton(event);
+    }
+
+    @Override
+    public void onModalInteraction(ModalInteractionEvent event) {
+        var guild = event.getGuild();
+        var enrollment = guild == null ? null : configuredGuilds.enrollment(guild.getId());
+        if (enrollment == null) {
+            event.reply("Use this command in a configured guild.").setEphemeral(true).queue();
+            return;
+        }
+        ticketInteractions.handleModal(event);
     }
 
     @Override

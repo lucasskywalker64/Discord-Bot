@@ -128,14 +128,14 @@ class TranscriptHttpTest {
 
             // Capture failure leaves DB clean for retry.
             var failed = transcriptService.captureAndPersist(ticket1, "8001", CLOSER_ID, "Done", clock.instant(),
-                    (_, _, _) -> new CaptureOutcome.Failed("history page failed"));
+                    (_, _, _, _) -> new CaptureOutcome.Failed("history page failed"));
             assertInstanceOf(CaptureResult.CaptureFailed.class, failed);
             assertTrue(transcriptRepo.findByTicketId(ticket1).isEmpty());
 
             // Successful capture persists versioned snapshot + access snapshot (opener, participant, closer, owner, role viewer; no bot).
             var captured = assertInstanceOf(CaptureResult.Captured.class,
                     transcriptService.captureAndPersist(ticket1, "8001", CLOSER_ID, "Resolved", clock.instant(),
-                            (_, _, _) -> new CaptureOutcome.Captured(
+                            (_, _, _, _) -> new CaptureOutcome.Captured(
                                     "ticket-1", OWNER_ID, "999",
                                     List.of(
                                             new Message("m1", OPENER_ID, "DepartedOpener", null, false,
@@ -152,7 +152,7 @@ class TranscriptHttpTest {
             // Retry does not recapture or expand access.
             var retained = assertInstanceOf(CaptureResult.AlreadyRetained.class,
                     transcriptService.captureAndPersist(ticket1, "8001", "888", "New reason", clock.instant(),
-                            (_, _, _) -> {
+                            (_, _, _, _) -> {
                                 throw new AssertionError("Should not invoke gateway on already-retained transcript");
                             }));
             assertEquals(ticket1, retained.transcript().ticketId());
@@ -172,7 +172,7 @@ class TranscriptHttpTest {
             UUID ticketB1 = seedClosedTicket(ticketRepo, GUILD_B, 1, OPENER_ID);
             assertInstanceOf(CaptureResult.Captured.class,
                     transcriptService.captureAndPersist(ticketB1, "8002", OPENER_ID, null, clock.instant(),
-                            (_, _, _) -> new CaptureOutcome.Captured("ticket-1", OWNER_ID, "999", List.of(), Set.of())));
+                            (_, _, _, _) -> new CaptureOutcome.Captured("ticket-1", OWNER_ID, "999", List.of(), Set.of())));
 
             String ticket1Path = TranscriptUrls.relativePath(GUILD_A, 1);
             String ticket1Attachments = TranscriptUrls.attachmentsPath(GUILD_A, 1);

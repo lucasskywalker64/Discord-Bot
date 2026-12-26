@@ -7,6 +7,7 @@ import com.github.lucasskywalker64.commands.general.GeneralMemberCountAdd;
 import com.github.lucasskywalker64.commands.ticket.TicketAdminPanel;
 import com.github.lucasskywalker64.commands.ticket.TicketAdminSetup;
 import com.github.lucasskywalker64.commands.ticket.TicketAdminUpdate;
+import com.github.lucasskywalker64.commands.ticket.TicketClose;
 import com.github.lucasskywalker64.commands.ticket.TicketCreate;
 import com.github.lucasskywalker64.commands.ticket.TicketInteractionHandler;
 import com.github.lucasskywalker64.commands.ticket.TicketList;
@@ -88,6 +89,11 @@ public class DiscordConfiguration {
     @Bean
     TicketList ticketList(TicketService ticketService, SimpleAsyncTaskExecutor guildSettingsExecutor) {
         return new TicketList(ticketService, guildSettingsExecutor);
+    }
+
+    @Bean
+    TicketClose ticketClose(TicketService ticketService, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TicketClose(ticketService, guildSettingsExecutor);
     }
 
     @Bean

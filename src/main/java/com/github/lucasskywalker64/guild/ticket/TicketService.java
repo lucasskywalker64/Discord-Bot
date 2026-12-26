@@ -1,10 +1,15 @@
 package com.github.lucasskywalker64.guild.ticket;
 
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptCaptureGateway;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptService;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptUrls;
+import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import jakarta.persistence.PersistenceException;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -32,6 +37,9 @@ public class TicketService {
 
     private final TicketRepository tickets;
     private final ConfiguredGuilds configuredGuilds;
+    private final TranscriptService transcripts;
+    private final InstallationConfigurationService installationConfiguration;
+    private final TicketCloseAttachmentHook attachmentHook;
     private final TransactionTemplate readTransactions;
     private final TransactionTemplate writeTransactions;
     private final Clock clock;
@@ -39,10 +47,16 @@ public class TicketService {
 
     public TicketService(TicketRepository tickets,
                          ConfiguredGuilds configuredGuilds,
+                         TranscriptService transcripts,
+                         InstallationConfigurationService installationConfiguration,
+                         ObjectProvider<TicketCloseAttachmentHook> attachmentHookProvider,
                          PlatformTransactionManager transactionManager,
                          Clock clock) {
         this.tickets = tickets;
         this.configuredGuilds = configuredGuilds;
+        this.transcripts = transcripts;
+        this.installationConfiguration = installationConfiguration;
+        this.attachmentHook = attachmentHookProvider.getIfAvailable(() -> (_, _) -> {});
         this.readTransactions = new TransactionTemplate(transactionManager);
         this.readTransactions.setReadOnly(true);
         this.readTransactions.setTimeout(TRANSACTION_TIMEOUT_SECONDS);
@@ -199,6 +213,8 @@ public class TicketService {
         Objects.requireNonNull(openerId, "openerId");
         Objects.requireNonNull(gateway, "gateway");
 
+        String publicUrl = resolvePublicUrlBestEffort();
+
         return runBounded(readTransactions, () -> {
             int totalCount = tickets.countVisibleOpenerTickets(guildId, openerId);
             if (totalCount == 0) {
@@ -207,19 +223,143 @@ public class TicketService {
             int totalPages = (totalCount + TicketConstants.LIST_PAGE_SIZE - 1) / TicketConstants.LIST_PAGE_SIZE;
             int page = Math.max(1, Math.min(requestedPage, totalPages));
             int offset = (page - 1) * TicketConstants.LIST_PAGE_SIZE;
-            List<TicketRecord> rows = tickets.listVisibleOpenerTickets(
+            List<TicketRepository.TicketListRow> rows = tickets.listVisibleOpenerTickets(
                     guildId, openerId, TicketConstants.LIST_PAGE_SIZE, offset);
             List<TicketListEntry> entries = rows.stream()
-                    .map(row -> new TicketListEntry(
-                            row.ticketNumber(),
-                            row.status(),
-                            row.channelId(),
-                            row.isActive() && row.channelId() != null && gateway.hasTextChannel(row.channelId()),
-                            row.createdAt(),
-                            row.closedAt()))
+                    .map(listRow -> {
+                        TicketRecord row = listRow.ticket();
+                        boolean channelVisible = (row.isActive() || row.status() == TicketStatus.CLOSING)
+                                && row.channelId() != null && gateway.hasTextChannel(row.channelId());
+                        String transcriptUrl = row.status() == TicketStatus.CLOSED && listRow.hasTranscript()
+                                ? TranscriptUrls.canonicalUrl(publicUrl, guildId, row.ticketNumber())
+                                : null;
+                        return new TicketListEntry(
+                                row.ticketNumber(),
+                                row.status(),
+                                row.channelId(),
+                                channelVisible,
+                                row.createdAt(),
+                                row.closedAt(),
+                                transcriptUrl);
+                    })
                     .toList();
             return new ListOutcome.Listed(entries, page, totalPages, totalCount);
         }, ListOutcome.StorageUnavailable::new);
+    }
+
+    public CloseButtonCheck prepareCloseButton(String guildId, String channelId, TicketCloseActor actor) {
+        Objects.requireNonNull(guildId, "guildId");
+        Objects.requireNonNull(channelId, "channelId");
+        Objects.requireNonNull(actor, "actor");
+
+        if (!configuredGuilds.contains(guildId)) {
+            return new CloseButtonCheck.NotConfigured();
+        }
+        return runBounded(readTransactions, () -> {
+            var configOpt = tickets.findActiveConfiguration(guildId);
+            if (configOpt.isEmpty()) {
+                return new CloseButtonCheck.NotConfigured();
+            }
+            var ticketOpt = tickets.findByGuildAndChannel(guildId, channelId);
+            if (ticketOpt.isEmpty()) {
+                return new CloseButtonCheck.NotATicket();
+            }
+            var ticket = ticketOpt.get();
+            if (!isEligibleCloser(ticket, configOpt.get(), actor)) {
+                return new CloseButtonCheck.Forbidden();
+            }
+            Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+            return switch (ticket.status()) {
+                case PENDING, OPEN -> new CloseButtonCheck.ShowModal(guildId, channelId, ticket.ticketNumber());
+                case CLOSING -> ticket.inFlightUntil() != null && ticket.inFlightUntil().isAfter(now)
+                        ? new CloseButtonCheck.InProgress()
+                        : new CloseButtonCheck.ResumeCleanup();
+                case CLOSED -> new CloseButtonCheck.AlreadyClosed();
+                case CREATING -> new CloseButtonCheck.NotATicket();
+            };
+        }, CloseButtonCheck.StorageUnavailable::new);
+    }
+
+    public CloseOutcome closeTicket(String guildId, String channelId, @Nullable String rawReason,
+                                    TicketCloseActor actor, TicketCloseGateway closeGateway,
+                                    TranscriptCaptureGateway captureGateway) {
+        Objects.requireNonNull(guildId, "guildId");
+        Objects.requireNonNull(channelId, "channelId");
+        Objects.requireNonNull(actor, "actor");
+        Objects.requireNonNull(closeGateway, "closeGateway");
+        Objects.requireNonNull(captureGateway, "captureGateway");
+
+        String normalizedReason;
+        try {
+            normalizedReason = normalizeCloseReason(rawReason);
+        } catch (IllegalArgumentException invalid) {
+            return new CloseOutcome.InvalidReason(invalid.getMessage());
+        }
+
+        if (!configuredGuilds.contains(guildId)) {
+            return new CloseOutcome.NotConfigured();
+        }
+
+        CloseLeaseStep acquired = runBounded(writeTransactions,
+                () -> acquireManualCloseLease(guildId, channelId, normalizedReason, actor),
+                () -> new CloseLeaseStep.Rejected(new CloseOutcome.StorageUnavailable()));
+        if (acquired instanceof CloseLeaseStep.Rejected(var outcome)) {
+            return outcome;
+        }
+        var lease = (CloseLeaseStep.Acquired) acquired;
+        return executeClose(lease.ticket(), lease.configuration(), lease.leaseUntil(), closeGateway, captureGateway);
+    }
+
+    public CloseOutcome closeUnansweredTicket(UUID ticketId, @Nullable String rawReason,
+                                              TicketCloseGateway closeGateway,
+                                              TranscriptCaptureGateway captureGateway) {
+        Objects.requireNonNull(ticketId, "ticketId");
+        Objects.requireNonNull(closeGateway, "closeGateway");
+        Objects.requireNonNull(captureGateway, "captureGateway");
+
+        String normalizedReason;
+        try {
+            normalizedReason = normalizeCloseReason(rawReason);
+        } catch (IllegalArgumentException invalid) {
+            return new CloseOutcome.InvalidReason(invalid.getMessage());
+        }
+
+        CloseLeaseStep acquired = runBounded(writeTransactions,
+                () -> acquireSystemCloseLease(ticketId, normalizedReason),
+                () -> new CloseLeaseStep.Rejected(new CloseOutcome.StorageUnavailable()));
+        if (acquired instanceof CloseLeaseStep.Rejected(var outcome)) {
+            return outcome;
+        }
+        var lease = (CloseLeaseStep.Acquired) acquired;
+        return executeClose(lease.ticket(), lease.configuration(), lease.leaseUntil(), closeGateway, captureGateway);
+    }
+
+    public CloseOutcome resumeClosingTicket(UUID ticketId, TicketCloseGateway closeGateway,
+                                            TranscriptCaptureGateway captureGateway) {
+        Objects.requireNonNull(ticketId, "ticketId");
+        Objects.requireNonNull(closeGateway, "closeGateway");
+        Objects.requireNonNull(captureGateway, "captureGateway");
+
+        CloseLeaseStep acquired = runBounded(writeTransactions,
+                () -> acquireResumeCloseLease(ticketId),
+                () -> new CloseLeaseStep.Rejected(new CloseOutcome.StorageUnavailable()));
+        if (acquired instanceof CloseLeaseStep.Rejected(var outcome)) {
+            return outcome;
+        }
+        var lease = (CloseLeaseStep.Acquired) acquired;
+        return executeClose(lease.ticket(), lease.configuration(), lease.leaseUntil(), closeGateway, captureGateway);
+    }
+
+    public List<TicketRecord> findResumableClosingTickets(int limit) {
+        return findResumableClosingTickets(null, limit);
+    }
+
+    public List<TicketRecord> findResumableClosingTickets(@Nullable List<String> availableGuildIds, int limit) {
+        int capped = Math.max(1, Math.min(limit, TicketConstants.MAX_CLOSE_SWEEP_BATCH_SIZE));
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        return runBounded(readTransactions,
+                () -> tickets.findResumableClosingTickets(now, availableGuildIds, capped),
+                List::of);
     }
 
     public ClaimOutcome claimTicket(String guildId, String channelId, TicketStaffActor actor,
@@ -330,6 +470,10 @@ public class TicketService {
         ReentrantLock lock = lockForChannel(ticketChannelId);
         lock.lock();
         try {
+            var activeCheck = verifyTicketStillActiveForParticipantChange(ticket.id());
+            if (activeCheck.isPresent()) {
+                return activeCheck.get();
+            }
             TicketStaffGateway.PermissionUpdateResult updated;
             try {
                 updated = gateway.addParticipantOverrides(ticketChannelId, userIds);
@@ -344,14 +488,16 @@ public class TicketService {
                 if (!confirmed.isEmpty()) {
                     Instant addedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
                     persistConfirmedBestEffort(ticket.id(), confirmed,
-                            () -> tickets.addParticipants(ticket.id(), confirmed, actor.userId(), addedAt));
+                            () -> persistParticipantsIfActive(ticket.id(), confirmed, actor.userId(), addedAt, true));
                 }
                 return failureOutcome;
             }
 
             Instant addedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
             return runBounded(writeTransactions, () -> {
-                tickets.addParticipants(ticket.id(), userIds, actor.userId(), addedAt);
+                if (!persistParticipantsIfActive(ticket.id(), userIds, actor.userId(), addedAt, true)) {
+                    return new ParticipantOutcome.TicketInactive();
+                }
                 return new ParticipantOutcome.Updated(ticketChannelId, userIds);
             }, () -> new ParticipantOutcome.StorageUnavailable(true));
         } finally {
@@ -389,6 +535,10 @@ public class TicketService {
         ReentrantLock lock = lockForChannel(ticketChannelId);
         lock.lock();
         try {
+            var activeCheck = verifyTicketStillActiveForParticipantChange(ticket.id());
+            if (activeCheck.isPresent()) {
+                return activeCheck.get();
+            }
             TicketStaffGateway.RemoveTargetCheck targetCheck;
             try {
                 targetCheck = gateway.checkRemoveTargets(ticketChannelId, userIds);
@@ -420,13 +570,15 @@ public class TicketService {
                 var confirmed = confirmedUserIds(updated);
                 if (!confirmed.isEmpty()) {
                     persistConfirmedBestEffort(ticket.id(), confirmed,
-                            () -> tickets.removeParticipants(ticket.id(), confirmed));
+                            () -> persistParticipantsIfActive(ticket.id(), confirmed, actor.userId(), null, false));
                 }
                 return failureOutcome;
             }
 
             return runBounded(writeTransactions, () -> {
-                tickets.removeParticipants(ticket.id(), userIds);
+                if (!persistParticipantsIfActive(ticket.id(), userIds, actor.userId(), null, false)) {
+                    return new ParticipantOutcome.TicketInactive();
+                }
                 return new ParticipantOutcome.Updated(ticketChannelId, userIds);
             }, () -> new ParticipantOutcome.StorageUnavailable(true));
         } finally {
@@ -460,6 +612,30 @@ public class TicketService {
             }
             return new ParticipantLookup.Found(ticket);
         }, () -> new ParticipantLookup.Rejected(new ParticipantOutcome.StorageUnavailable(false)));
+    }
+
+    private java.util.Optional<ParticipantOutcome> verifyTicketStillActiveForParticipantChange(UUID ticketId) {
+        return runBounded(readTransactions, () -> {
+            var currentOpt = tickets.findById(ticketId);
+            if (currentOpt.isEmpty() || !currentOpt.get().isActive()) {
+                return java.util.Optional.<ParticipantOutcome>of(new ParticipantOutcome.TicketInactive());
+            }
+            return java.util.Optional.<ParticipantOutcome>empty();
+        }, () -> java.util.Optional.of(new ParticipantOutcome.StorageUnavailable(false)));
+    }
+
+    private boolean persistParticipantsIfActive(UUID ticketId, List<String> userIds,
+                                                String addedById, @Nullable Instant addedAt, boolean adding) {
+        var lockedOpt = tickets.findByIdForUpdate(ticketId);
+        if (lockedOpt.isEmpty() || !lockedOpt.get().isActive()) {
+            return false;
+        }
+        if (adding) {
+            tickets.addParticipants(ticketId, userIds, addedById, Objects.requireNonNull(addedAt));
+        } else {
+            tickets.removeParticipants(ticketId, userIds);
+        }
+        return true;
     }
 
     private ReentrantLock lockForChannel(String channelId) {
@@ -569,7 +745,10 @@ public class TicketService {
                     existing.id(), existing.guildId(), existing.ticketNumber(), existing.openerId(),
                     existing.channelId(), existing.status(), existing.correlationId(), leaseUntil,
                     existing.createdAt(), existing.firstReplyDeadlineAt(), existing.openedAt(), existing.closedAt(),
-                    existing.claimerId(), existing.claimedAt());
+                    existing.claimerId(), existing.claimedAt(),
+                    existing.closerId(), existing.closeReason(), existing.closePriorStatus(),
+                    existing.closeCutoffAt(), existing.closeTranscriptRetained(), existing.closeLogAttempted(),
+                    existing.closeDmAttempted(), existing.closeChannelDeletedAt());
             return new ReservationStep.Acquired(renewed, config, true);
         }
 
@@ -597,6 +776,422 @@ public class TicketService {
             writeTransactions.executeWithoutResult(_ -> tickets.deleteCreatingReservation(ticketId, expectedInFlightUntil));
         } catch (DataAccessException | TransactionException | PersistenceException failure) {
             log.warn("Failed releasing ticket reservation {}", ticketId, failure);
+        }
+    }
+
+    private boolean isEligibleCloser(TicketRecord ticket, TicketConfiguration config, TicketCloseActor actor) {
+        if (!actor.canViewChannel()) {
+            return false;
+        }
+        if (ticket.openerId().equals(actor.userId())) {
+            return true;
+        }
+        if (actor.isTicketStaff(config.supportRoleId())) {
+            return true;
+        }
+        return tickets.isParticipant(ticket.id(), actor.userId());
+    }
+
+    private static @Nullable String normalizeCloseReason(@Nullable String rawReason) {
+        if (rawReason == null) {
+            return null;
+        }
+        String trimmed = rawReason.strip();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        if (trimmed.length() > TicketConstants.MAX_CLOSE_REASON_LENGTH) {
+            throw new IllegalArgumentException(
+                    "Close reason must be at most " + TicketConstants.MAX_CLOSE_REASON_LENGTH + " characters.");
+        }
+        return trimmed;
+    }
+
+    private CloseLeaseStep acquireManualCloseLease(String guildId, String channelId,
+                                                   @Nullable String normalizedReason, TicketCloseActor actor) {
+        // Lock guild_claim/ticket_configuration FOR SHARE before locking ticket to match GuildEnrollments#leave order.
+        var configOpt = tickets.findActiveConfigurationForShare(guildId);
+        if (configOpt.isEmpty()) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.NotConfigured());
+        }
+        var config = configOpt.get();
+        var ticketOpt = tickets.findByGuildAndChannelForUpdate(guildId, channelId);
+        if (ticketOpt.isEmpty()) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.NotATicket());
+        }
+        var ticket = ticketOpt.get();
+        if (!isEligibleCloser(ticket, config, actor)) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.Forbidden());
+        }
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        Instant leaseUntil = now.plus(TicketConstants.CLOSE_LEASE);
+        return switch (ticket.status()) {
+            case PENDING, OPEN -> startNewCloseLease(ticket, config, now, leaseUntil, actor.userId(), normalizedReason);
+            case CLOSING -> renewClosingLeaseIfExpired(ticket, config, now, leaseUntil);
+            case CLOSED -> new CloseLeaseStep.Rejected(new CloseOutcome.AlreadyClosed());
+            case CREATING -> new CloseLeaseStep.Rejected(new CloseOutcome.NotATicket());
+        };
+    }
+
+    private CloseLeaseStep acquireSystemCloseLease(UUID ticketId, @Nullable String normalizedReason) {
+        var guildIdOpt = tickets.findGuildIdById(ticketId);
+        if (guildIdOpt.isEmpty()) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.NotATicket());
+        }
+        String guildId = guildIdOpt.get();
+        if (!configuredGuilds.contains(guildId)) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.NotConfigured());
+        }
+        var configOpt = tickets.findActiveConfigurationForShare(guildId);
+        if (configOpt.isEmpty()) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.NotConfigured());
+        }
+        var ticketOpt = tickets.findByIdForUpdate(ticketId);
+        if (ticketOpt.isEmpty()) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.NotATicket());
+        }
+        var ticket = ticketOpt.get();
+        var config = configOpt.get();
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        Instant leaseUntil = now.plus(TicketConstants.CLOSE_LEASE);
+        return switch (ticket.status()) {
+            case PENDING -> startNewCloseLease(ticket, config, now, leaseUntil, null, normalizedReason);
+            case OPEN -> new CloseLeaseStep.Rejected(new CloseOutcome.TicketNotPending());
+            case CLOSING -> renewClosingLeaseIfExpired(ticket, config, now, leaseUntil);
+            case CLOSED -> new CloseLeaseStep.Rejected(new CloseOutcome.AlreadyClosed());
+            case CREATING -> new CloseLeaseStep.Rejected(new CloseOutcome.NotATicket());
+        };
+    }
+
+    private CloseLeaseStep acquireResumeCloseLease(UUID ticketId) {
+        var guildIdOpt = tickets.findGuildIdById(ticketId);
+        if (guildIdOpt.isEmpty()) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.NotATicket());
+        }
+        String guildId = guildIdOpt.get();
+        if (!configuredGuilds.contains(guildId)) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.NotConfigured());
+        }
+        var configOpt = tickets.findActiveConfigurationForShare(guildId);
+        if (configOpt.isEmpty()) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.NotConfigured());
+        }
+        var ticketOpt = tickets.findByIdForUpdate(ticketId);
+        if (ticketOpt.isEmpty()) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.NotATicket());
+        }
+        var ticket = ticketOpt.get();
+        return switch (ticket.status()) {
+            case CLOSING -> {
+                Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+                yield renewClosingLeaseIfExpired(ticket, configOpt.get(), now, now.plus(TicketConstants.CLOSE_LEASE));
+            }
+            case CLOSED -> new CloseLeaseStep.Rejected(new CloseOutcome.AlreadyClosed());
+            case CREATING, PENDING, OPEN -> new CloseLeaseStep.Rejected(new CloseOutcome.NotATicket());
+        };
+    }
+
+    private CloseLeaseStep startNewCloseLease(TicketRecord ticket, TicketConfiguration config,
+                                              Instant now, Instant leaseUntil,
+                                              @Nullable String closerId, @Nullable String normalizedReason) {
+        var request = new TicketRepository.CloseStartRequest(
+                ticket.id(), ticket.status(), leaseUntil, now, closerId, normalizedReason, now);
+        return tickets.startClosing(request)
+                .<CloseLeaseStep>map(started -> new CloseLeaseStep.Acquired(started, config, leaseUntil))
+                .orElseGet(() -> new CloseLeaseStep.Rejected(new CloseOutcome.InProgress()));
+    }
+
+    private CloseLeaseStep renewClosingLeaseIfExpired(TicketRecord ticket, TicketConfiguration config,
+                                                      Instant now, Instant leaseUntil) {
+        if (ticket.inFlightUntil() != null && ticket.inFlightUntil().isAfter(now)) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.InProgress());
+        }
+        return tickets.renewCloseLease(ticket.id(), now, leaseUntil)
+                .<CloseLeaseStep>map(renewed -> new CloseLeaseStep.Acquired(renewed, config, leaseUntil))
+                .orElseGet(() -> new CloseLeaseStep.Rejected(new CloseOutcome.InProgress()));
+    }
+
+    private CloseOutcome executeClose(TicketRecord ticket, TicketConfiguration config, Instant initialLeaseUntil,
+                                      TicketCloseGateway closeGateway, TranscriptCaptureGateway captureGateway) {
+        TicketRecord current = ticket;
+        Instant leaseUntil = initialLeaseUntil;
+
+        if (!current.closeTranscriptRetained()) {
+            var capturePhase = captureAndRetainTranscript(current, config, leaseUntil, closeGateway, captureGateway);
+            if (capturePhase instanceof CapturePhaseStep.Finished(var outcome)) {
+                return outcome;
+            }
+            var retained = (CapturePhaseStep.Retained) capturePhase;
+            current = retained.ticket();
+            leaseUntil = retained.leaseUntil();
+        }
+
+        TicketRecord activeTicket = current;
+        String transcriptUrl = TranscriptUrls.canonicalUrl(
+                resolvePublicUrlBestEffort(), activeTicket.guildId(), activeTicket.ticketNumber());
+
+        if (!activeTicket.closeLogAttempted()) {
+            var logStep = attemptCloseNotice(activeTicket, leaseUntil,
+                    () -> sendCloseLogBestEffort(config.logChannelId(), activeTicket, transcriptUrl, false, closeGateway),
+                    tickets::markCloseLogAttempted);
+            if (logStep instanceof NoticePhaseStep.Failed(var outcome)) {
+                return outcome;
+            }
+            leaseUntil = ((NoticePhaseStep.Completed) logStep).leaseUntil();
+        }
+
+        if (!activeTicket.closeDmAttempted()) {
+            var dmStep = attemptCloseNotice(activeTicket, leaseUntil,
+                    () -> sendOpenerDmBestEffort(activeTicket, transcriptUrl, false, closeGateway),
+                    tickets::markCloseDmAttempted);
+            if (dmStep instanceof NoticePhaseStep.Failed(var outcome)) {
+                return outcome;
+            }
+            leaseUntil = ((NoticePhaseStep.Completed) dmStep).leaseUntil();
+        }
+
+        return deleteAndFinalizeChannel(activeTicket, leaseUntil, closeGateway);
+    }
+
+    private CapturePhaseStep captureAndRetainTranscript(TicketRecord current, TicketConfiguration config,
+                                                        Instant leaseUntil, TicketCloseGateway closeGateway,
+                                                        TranscriptCaptureGateway captureGateway) {
+        UUID ticketId = current.id();
+        String channelId = current.channelId();
+        TranscriptCaptureGateway.CaptureOutcome captureOutcome;
+        if (channelId == null) {
+            captureOutcome = new TranscriptCaptureGateway.CaptureOutcome.ChannelMissing();
+        } else {
+            try {
+                captureOutcome = captureGateway.capture(
+                        current.guildId(), channelId, current.ticketNumber(), current.closeCutoffAt());
+            } catch (RuntimeException failure) {
+                log.warn("Unexpected error capturing transcript guildId={} ticketNumber={}",
+                        current.guildId(), current.ticketNumber(), failure);
+                captureOutcome = new TranscriptCaptureGateway.CaptureOutcome.Failed(
+                        "Failed to capture ticket transcript from Discord.");
+            }
+        }
+
+        return switch (captureOutcome) {
+            case TranscriptCaptureGateway.CaptureOutcome.Failed(var reason) -> {
+                rollbackPreRetentionCloseBestEffort(ticketId, leaseUntil);
+                yield new CapturePhaseStep.Finished(new CloseOutcome.CaptureFailed(reason));
+            }
+            case TranscriptCaptureGateway.CaptureOutcome.ChannelMissing _ -> {
+                Instant deletedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+                var finalization = runBounded(writeTransactions,
+                        () -> tickets.completePreCaptureChannelMissing(ticketId, leaseUntil, deletedAt)
+                                .<CloseMutationStep>map(CloseMutationStep.Applied::new)
+                                .orElseGet(CloseMutationStep.LeaseLost::new),
+                        CloseMutationStep.StorageFailure::new);
+                if (finalization instanceof CloseMutationStep.LeaseLost) {
+                    yield new CapturePhaseStep.Finished(new CloseOutcome.InProgress());
+                }
+                if (!(finalization instanceof CloseMutationStep.Applied(var closedTicket))) {
+                    rollbackPreRetentionCloseBestEffort(ticketId, leaseUntil);
+                    yield new CapturePhaseStep.Finished(new CloseOutcome.StorageUnavailable());
+                }
+                if (configuredGuilds.contains(closedTicket.guildId())) {
+                    sendCloseLogBestEffort(config.logChannelId(), closedTicket, null, true, closeGateway);
+                    sendOpenerDmBestEffort(closedTicket, null, true, closeGateway);
+                }
+                yield new CapturePhaseStep.Finished(new CloseOutcome.Closed(closedTicket, false));
+            }
+            case TranscriptCaptureGateway.CaptureOutcome.Captured captured -> {
+                var prepared = transcripts.prepareRetention(
+                        current, captured, current.closerId(), current.closeReason(), current.closedAt());
+                Instant renewedLease = clock.instant().truncatedTo(ChronoUnit.MICROS).plus(TicketConstants.CLOSE_LEASE);
+                var retentionStep = runBounded(writeTransactions, () -> {
+                    var markedOpt = tickets.markTranscriptRetainedIfLeaseHeld(ticketId, leaseUntil, renewedLease);
+                    if (markedOpt.isEmpty()) {
+                        return new CloseMutationStep.LeaseLost();
+                    }
+                    transcripts.persistPreparedInCurrentTransaction(current, captured, prepared);
+                    return new CloseMutationStep.Applied(markedOpt.get());
+                }, CloseMutationStep.StorageFailure::new);
+                if (retentionStep instanceof CloseMutationStep.LeaseLost) {
+                    yield new CapturePhaseStep.Finished(new CloseOutcome.InProgress());
+                }
+                if (!(retentionStep instanceof CloseMutationStep.Applied(var retained))) {
+                    rollbackPreRetentionCloseBestEffort(ticketId, leaseUntil);
+                    yield new CapturePhaseStep.Finished(new CloseOutcome.StorageUnavailable());
+                }
+                try {
+                    attachmentHook.archiveBeforeDeletion(retained, captured);
+                } catch (RuntimeException failure) {
+                    log.warn("Attachment archival hook failed during close guildId={} ticketNumber={}",
+                            retained.guildId(), retained.ticketNumber(), failure);
+                }
+                yield new CapturePhaseStep.Retained(retained, renewedLease);
+            }
+        };
+    }
+
+    private NoticePhaseStep attemptCloseNotice(TicketRecord current, Instant currentLease,
+                                               Runnable sendNotice,
+                                               java.util.function.BiFunction<UUID, Instant, Boolean> markAttempted) {
+        if (!configuredGuilds.contains(current.guildId())) {
+            return new NoticePhaseStep.Failed(new CloseOutcome.NotConfigured());
+        }
+        var leaseExtend = extendHeldLease(current.id(), currentLease);
+        if (leaseExtend instanceof LeaseExtendStep.Lost) {
+            return new NoticePhaseStep.Failed(new CloseOutcome.InProgress());
+        }
+        if (!(leaseExtend instanceof LeaseExtendStep.Extended(var activeLease))) {
+            clearCloseLeaseBestEffort(current.id(), currentLease);
+            return new NoticePhaseStep.Failed(new CloseOutcome.StorageUnavailable());
+        }
+        sendNotice.run();
+        LeaseUpdateStep markStep = updateLeaseStep(current.id(),
+                () -> markAttempted.apply(current.id(), activeLease));
+        if (markStep == LeaseUpdateStep.LOST) {
+            return new NoticePhaseStep.Failed(new CloseOutcome.InProgress());
+        }
+        if (markStep == LeaseUpdateStep.STORAGE_ERROR) {
+            clearCloseLeaseBestEffort(current.id(), activeLease);
+            return new NoticePhaseStep.Failed(new CloseOutcome.StorageUnavailable());
+        }
+        return new NoticePhaseStep.Completed(activeLease);
+    }
+
+    private CloseOutcome deleteAndFinalizeChannel(TicketRecord current, Instant currentLease,
+                                                  TicketCloseGateway closeGateway) {
+        if (!configuredGuilds.contains(current.guildId())) {
+            return new CloseOutcome.NotConfigured();
+        }
+        var leaseExtend = extendHeldLease(current.id(), currentLease);
+        if (leaseExtend instanceof LeaseExtendStep.Lost) {
+            return new CloseOutcome.InProgress();
+        }
+        if (!(leaseExtend instanceof LeaseExtendStep.Extended(var activeLease))) {
+            clearCloseLeaseBestEffort(current.id(), currentLease);
+            return new CloseOutcome.StorageUnavailable();
+        }
+
+        String channelId = current.channelId();
+        TicketCloseGateway.ChannelDeleteResult deleteResult;
+        if (channelId == null) {
+            deleteResult = new TicketCloseGateway.ChannelDeleteResult.AlreadyAbsent();
+        } else {
+            try {
+                deleteResult = closeGateway.deleteTicketChannel(channelId);
+            } catch (RuntimeException failure) {
+                log.warn("Unexpected error deleting ticket channel guildId={} channelId={}",
+                        current.guildId(), channelId, failure);
+                deleteResult = new TicketCloseGateway.ChannelDeleteResult.Unavailable();
+            }
+        }
+
+        UUID ticketId = current.id();
+        return switch (deleteResult) {
+            case TicketCloseGateway.ChannelDeleteResult.Deleted _,
+                 TicketCloseGateway.ChannelDeleteResult.AlreadyAbsent _ -> {
+                Instant deletedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+                var completion = runBounded(writeTransactions, () -> {
+                    var completedOpt = tickets.completeRetainedClose(ticketId, activeLease, deletedAt);
+                    if (completedOpt.isPresent()) {
+                        return new CloseMutationStep.Applied(completedOpt.get());
+                    }
+                    var existingOpt = tickets.findById(ticketId);
+                    if (existingOpt.isPresent() && existingOpt.get().status() == TicketStatus.CLOSED) {
+                        return new CloseMutationStep.Applied(existingOpt.get());
+                    }
+                    return new CloseMutationStep.LeaseLost();
+                }, CloseMutationStep.StorageFailure::new);
+                yield switch (completion) {
+                    case CloseMutationStep.Applied(var closed) -> new CloseOutcome.Closed(closed, true);
+                    case CloseMutationStep.LeaseLost _ -> new CloseOutcome.InProgress();
+                    case CloseMutationStep.StorageFailure _ -> {
+                        clearCloseLeaseBestEffort(ticketId, activeLease);
+                        yield new CloseOutcome.StorageUnavailable();
+                    }
+                };
+            }
+            case TicketCloseGateway.ChannelDeleteResult.MissingPermissions _ -> {
+                clearCloseLeaseBestEffort(ticketId, activeLease);
+                yield new CloseOutcome.DeleteFailed(
+                        "The transcript was saved, but the bot lacks Discord permissions to delete this channel. Grant Manage Channels and retry.");
+            }
+            case TicketCloseGateway.ChannelDeleteResult.Unavailable _ -> {
+                clearCloseLeaseBestEffort(ticketId, activeLease);
+                yield new CloseOutcome.DeleteFailed(
+                        "The transcript was saved, but deleting the Discord channel failed. Retry closing or wait for automatic cleanup.");
+            }
+        };
+    }
+
+    private LeaseExtendStep extendHeldLease(UUID ticketId, Instant expectedLease) {
+        Instant renewed = clock.instant().truncatedTo(ChronoUnit.MICROS).plus(TicketConstants.CLOSE_LEASE);
+        // Ensure renewed lease strictly differs when the clock has not advanced in deterministic tests,
+        // while still keeping exact TIMESTAMPTZ microsecond equality.
+        if (renewed.equals(expectedLease)) {
+            renewed = renewed.plus(1, ChronoUnit.MICROS);
+        }
+        Instant finalRenewed = renewed;
+        try {
+            boolean extended = Boolean.TRUE.equals(writeTransactions.execute(
+                    _ -> tickets.extendHeldCloseLease(ticketId, expectedLease, finalRenewed)));
+            return extended ? new LeaseExtendStep.Extended(finalRenewed) : new LeaseExtendStep.Lost();
+        } catch (DataAccessException | TransactionException | PersistenceException failure) {
+            log.warn("Failed extending close lease ticketId={}", ticketId, failure);
+            return new LeaseExtendStep.StorageError();
+        }
+    }
+
+    private void sendCloseLogBestEffort(String logChannelId, TicketRecord ticket,
+                                        @Nullable String transcriptUrl, boolean channelAlreadyDeleted,
+                                        TicketCloseGateway closeGateway) {
+        try {
+            closeGateway.logTicketClosed(logChannelId, ticket, transcriptUrl, channelAlreadyDeleted);
+        } catch (RuntimeException failure) {
+            log.warn("Failed sending ticket close log guildId={} ticketNumber={} logChannelId={}",
+                    ticket.guildId(), ticket.ticketNumber(), logChannelId, failure);
+        }
+    }
+
+    private void sendOpenerDmBestEffort(TicketRecord ticket, @Nullable String transcriptUrl,
+                                        boolean channelAlreadyDeleted, TicketCloseGateway closeGateway) {
+        try {
+            closeGateway.sendOpenerCloseDm(ticket, transcriptUrl, channelAlreadyDeleted);
+        } catch (RuntimeException failure) {
+            log.warn("Failed sending ticket close DM guildId={} ticketNumber={} openerId={}",
+                    ticket.guildId(), ticket.ticketNumber(), ticket.openerId(), failure);
+        }
+    }
+
+    private LeaseUpdateStep updateLeaseStep(UUID ticketId, Supplier<Boolean> action) {
+        try {
+            boolean updated = Boolean.TRUE.equals(writeTransactions.execute(_ -> action.get()));
+            return updated ? LeaseUpdateStep.UPDATED : LeaseUpdateStep.LOST;
+        } catch (DataAccessException | TransactionException | PersistenceException failure) {
+            log.warn("Failed updating close progress ticketId={}", ticketId, failure);
+            return LeaseUpdateStep.STORAGE_ERROR;
+        }
+    }
+
+    private void rollbackPreRetentionCloseBestEffort(UUID ticketId, Instant expectedLease) {
+        try {
+            writeTransactions.executeWithoutResult(_ -> tickets.rollbackPreRetentionClose(ticketId, expectedLease));
+        } catch (DataAccessException | TransactionException | PersistenceException failure) {
+            log.warn("Failed rolling back pre-retention ticket close {}", ticketId, failure);
+        }
+    }
+
+    private void clearCloseLeaseBestEffort(UUID ticketId, Instant expectedLease) {
+        try {
+            writeTransactions.executeWithoutResult(_ -> tickets.clearCloseLease(ticketId, expectedLease));
+        } catch (DataAccessException | TransactionException | PersistenceException failure) {
+            log.warn("Failed clearing in-flight close lease for ticket {}", ticketId, failure);
+        }
+    }
+
+    private @Nullable String resolvePublicUrlBestEffort() {
+        try {
+            return installationConfiguration.read().publicUrl();
+        } catch (RuntimeException failure) {
+            log.warn("Failed reading installation publicUrl for transcript links", failure);
+            return null;
         }
     }
 
@@ -631,8 +1226,51 @@ public class TicketService {
             @org.jspecify.annotations.Nullable String channelId,
             boolean channelAvailable,
             Instant createdAt,
-            @org.jspecify.annotations.Nullable Instant closedAt
+            @org.jspecify.annotations.Nullable Instant closedAt,
+            @org.jspecify.annotations.Nullable String transcriptUrl
     ) {}
+
+    public sealed interface CloseButtonCheck {
+        record ShowModal(String guildId, String channelId, int ticketNumber) implements CloseButtonCheck {}
+
+        record ResumeCleanup() implements CloseButtonCheck {}
+
+        record InProgress() implements CloseButtonCheck {}
+
+        record AlreadyClosed() implements CloseButtonCheck {}
+
+        record NotConfigured() implements CloseButtonCheck {}
+
+        record Forbidden() implements CloseButtonCheck {}
+
+        record NotATicket() implements CloseButtonCheck {}
+
+        record StorageUnavailable() implements CloseButtonCheck {}
+    }
+
+    public sealed interface CloseOutcome {
+        record Closed(TicketRecord ticket, boolean transcriptRetained) implements CloseOutcome {}
+
+        record AlreadyClosed() implements CloseOutcome {}
+
+        record InProgress() implements CloseOutcome {}
+
+        record NotConfigured() implements CloseOutcome {}
+
+        record Forbidden() implements CloseOutcome {}
+
+        record NotATicket() implements CloseOutcome {}
+
+        record TicketNotPending() implements CloseOutcome {}
+
+        record InvalidReason(String message) implements CloseOutcome {}
+
+        record CaptureFailed(String reason) implements CloseOutcome {}
+
+        record DeleteFailed(String message) implements CloseOutcome {}
+
+        record StorageUnavailable() implements CloseOutcome {}
+    }
 
     public sealed interface ListOutcome {
         record Listed(List<TicketListEntry> entries, int page, int totalPages, int totalCount) implements ListOutcome {}
@@ -709,5 +1347,46 @@ public class TicketService {
         record LeaseLost(boolean deleteUnadoptedChannel) implements FinalizationStep {}
 
         record StorageFailure() implements FinalizationStep {}
+    }
+
+    private sealed interface CloseLeaseStep {
+        record Acquired(TicketRecord ticket, TicketConfiguration configuration,
+                        Instant leaseUntil) implements CloseLeaseStep {}
+
+        record Rejected(CloseOutcome outcome) implements CloseLeaseStep {}
+    }
+
+    private sealed interface CloseMutationStep {
+        record Applied(TicketRecord ticket) implements CloseMutationStep {}
+
+        record LeaseLost() implements CloseMutationStep {}
+
+        record StorageFailure() implements CloseMutationStep {}
+    }
+
+    private sealed interface CapturePhaseStep {
+        record Retained(TicketRecord ticket, Instant leaseUntil) implements CapturePhaseStep {}
+
+        record Finished(CloseOutcome outcome) implements CapturePhaseStep {}
+    }
+
+    private sealed interface NoticePhaseStep {
+        record Completed(Instant leaseUntil) implements NoticePhaseStep {}
+
+        record Failed(CloseOutcome outcome) implements NoticePhaseStep {}
+    }
+
+    private sealed interface LeaseExtendStep {
+        record Extended(Instant leaseUntil) implements LeaseExtendStep {}
+
+        record Lost() implements LeaseExtendStep {}
+
+        record StorageError() implements LeaseExtendStep {}
+    }
+
+    private enum LeaseUpdateStep {
+        UPDATED,
+        LOST,
+        STORAGE_ERROR
     }
 }

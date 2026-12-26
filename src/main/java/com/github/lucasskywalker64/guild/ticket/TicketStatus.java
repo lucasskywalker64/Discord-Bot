@@ -4,5 +4,6 @@ public enum TicketStatus {
     CREATING,
     PENDING,
     OPEN,
+    CLOSING,
     CLOSED
 }

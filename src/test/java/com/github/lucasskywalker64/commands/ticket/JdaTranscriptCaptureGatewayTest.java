@@ -37,6 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -118,6 +119,38 @@ class JdaTranscriptCaptureGatewayTest {
         var gateway = new JdaTranscriptCaptureGateway(guild, (_, _) -> List.of());
         var captured = assertInstanceOf(CaptureOutcome.Captured.class, gateway.capture(GUILD_ID, CHANNEL_ID, 8));
         assertTrue(captured.messages().isEmpty());
+    }
+
+    @Test
+    void enforcesSnapshotCutoffAndReturnsChannelMissingOnUnknownChannel() {
+        Guild guild = mockGuild();
+        TextChannel channel = mock(TextChannel.class);
+        when(guild.getTextChannelById(CHANNEL_ID)).thenReturn(channel);
+        when(channel.getName()).thenReturn("ticket-cutoff");
+
+        Instant cutoff = Instant.parse("2026-11-21T12:00:10Z");
+        Message beforeCutoff = mockMessage("1001", "201", "User", false, "before",
+                Instant.parse("2026-11-21T12:00:05Z"));
+        Message atCutoff = mockMessage("1002", "201", "User", false, "at", cutoff);
+        Message afterCutoff = mockMessage("1003", "201", "User", false, "after",
+                Instant.parse("2026-11-21T12:00:15Z"));
+
+        MessageHistory cutoffHistory = mock(MessageHistory.class);
+        when(cutoffHistory.getRetrievedHistory()).thenReturn(List.of(afterCutoff, atCutoff, beforeCutoff));
+        MessageHistory.MessageRetrieveAction retrieveBefore = mockRetrieveAction(cutoffHistory);
+        when(channel.getHistoryBefore(anyLong(), eq(100))).thenReturn(retrieveBefore);
+
+        var gateway = new JdaTranscriptCaptureGateway(guild, (_, _) -> List.of());
+        var captured = assertInstanceOf(CaptureOutcome.Captured.class,
+                gateway.capture(GUILD_ID, CHANNEL_ID, 12, cutoff));
+        assertEquals(List.of("before", "at"), captured.messages().stream().map(m -> m.content()).toList());
+
+        var unknownChannelErr = ErrorResponseException.create(
+                ErrorResponse.UNKNOWN_CHANNEL, new Response(new java.io.IOException("deleted"), Set.of()));
+        MessageHistory.MessageRetrieveAction failing = mockFailingRetrieveAction(unknownChannelErr);
+        when(channel.getHistoryBefore(anyLong(), eq(100))).thenReturn(failing);
+        assertInstanceOf(CaptureOutcome.ChannelMissing.class,
+                gateway.capture(GUILD_ID, CHANNEL_ID, 12, cutoff));
     }
 
     @Test

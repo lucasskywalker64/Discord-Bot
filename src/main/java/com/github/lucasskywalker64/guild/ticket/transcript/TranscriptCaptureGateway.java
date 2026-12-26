@@ -2,13 +2,18 @@ package com.github.lucasskywalker64.guild.ticket.transcript;
 
 import org.jspecify.annotations.Nullable;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
 public interface TranscriptCaptureGateway {
 
-    CaptureOutcome capture(String guildId, String channelId, int ticketNumber);
+    default CaptureOutcome capture(String guildId, String channelId, int ticketNumber) {
+        return capture(guildId, channelId, ticketNumber, null);
+    }
+
+    CaptureOutcome capture(String guildId, String channelId, int ticketNumber, @Nullable Instant cutoffAt);
 
     sealed interface CaptureOutcome {
 
@@ -24,6 +29,9 @@ public interface TranscriptCaptureGateway {
                 messages = messages == null ? List.of() : List.copyOf(messages);
                 channelViewerIds = channelViewerIds == null ? Set.of() : Set.copyOf(channelViewerIds);
             }
+        }
+
+        record ChannelMissing() implements CaptureOutcome {
         }
 
         record Failed(String reason) implements CaptureOutcome {

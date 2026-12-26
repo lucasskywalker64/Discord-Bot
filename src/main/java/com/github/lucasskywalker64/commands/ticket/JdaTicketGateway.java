@@ -177,9 +177,13 @@ public final class JdaTicketGateway implements TicketDiscordGateway {
                         .setColor(TicketConstants.TICKET_EMBED_COLOR)
                         .setDescription(introDescription)
                         .build();
-                var row = ActionRow.of(Button.success(
-                        TicketConstants.CLAIM_TICKET_BUTTON_ID,
-                        TicketConstants.CLAIM_TICKET_BUTTON_LABEL));
+                var row = ActionRow.of(
+                        Button.danger(
+                                TicketConstants.CLOSE_TICKET_BUTTON_ID,
+                                TicketConstants.CLOSE_TICKET_BUTTON_LABEL),
+                        Button.success(
+                                TicketConstants.CLAIM_TICKET_BUTTON_ID,
+                                TicketConstants.CLAIM_TICKET_BUTTON_LABEL));
                 channel.sendMessage("-# ||<@&" + supportRoleId + ">||")
                         .setEmbeds(embed)
                         .setComponents(row)
