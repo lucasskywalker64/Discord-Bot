@@ -12,7 +12,12 @@ import org.springframework.stereotype.Component;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 @Component
 public class TranscriptHtmlRenderer {
@@ -21,9 +26,21 @@ public class TranscriptHtmlRenderer {
             DateTimeFormatter.ofPattern("MMMM d, yyyy, HH:mm 'UTC'", Locale.ROOT).withZone(ZoneOffset.UTC);
     private static final long BYTES_PER_KB = 1024L;
     private static final long BYTES_PER_MB = 1_048_576L;
+    private static final Set<String> SAFE_INLINE_IMAGE_TYPES = Set.of(
+            "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif");
 
     public String renderTranscript(TranscriptSnapshot snapshot, String readerUsername,
                                    String csrfToken, String returnPath) {
+        return renderTranscript(snapshot, Map.of(), false, readerUsername, csrfToken, returnPath);
+    }
+
+    public String renderTranscript(TranscriptSnapshot snapshot,
+                                   Map<String, TicketAttachmentRecord> attachmentsById,
+                                   boolean storageEnabled,
+                                   String readerUsername,
+                                   String csrfToken,
+                                   String returnPath) {
+        Map<String, TicketAttachmentRecord> safeAttachments = attachmentsById == null ? Map.of() : attachmentsById;
         var html = new StringBuilder(4096);
         String title = "Transcript for #" + snapshot.channelName();
         appendDocumentStart(html, title, true);
@@ -52,6 +69,7 @@ public class TranscriptHtmlRenderer {
         html.append("</header>\n");
 
         html.append("<main class=\"message-list\" aria-label=\"Transcript messages\">\n");
+        Set<String> renderedAttachmentIds = new LinkedHashSet<>();
         if (snapshot.messages().isEmpty()) {
             html.append("<section class=\"empty-state\">\n");
             html.append("  <h2>No messages in this transcript</h2>\n");
@@ -59,9 +77,10 @@ public class TranscriptHtmlRenderer {
             html.append("</section>\n");
         } else {
             for (Message message : snapshot.messages()) {
-                appendMessage(html, message);
+                appendMessage(html, snapshot, message, safeAttachments, storageEnabled, renderedAttachmentIds);
             }
         }
+        appendAdditionalArchivedAttachments(html, snapshot, safeAttachments, storageEnabled, renderedAttachmentIds);
         html.append("</main>\n");
         html.append("</div>\n");
         html.append("<script src=\"").append(TranscriptUrls.ASSETS_PREFIX).append("transcript.js\" defer></script>\n");
@@ -133,6 +152,23 @@ public class TranscriptHtmlRenderer {
         return html.toString();
     }
 
+    public String renderAttachmentStorageUnavailablePage(@Nullable String returnPath) {
+        var html = new StringBuilder(1024);
+        appendDocumentStart(html, "Attachment unavailable", false);
+        html.append("<body class=\"status-page\">\n");
+        html.append("<main class=\"status-card\">\n");
+        html.append("  <p class=\"eyebrow\">Ticket Transcripts</p>\n");
+        html.append("  <h1>Attachment temporarily unavailable</h1>\n");
+        html.append("  <p class=\"status-copy\">Attachment storage is currently disabled or unreachable for this bot installation. Please try again later.</p>\n");
+        if (returnPath != null && TranscriptUrls.isValidReturnPath(returnPath)) {
+            html.append("  <a class=\"secondary-button\" href=\"").append(esc(returnPath))
+                    .append("\">Back to transcript</a>\n");
+        }
+        html.append("</main>\n");
+        html.append("</body>\n</html>\n");
+        return html.toString();
+    }
+
     private static void appendDocumentStart(StringBuilder html, String title, boolean includeTranscriptMeta) {
         html.append("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
         html.append("  <meta charset=\"UTF-8\">\n");
@@ -158,7 +194,9 @@ public class TranscriptHtmlRenderer {
         html.append("  </div>\n");
     }
 
-    private static void appendMessage(StringBuilder html, Message message) {
+    private static void appendMessage(StringBuilder html, TranscriptSnapshot snapshot, Message message,
+                                      Map<String, TicketAttachmentRecord> attachmentsById, boolean storageEnabled,
+                                      Set<String> renderedAttachmentIds) {
         html.append("<article class=\"message-group\"");
         if (message.id() != null && !message.id().isBlank()) {
             html.append(" id=\"msg-").append(esc(message.id())).append("\"");
@@ -214,7 +252,8 @@ public class TranscriptHtmlRenderer {
         }
 
         for (Attachment attachment : message.attachments()) {
-            appendAttachmentPlaceholder(html, attachment);
+            renderedAttachmentIds.add(attachment.id());
+            appendAttachment(html, snapshot, attachment, attachmentsById.get(attachment.id()), storageEnabled);
         }
 
         html.append("  </div>\n");
@@ -341,21 +380,142 @@ public class TranscriptHtmlRenderer {
         html.append("</div>\n");
     }
 
-    private static void appendAttachmentPlaceholder(StringBuilder html, Attachment attachment) {
+    private static void appendAdditionalArchivedAttachments(StringBuilder html, TranscriptSnapshot snapshot,
+                                                            Map<String, TicketAttachmentRecord> attachmentsById,
+                                                            boolean storageEnabled, Set<String> renderedAttachmentIds) {
+        List<TicketAttachmentRecord> additional = new ArrayList<>();
+        for (TicketAttachmentRecord record : attachmentsById.values()) {
+            if (record.status() == TicketAttachmentStatus.ARCHIVED
+                    && !renderedAttachmentIds.contains(record.attachmentId())) {
+                additional.add(record);
+            }
+        }
+        if (additional.isEmpty()) {
+            return;
+        }
+        html.append("<section class=\"additional-attachments\" aria-label=\"Additional archived attachments\">\n");
+        html.append("  <h2>Additional archived attachments</h2>\n");
+        for (TicketAttachmentRecord record : additional) {
+            var meta = new Attachment(record.attachmentId(), record.originalFileName(),
+                    record.contentType(), record.advertisedSize());
+            appendAttachment(html, snapshot, meta, record, storageEnabled);
+        }
+        html.append("</section>\n");
+    }
+
+    private static void appendAttachment(StringBuilder html, TranscriptSnapshot snapshot, Attachment attachment,
+                                         @Nullable TicketAttachmentRecord record, boolean storageEnabled) {
+        String displayName = record != null ? record.originalFileName() : attachment.fileName();
+        long displaySize = (record != null && record.status() == TicketAttachmentStatus.ARCHIVED
+                && record.storedSize() != null) ? record.storedSize() : attachment.size();
+        @Nullable String rawContentType = record != null ? record.contentType() : attachment.contentType();
+        String mimeDisplay = (rawContentType != null && !rawContentType.isBlank())
+                ? rawContentType.strip() : "Unknown file type";
+
+        if (record != null && record.status() == TicketAttachmentStatus.ARCHIVED && storageEnabled
+                && TranscriptUrls.isValidDiscordId(attachment.id())) {
+            String downloadHref = TranscriptUrls.attachmentPath(
+                    snapshot.guildId(), snapshot.ticketNumber(), attachment.id());
+            MediaKind kind = classifyMedia(rawContentType);
+            if (kind == MediaKind.FILE) {
+                html.append("    <div class=\"message-attachment attachment-file\" data-attachment-id=\"")
+                        .append(esc(attachment.id())).append("\">\n");
+                appendAttachmentMeta(html, displayName, displaySize, mimeDisplay);
+                html.append("      <a class=\"attachment-download\" href=\"").append(esc(downloadHref))
+                        .append("\">Download</a>\n");
+                html.append("    </div>\n");
+                return;
+            }
+            html.append("    <div class=\"message-attachment attachment-media attachment-")
+                    .append(kind.cssKind()).append("-card\" data-attachment-id=\"")
+                    .append(esc(attachment.id())).append("\" data-media-kind=\"").append(kind.cssKind()).append("\">\n");
+            html.append("      <div class=\"attachment-preview\">\n");
+            switch (kind) {
+                case IMAGE -> html.append("        <img class=\"attachment-image\" alt=\"")
+                        .append(esc(displayName)).append("\" loading=\"lazy\" hidden>\n");
+                case VIDEO -> html.append("        <video class=\"attachment-video\" controls preload=\"metadata\" hidden></video>\n");
+                case AUDIO -> html.append("        <audio class=\"attachment-audio\" controls preload=\"metadata\" hidden></audio>\n");
+                case FILE -> {
+                }
+            }
+            html.append("        <span class=\"attachment-preview-status\" hidden></span>\n");
+            html.append("      </div>\n");
+            html.append("      <div class=\"attachment-footer\">\n");
+            appendAttachmentMeta(html, displayName, displaySize, mimeDisplay);
+            html.append("        <a class=\"attachment-download\" href=\"").append(esc(downloadHref))
+                    .append("\">Download</a>\n");
+            html.append("      </div>\n");
+            html.append("    </div>\n");
+            return;
+        }
+
+        String statusLabel = resolveUnavailableLabel(record, storageEnabled);
         html.append("    <div class=\"message-attachment attachment-unavailable\" data-attachment-id=\"")
                 .append(esc(attachment.id())).append("\">\n");
-        html.append("      <div class=\"attachment-meta\">\n");
-        html.append("        <span class=\"attachment-name\">").append(esc(attachment.fileName())).append("</span>\n");
-        html.append("        <span class=\"attachment-details\">").append(esc(formatFileSize(attachment.size())));
-        if (attachment.contentType() != null && !attachment.contentType().isBlank()) {
-            html.append(" &middot; ").append(esc(attachment.contentType()));
-        } else {
-            html.append(" &middot; Unknown file type");
-        }
-        html.append("</span>\n");
-        html.append("      </div>\n");
-        html.append("      <span class=\"attachment-status\">Attachment not archived</span>\n");
+        appendAttachmentMeta(html, displayName, displaySize, mimeDisplay);
+        html.append("      <span class=\"attachment-status\">").append(esc(statusLabel)).append("</span>\n");
         html.append("    </div>\n");
+    }
+
+    private static void appendAttachmentMeta(StringBuilder html, String displayName,
+                                             long displaySize, String mimeDisplay) {
+        html.append("      <div class=\"attachment-meta\">\n");
+        html.append("        <span class=\"attachment-name\">").append(esc(displayName)).append("</span>\n");
+        html.append("        <span class=\"attachment-details\">").append(esc(formatFileSize(displaySize)))
+                .append(" &middot; ").append(esc(mimeDisplay)).append("</span>\n");
+        html.append("      </div>\n");
+    }
+
+    private static String resolveUnavailableLabel(@Nullable TicketAttachmentRecord record, boolean storageEnabled) {
+        if (record == null) {
+            return "Attachment not archived";
+        }
+        return switch (record.status()) {
+            case ARCHIVED -> storageEnabled ? "Attachment unavailable" : "Attachment storage unavailable";
+            case SKIPPED -> (record.failureReason() != null && !record.failureReason().isBlank())
+                    ? record.failureReason() : "Attachment skipped";
+            case FAILED -> (record.failureReason() != null && !record.failureReason().isBlank())
+                    ? record.failureReason() : "Attachment upload failed";
+        };
+    }
+
+    private static MediaKind classifyMedia(@Nullable String rawContentType) {
+        if (rawContentType == null || rawContentType.isBlank()) {
+            return MediaKind.FILE;
+        }
+        String base = rawContentType.strip();
+        int semi = base.indexOf(';');
+        if (semi >= 0) {
+            base = base.substring(0, semi).strip();
+        }
+        base = base.toLowerCase(Locale.ROOT);
+        if (SAFE_INLINE_IMAGE_TYPES.contains(base)) {
+            return MediaKind.IMAGE;
+        }
+        if (base.startsWith("video/")) {
+            return MediaKind.VIDEO;
+        }
+        if (base.startsWith("audio/")) {
+            return MediaKind.AUDIO;
+        }
+        return MediaKind.FILE;
+    }
+
+    private enum MediaKind {
+        IMAGE("image"),
+        VIDEO("video"),
+        AUDIO("audio"),
+        FILE("file");
+
+        private final String cssKind;
+
+        MediaKind(String cssKind) {
+            this.cssKind = cssKind;
+        }
+
+        String cssKind() {
+            return cssKind;
+        }
     }
 
     private static String renderTime(Instant instant) {

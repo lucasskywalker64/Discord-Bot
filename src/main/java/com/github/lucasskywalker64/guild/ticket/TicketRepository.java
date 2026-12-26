@@ -31,15 +31,15 @@ public class TicketRepository {
             "id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id, "
                     + "in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at, "
                     + "claimer_id, claimed_at, closer_id, close_reason, close_prior_status, "
-                    + "close_cutoff_at, close_transcript_retained, close_log_attempted, "
-                    + "close_dm_attempted, close_channel_deleted_at";
+                    + "close_cutoff_at, close_transcript_retained, close_attachments_attempted, "
+                    + "close_log_attempted, close_dm_attempted, close_channel_deleted_at";
 
     private static final String ALIASED_TICKET_COLUMNS =
             "t.id, t.guild_id, t.ticket_number, t.opener_id, t.channel_id, t.status, t.correlation_id, "
                     + "t.in_flight_until, t.created_at, t.first_reply_deadline_at, t.opened_at, t.closed_at, "
                     + "t.claimer_id, t.claimed_at, t.closer_id, t.close_reason, t.close_prior_status, "
-                    + "t.close_cutoff_at, t.close_transcript_retained, t.close_log_attempted, "
-                    + "t.close_dm_attempted, t.close_channel_deleted_at";
+                    + "t.close_cutoff_at, t.close_transcript_retained, t.close_attachments_attempted, "
+                    + "t.close_log_attempted, t.close_dm_attempted, t.close_channel_deleted_at";
 
     private static final RowMapper<TicketRecord> TICKET_MAPPER = (rs, _) -> new TicketRecord(
             rs.getObject("id", UUID.class),
@@ -61,6 +61,7 @@ public class TicketRepository {
             toTicketStatus(rs.getString("close_prior_status")),
             toInstant(rs.getTimestamp("close_cutoff_at")),
             rs.getBoolean("close_transcript_retained"),
+            rs.getBoolean("close_attachments_attempted"),
             rs.getBoolean("close_log_attempted"),
             rs.getBoolean("close_dm_attempted"),
             toInstant(rs.getTimestamp("close_channel_deleted_at"))
@@ -230,7 +231,7 @@ public class TicketRepository {
                 Timestamp.from(inFlightUntil), Timestamp.from(createdAt));
         return new TicketRecord(id, guildId, ticketNumber, openerId, null, TicketStatus.CREATING,
                 correlationId, inFlightUntil, createdAt, null, null, null, null, null,
-                null, null, null, null, false, false, false, null);
+                null, null, null, null, false, false, false, false, null);
     }
 
     public void renewReservationLease(UUID ticketId, Instant inFlightUntil) {
@@ -431,6 +432,15 @@ public class TicketRepository {
                 WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ?
                 RETURNING\s""" + TICKET_COLUMNS, TICKET_MAPPER,
                 Timestamp.from(renewedLeaseUntil), ticketId, Timestamp.from(expectedLease)).stream().findFirst();
+    }
+
+    public boolean markCloseAttachmentsAttempted(UUID ticketId, Instant expectedLease, Instant newLeaseUntil) {
+        return db.update("""
+                UPDATE ticket
+                SET close_attachments_attempted = TRUE,
+                    in_flight_until = ?
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ?
+                """, Timestamp.from(newLeaseUntil), ticketId, Timestamp.from(expectedLease)) == 1;
     }
 
     public boolean claimCloseLogAttempt(UUID ticketId, Instant expectedLease, Instant newLeaseUntil) {

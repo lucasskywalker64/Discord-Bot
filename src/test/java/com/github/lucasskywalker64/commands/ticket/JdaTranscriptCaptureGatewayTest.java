@@ -1,6 +1,7 @@
 package com.github.lucasskywalker64.commands.ticket;
 
 import com.github.lucasskywalker64.commands.ticket.JdaTranscriptCaptureGateway.ChannelOverwrite;
+import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptCaptureGateway.AttachmentSourceLookup;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptCaptureGateway.CaptureOutcome;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
@@ -299,6 +300,56 @@ class JdaTranscriptCaptureGatewayTest {
         assertTrue(captured.messages().getFirst().mentions().users().isEmpty());
         assertTrue(captured.messages().getFirst().mentions().roles().isEmpty());
         assertTrue(captured.messages().getFirst().mentions().channels().isEmpty());
+    }
+
+    @Test
+    void fetchesAttachmentSourcesForCrashResumeAndMapsMissingMessageChannelAndErrors() throws Exception {
+        Guild guild = mockGuild();
+        TextChannel channel = mock(TextChannel.class);
+        when(guild.getTextChannelById(CHANNEL_ID)).thenReturn(channel);
+
+        Message msg = mockMessage("4001", "201", "Alice", false, "hi", Instant.parse("2026-11-21T12:00:00Z"));
+        Message.Attachment att = mock(Message.Attachment.class);
+        var proxy = mock(net.dv8tion.jda.api.utils.NamedAttachmentProxy.class);
+        when(att.getId()).thenReturn("5001");
+        when(att.getProxy()).thenReturn(proxy);
+        when(proxy.download()).thenReturn(java.util.concurrent.CompletableFuture.completedFuture(
+                new java.io.ByteArrayInputStream("ok".getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+        when(msg.getAttachments()).thenReturn(List.of(att));
+
+        RestAction<Message> okAction = mockRestAction(msg);
+        when(channel.retrieveMessageById("4001")).thenReturn(okAction);
+
+        RestAction<Message> missingMsgAction = mock(RestAction.class);
+        when(missingMsgAction.timeout(anyLong(), any())).thenReturn(missingMsgAction);
+        when(missingMsgAction.complete()).thenThrow(ErrorResponseException.create(
+                ErrorResponse.UNKNOWN_MESSAGE, new Response(null, 404, "Not Found", -1, Set.of())));
+        when(channel.retrieveMessageById("4002")).thenReturn(missingMsgAction);
+
+        var gateway = new JdaTranscriptCaptureGateway(guild, (_, _) -> List.of());
+        var found = assertInstanceOf(AttachmentSourceLookup.Found.class,
+                gateway.fetchAttachmentSources(GUILD_ID, CHANNEL_ID, new java.util.LinkedHashSet<>(List.of("4001", "4002"))));
+        assertEquals(Set.of("5001"), found.sources().keySet());
+        try (var stream = found.sources().get("5001").openStream(java.time.Duration.ofSeconds(5))) {
+            assertEquals("ok", new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+        }
+
+        // Unknown channel returns ChannelMissing.
+        RestAction<Message> missingChannelAction = mock(RestAction.class);
+        when(missingChannelAction.timeout(anyLong(), any())).thenReturn(missingChannelAction);
+        when(missingChannelAction.complete()).thenThrow(ErrorResponseException.create(
+                ErrorResponse.UNKNOWN_CHANNEL, new Response(null, 404, "Not Found", -1, Set.of())));
+        when(channel.retrieveMessageById("4003")).thenReturn(missingChannelAction);
+        assertInstanceOf(AttachmentSourceLookup.ChannelMissing.class,
+                gateway.fetchAttachmentSources(GUILD_ID, CHANNEL_ID, Set.of("4003")));
+
+        // Transient Discord error returns Unavailable.
+        RestAction<Message> errorAction = mock(RestAction.class);
+        when(errorAction.timeout(anyLong(), any())).thenReturn(errorAction);
+        when(errorAction.complete()).thenThrow(new IllegalStateException("timeout"));
+        when(channel.retrieveMessageById("4004")).thenReturn(errorAction);
+        assertInstanceOf(AttachmentSourceLookup.Unavailable.class,
+                gateway.fetchAttachmentSources(GUILD_ID, CHANNEL_ID, Set.of("4004")));
     }
 
     private static Guild mockGuild() {

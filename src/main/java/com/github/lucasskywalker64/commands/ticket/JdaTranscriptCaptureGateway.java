@@ -33,6 +33,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.awt.Color;
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -46,7 +47,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -133,13 +136,88 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         }
 
         List<TranscriptSnapshot.Message> mappedMessages = new ArrayList<>(rawMessages.size());
+        Map<String, AttachmentDownloader> attachmentSources = new LinkedHashMap<>();
         for (Message msg : rawMessages) {
             mappedMessages.add(mapMessage(msg, knownUserNames));
+            for (Message.Attachment att : msg.getAttachments()) {
+                attachmentSources.putIfAbsent(att.getId(), toDownloader(att));
+            }
         }
 
         String ownerId = guild.getOwnerIdLong() > 0 ? guild.getOwnerId() : null;
         String botUserId = resolveBotUserId();
-        return new CaptureOutcome.Captured(channel.getName(), ownerId, botUserId, mappedMessages, channelViewers);
+        return new CaptureOutcome.Captured(
+                channel.getName(), ownerId, botUserId, mappedMessages, channelViewers, attachmentSources);
+    }
+
+    @Override
+    public AttachmentSourceLookup fetchAttachmentSources(String guildId, String channelId, Set<String> messageIds) {
+        if (!guild.getId().equals(guildId)) {
+            return new AttachmentSourceLookup.Unavailable("Guild mismatch during attachment lookup");
+        }
+        if (messageIds == null || messageIds.isEmpty()) {
+            return new AttachmentSourceLookup.Found(Map.of());
+        }
+        TextChannel channel = guild.getTextChannelById(channelId);
+        if (channel == null) {
+            return verifyMissingChannel(channelId) instanceof CaptureOutcome.ChannelMissing
+                    ? new AttachmentSourceLookup.ChannelMissing()
+                    : new AttachmentSourceLookup.Unavailable("Ticket channel is unavailable");
+        }
+        Map<String, AttachmentDownloader> sources = new LinkedHashMap<>();
+        long timeoutMs = REQUEST_TIMEOUT.toMillis();
+        for (String messageId : messageIds) {
+            if (!TranscriptUrls.isValidDiscordId(messageId)) {
+                continue;
+            }
+            try {
+                Message msg = channel.retrieveMessageById(messageId)
+                        .timeout(timeoutMs, TimeUnit.MILLISECONDS)
+                        .complete();
+                if (msg != null) {
+                    for (Message.Attachment att : msg.getAttachments()) {
+                        sources.putIfAbsent(att.getId(), toDownloader(att));
+                    }
+                }
+            } catch (ErrorResponseException err) {
+                ErrorResponse response = err.getErrorResponse();
+                if (response == ErrorResponse.UNKNOWN_CHANNEL) {
+                    return new AttachmentSourceLookup.ChannelMissing();
+                }
+                if (response == ErrorResponse.UNKNOWN_MESSAGE) {
+                    continue;
+                }
+                log.warn("Failed retrieving message attachments guildId={} channelId={} messageId={}",
+                        guildId, channelId, messageId, err);
+                return new AttachmentSourceLookup.Unavailable("Failed retrieving message attachments from Discord");
+            } catch (RuntimeException failure) {
+                log.warn("Failed retrieving message attachments guildId={} channelId={} messageId={}",
+                        guildId, channelId, messageId, failure);
+                return new AttachmentSourceLookup.Unavailable("Failed retrieving message attachments from Discord");
+            }
+        }
+        return new AttachmentSourceLookup.Found(sources);
+    }
+
+    private static AttachmentDownloader toDownloader(Message.Attachment attachment) {
+        return timeout -> {
+            try {
+                return attachment.getProxy().download()
+                        .get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
+            } catch (TimeoutException ex) {
+                throw new IOException("Timed out opening Discord attachment download stream", ex);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted opening Discord attachment download stream", ex);
+            } catch (ExecutionException ex) {
+                Throwable cause = ex.getCause();
+                if (cause instanceof IOException io) {
+                    throw io;
+                }
+                throw new IOException("Failed opening Discord attachment download stream",
+                        cause == null ? ex : cause);
+            }
+        };
     }
 
     private CaptureOutcome verifyMissingChannel(String channelId) {

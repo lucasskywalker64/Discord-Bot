@@ -167,12 +167,21 @@ public class TranscriptService {
     }
 
     public boolean isAuthorizedReader(String guildId, int ticketNumber, String discordUserId) {
+        return findAuthorizedTicketId(guildId, ticketNumber, discordUserId).isPresent();
+    }
+
+    public Optional<UUID> findAuthorizedTicketId(String guildId, int ticketNumber, String discordUserId) {
         if (!TranscriptUrls.isValidDiscordId(guildId) || !TranscriptUrls.isValidTicketNumber(ticketNumber)
                 || !TranscriptUrls.isValidDiscordId(discordUserId)) {
-            return false;
+            return Optional.empty();
         }
-        return Boolean.TRUE.equals(
-                readOnlyTx.execute(_ -> transcripts.isAuthorizedReader(guildId, ticketNumber, discordUserId)));
+        return readOnlyTx.execute(_ -> transcripts.findAuthorizedTicketId(guildId, ticketNumber, discordUserId));
+    }
+
+    public Optional<TranscriptSnapshot> findSnapshotByTicketId(UUID ticketId) {
+        Objects.requireNonNull(ticketId, "ticketId");
+        return readOnlyTx.execute(_ -> transcripts.findByTicketId(ticketId)
+                .map(stored -> deserialize(stored.snapshotJson())));
     }
 
     private InitialLookup loadTicketAndExisting(UUID ticketId) {

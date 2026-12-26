@@ -398,7 +398,58 @@ a:hover {
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-  max-width: 520px;
+  max-width: 560px;
+}
+
+.attachment-media {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.attachment-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.attachment-image,
+.attachment-video {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 360px;
+  border-radius: 6px;
+  display: block;
+  object-fit: contain;
+  background: var(--code-bg);
+}
+
+.attachment-audio {
+  width: 100%;
+  display: block;
+}
+
+.attachment-image[hidden],
+.attachment-video[hidden],
+.attachment-audio[hidden],
+.attachment-preview-status[hidden] {
+  display: none;
+}
+
+.attachment-preview-status {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.attachment-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
 .attachment-meta {
@@ -418,12 +469,44 @@ a:hover {
   color: var(--text-muted);
 }
 
+.attachment-download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  background: var(--accent);
+  color: #ffffff;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.attachment-download:hover {
+  background: var(--accent-hover);
+  text-decoration: none;
+}
+
 .attachment-status {
   font-size: 0.78rem;
   padding: 3px 8px;
   border-radius: 999px;
   border: 1px solid var(--border);
   color: var(--text-muted);
+}
+
+.additional-attachments {
+  margin-top: 8px;
+  padding: 16px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.additional-attachments h2 {
+  margin: 0 0 8px;
+  font-size: 1rem;
 }
 
 .empty-state {

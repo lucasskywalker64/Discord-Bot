@@ -29,6 +29,13 @@ public final class TranscriptUrls {
         return relativePath(guildId, ticketNumber) + "/attachments";
     }
 
+    public static String attachmentPath(String guildId, int ticketNumber, String attachmentId) {
+        if (!isValidDiscordId(attachmentId)) {
+            throw new IllegalArgumentException("Invalid attachmentId: " + attachmentId);
+        }
+        return attachmentsPath(guildId, ticketNumber) + "/" + attachmentId;
+    }
+
     public static @Nullable String canonicalUrl(@Nullable String publicUrl, String guildId, int ticketNumber) {
         validateSelector(guildId, ticketNumber);
         if (publicUrl == null || publicUrl.isBlank()) {

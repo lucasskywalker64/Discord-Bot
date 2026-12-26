@@ -82,6 +82,10 @@ _Avoid_: Rendered transcript, cached HTML.
 The immutable close-time set of raw Discord user identities authorized as **Transcript reader**s for a **Support ticket**, unaffected by later role, membership, ownership, or **Dashboard account** identity changes.
 _Avoid_: Ticket ACL, reader list.
 
+**Ticket attachment**:
+A close-time archival record for a Discord message file belonging to one retained **Support ticket**, capturing its archival outcome, original filename, and at most one authoritative object reference.
+_Avoid_: S3 key, transcript file.
+
 **Twitch account**:
 A Twitch identity that can fill the streamer role, the chat role, or both.
 

@@ -181,7 +181,7 @@ class JdaTicketCloseGatewayTest {
         return new TicketRecord(
                 UUID.randomUUID(), "100", 7, "9001", "700", TicketStatus.CLOSING,
                 UUID.randomUUID(), null, t, null, t, t, claimerId, claimerId == null ? null : t,
-                closerId, reason, TicketStatus.OPEN, t, true, false, false, null);
+                closerId, reason, TicketStatus.OPEN, t, true, false, false, false, null);
     }
 
     private static String fieldValue(MessageEmbed embed, String name) {

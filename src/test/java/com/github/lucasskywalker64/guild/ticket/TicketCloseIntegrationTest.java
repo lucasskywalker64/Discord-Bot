@@ -84,7 +84,7 @@ class TicketCloseIntegrationTest {
     @Test
     void authorizedParticipantClosesWithoutDashboardAccountAndRetainsHistoricalAccessAfterPrimaryLinkSwitch() {
         var hookCalls = new AtomicInteger();
-        TicketCloseAttachmentHook failingHook = (_, _) -> {
+        TicketCloseAttachmentHook failingHook = (_, _, _, _) -> {
             hookCalls.incrementAndGet();
             throw new IllegalStateException("S3 unavailable");
         };
@@ -562,7 +562,8 @@ class TicketCloseIntegrationTest {
             var generic = (GenericApplicationContext) context;
             generic.registerBean("testClock", Clock.class, () -> clock, bean -> bean.setPrimary(true));
             if (hook != null) {
-                generic.registerBean("testAttachmentHook", TicketCloseAttachmentHook.class, () -> hook);
+                generic.registerBean("testAttachmentHook", TicketCloseAttachmentHook.class, () -> hook,
+                        bean -> bean.setPrimary(true));
             }
         });
         var context = application.run(
