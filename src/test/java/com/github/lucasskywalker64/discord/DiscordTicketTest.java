@@ -345,13 +345,35 @@ class DiscordTicketTest {
             invokeSlash(guild, ADMIN_USER, true, "ticket-admin", "setup", List.of());
             invokeButton(guild, MEMBER_USER, TicketConstants.CREATE_TICKET_BUTTON_ID);
 
-            // Intro message includes the Claim button.
+            // Intro message includes both Close and Claim buttons.
             var introSend = ticketChannel.sendMessage(anyString());
             verify(ticketChannel).sendMessage("-# ||<@&" + SUPPORT_ROLE_ID + ">||");
             var componentsCaptor = ArgumentCaptor.forClass(net.dv8tion.jda.api.components.MessageTopLevelComponent.class);
             verify(introSend).setComponents(componentsCaptor.capture());
             var introRow = (ActionRow) componentsCaptor.getValue();
-            assertEquals(TicketConstants.CLAIM_TICKET_BUTTON_ID, introRow.getButtons().getFirst().getCustomId());
+            assertEquals(
+                    List.of(TicketConstants.CLOSE_TICKET_BUTTON_ID, TicketConstants.CLAIM_TICKET_BUTTON_ID),
+                    introRow.getButtons().stream().map(Button::getCustomId).toList());
+
+            // /ticket registers create, list, and close subcommands.
+            var ticketCmd = registry.definitions().stream()
+                    .filter(cmd -> "ticket".equals(cmd.getName()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(3, ticketCmd.toData().getArray("options").length());
+
+            // Modal interaction from an unenrolled guild is rejected cleanly by DiscordListener.
+            var foreignGuildModal = mock(Guild.class);
+            when(foreignGuildModal.getId()).thenReturn("999999999999999997");
+            var modalInteraction = mock(net.dv8tion.jda.api.interactions.modals.ModalInteraction.class);
+            when(modalInteraction.getGuild()).thenReturn(foreignGuildModal);
+            when(modalInteraction.getModalId()).thenReturn(TicketConstants.CLOSE_MODAL_PREFIX + "999:888");
+            var modalReject = mock(ReplyCallbackAction.class, RETURNS_SELF);
+            when(modalInteraction.deferReply()).thenReturn(modalReject);
+            activeListener.onEvent(new net.dv8tion.jda.api.events.interaction.ModalInteractionEvent(discord, 9, modalInteraction));
+            verify(modalReject).setContent("Use this command in a configured guild.");
+            verify(modalReject).setEphemeral(true);
+            verify(modalReject).queue();
 
             // Unauthorized click is rejected ephemerally without editing the intro message.
             var claimMessage = mock(Message.class);

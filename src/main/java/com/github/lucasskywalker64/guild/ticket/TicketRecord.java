@@ -20,7 +20,15 @@ public record TicketRecord(
         @Nullable Instant openedAt,
         @Nullable Instant closedAt,
         @Nullable String claimerId,
-        @Nullable Instant claimedAt
+        @Nullable Instant claimedAt,
+        @Nullable String closerId,
+        @Nullable String closeReason,
+        @Nullable TicketStatus closePriorStatus,
+        @Nullable Instant closeCutoffAt,
+        boolean closeTranscriptRetained,
+        boolean closeLogAttempted,
+        boolean closeDmAttempted,
+        @Nullable Instant closeChannelDeletedAt
 ) {
     public TicketRecord {
         Objects.requireNonNull(id, "id");

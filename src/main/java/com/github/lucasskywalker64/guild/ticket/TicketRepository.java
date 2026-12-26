@@ -30,7 +30,16 @@ public class TicketRepository {
     private static final String TICKET_COLUMNS =
             "id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id, "
                     + "in_flight_until, created_at, first_reply_deadline_at, opened_at, closed_at, "
-                    + "claimer_id, claimed_at";
+                    + "claimer_id, claimed_at, closer_id, close_reason, close_prior_status, "
+                    + "close_cutoff_at, close_transcript_retained, close_log_attempted, "
+                    + "close_dm_attempted, close_channel_deleted_at";
+
+    private static final String ALIASED_TICKET_COLUMNS =
+            "t.id, t.guild_id, t.ticket_number, t.opener_id, t.channel_id, t.status, t.correlation_id, "
+                    + "t.in_flight_until, t.created_at, t.first_reply_deadline_at, t.opened_at, t.closed_at, "
+                    + "t.claimer_id, t.claimed_at, t.closer_id, t.close_reason, t.close_prior_status, "
+                    + "t.close_cutoff_at, t.close_transcript_retained, t.close_log_attempted, "
+                    + "t.close_dm_attempted, t.close_channel_deleted_at";
 
     private static final RowMapper<TicketRecord> TICKET_MAPPER = (rs, _) -> new TicketRecord(
             rs.getObject("id", UUID.class),
@@ -46,7 +55,20 @@ public class TicketRepository {
             toInstant(rs.getTimestamp("opened_at")),
             toInstant(rs.getTimestamp("closed_at")),
             rs.getString("claimer_id"),
-            toInstant(rs.getTimestamp("claimed_at"))
+            toInstant(rs.getTimestamp("claimed_at")),
+            rs.getString("closer_id"),
+            rs.getString("close_reason"),
+            toTicketStatus(rs.getString("close_prior_status")),
+            toInstant(rs.getTimestamp("close_cutoff_at")),
+            rs.getBoolean("close_transcript_retained"),
+            rs.getBoolean("close_log_attempted"),
+            rs.getBoolean("close_dm_attempted"),
+            toInstant(rs.getTimestamp("close_channel_deleted_at"))
+    );
+
+    private static final RowMapper<TicketListRow> TICKET_LIST_MAPPER = (rs, rowNum) -> new TicketListRow(
+            TICKET_MAPPER.mapRow(rs, rowNum),
+            rs.getBoolean("has_transcript")
     );
 
     private final JdbcTemplate db;
@@ -84,6 +106,18 @@ public class TicketRepository {
                 FROM ticket_configuration tc
                 JOIN guild_claim gc ON gc.guild_id = tc.guild_id
                 WHERE tc.guild_id = ? AND gc.state = 'ACTIVE'
+                """, CONFIG_MAPPER, guildId).stream().findFirst();
+    }
+
+    public Optional<TicketConfiguration> findActiveConfigurationForShare(String guildId) {
+        return db.query("""
+                SELECT tc.guild_id, tc.category_id, tc.support_role_id, tc.log_channel_id,
+                       tc.max_open_tickets_per_user, tc.auto_close_after_hours,
+                       tc.intro_message, tc.panel_title, tc.panel_description, tc.version
+                FROM ticket_configuration tc
+                JOIN guild_claim gc ON gc.guild_id = tc.guild_id
+                WHERE tc.guild_id = ? AND gc.state = 'ACTIVE'
+                FOR SHARE OF gc, tc
                 """, CONFIG_MAPPER, guildId).stream().findFirst();
     }
 
@@ -181,7 +215,7 @@ public class TicketRepository {
         Integer count = db.queryForObject("""
                 SELECT COUNT(*)
                 FROM ticket
-                WHERE guild_id = ? AND opener_id = ? AND status IN ('CREATING', 'PENDING', 'OPEN')
+                WHERE guild_id = ? AND opener_id = ? AND status IN ('CREATING', 'PENDING', 'OPEN', 'CLOSING')
                 """, Integer.class, guildId, openerId);
         return count == null ? 0 : count;
     }
@@ -195,7 +229,8 @@ public class TicketRepository {
                 """, id, guildId, ticketNumber, openerId, correlationId,
                 Timestamp.from(inFlightUntil), Timestamp.from(createdAt));
         return new TicketRecord(id, guildId, ticketNumber, openerId, null, TicketStatus.CREATING,
-                correlationId, inFlightUntil, createdAt, null, null, null, null, null);
+                correlationId, inFlightUntil, createdAt, null, null, null, null, null,
+                null, null, null, null, false, false, false, null);
     }
 
     public void renewReservationLease(UUID ticketId, Instant inFlightUntil) {
@@ -295,6 +330,196 @@ public class TicketRepository {
                 """, String.class, ticketId);
     }
 
+    public boolean isParticipant(UUID ticketId, String userId) {
+        return !db.queryForList("""
+                SELECT 1
+                FROM ticket_participant
+                WHERE ticket_id = ? AND user_id = ?
+                """, Integer.class, ticketId, userId).isEmpty();
+    }
+
+    public Optional<TicketRecord> findByGuildAndChannelForUpdate(String guildId, String channelId) {
+        return db.query("SELECT " + TICKET_COLUMNS + " FROM ticket WHERE guild_id = ? AND channel_id = ? FOR UPDATE",
+                TICKET_MAPPER, guildId, channelId).stream().findFirst();
+    }
+
+    public Optional<TicketRecord> findByIdForUpdate(UUID ticketId) {
+        return db.query("SELECT " + TICKET_COLUMNS + " FROM ticket WHERE id = ? FOR UPDATE",
+                TICKET_MAPPER, ticketId).stream().findFirst();
+    }
+
+    public Optional<String> findGuildIdById(UUID ticketId) {
+        return db.queryForList("SELECT guild_id FROM ticket WHERE id = ?", String.class, ticketId)
+                .stream().findFirst();
+    }
+
+    public Optional<String> findChannelIdById(UUID ticketId) {
+        return db.queryForList("SELECT channel_id FROM ticket WHERE id = ? AND channel_id IS NOT NULL",
+                String.class, ticketId).stream().findFirst();
+    }
+
+    public Optional<TicketRecord> startClosing(CloseStartRequest request) {
+        return db.query("""
+                UPDATE ticket
+                SET status = 'CLOSING',
+                    in_flight_until = ?,
+                    close_prior_status = ?,
+                    close_cutoff_at = ?,
+                    closer_id = ?,
+                    close_reason = ?,
+                    closed_at = ?
+                WHERE id = ? AND status = ?
+                RETURNING\s""" + TICKET_COLUMNS, TICKET_MAPPER,
+                Timestamp.from(request.leaseUntil()), request.priorStatus().name(),
+                Timestamp.from(request.closeCutoffAt()), request.closerId(),
+                request.closeReason(), Timestamp.from(request.closedAt()),
+                request.ticketId(), request.priorStatus().name()).stream().findFirst();
+    }
+
+    public Optional<TicketRecord> renewCloseLease(UUID ticketId, Instant now, Instant leaseUntil) {
+        return db.query("""
+                UPDATE ticket
+                SET in_flight_until = ?
+                WHERE id = ? AND status = 'CLOSING' AND (in_flight_until IS NULL OR in_flight_until <= ?)
+                RETURNING\s""" + TICKET_COLUMNS, TICKET_MAPPER,
+                Timestamp.from(leaseUntil), ticketId, Timestamp.from(now)).stream().findFirst();
+    }
+
+    public boolean extendHeldCloseLease(UUID ticketId, Instant expectedLease, Instant newLeaseUntil) {
+        return db.update("""
+                UPDATE ticket
+                SET in_flight_until = ?
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ?
+                """, Timestamp.from(newLeaseUntil), ticketId, Timestamp.from(expectedLease)) == 1;
+    }
+
+    public boolean rollbackPreRetentionClose(UUID ticketId, Instant expectedLease) {
+        return db.update("""
+                UPDATE ticket
+                SET status = COALESCE(close_prior_status, 'OPEN'),
+                    in_flight_until = NULL,
+                    close_prior_status = NULL,
+                    close_cutoff_at = NULL,
+                    closer_id = NULL,
+                    close_reason = NULL,
+                    closed_at = NULL
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ? AND close_transcript_retained = FALSE
+                """, ticketId, Timestamp.from(expectedLease)) == 1;
+    }
+
+    public Optional<TicketRecord> completePreCaptureChannelMissing(UUID ticketId, Instant expectedLease,
+                                                                   Instant deletedAt) {
+        return db.query("""
+                UPDATE ticket
+                SET status = 'CLOSED',
+                    in_flight_until = NULL,
+                    close_prior_status = NULL,
+                    close_log_attempted = TRUE,
+                    close_dm_attempted = TRUE,
+                    close_channel_deleted_at = ?
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ? AND close_transcript_retained = FALSE
+                RETURNING\s""" + TICKET_COLUMNS, TICKET_MAPPER,
+                Timestamp.from(deletedAt), ticketId, Timestamp.from(expectedLease)).stream().findFirst();
+    }
+
+    public Optional<TicketRecord> markTranscriptRetainedIfLeaseHeld(UUID ticketId, Instant expectedLease,
+                                                                    Instant renewedLeaseUntil) {
+        return db.query("""
+                UPDATE ticket
+                SET close_transcript_retained = TRUE,
+                    in_flight_until = ?
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ?
+                RETURNING\s""" + TICKET_COLUMNS, TICKET_MAPPER,
+                Timestamp.from(renewedLeaseUntil), ticketId, Timestamp.from(expectedLease)).stream().findFirst();
+    }
+
+    public boolean claimCloseLogAttempt(UUID ticketId, Instant expectedLease, Instant newLeaseUntil) {
+        return db.update("""
+                UPDATE ticket
+                SET close_log_attempted = TRUE,
+                    in_flight_until = ?
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ? AND close_log_attempted = FALSE
+                """, Timestamp.from(newLeaseUntil), ticketId, Timestamp.from(expectedLease)) == 1;
+    }
+
+    public boolean claimCloseDmAttempt(UUID ticketId, Instant expectedLease, Instant newLeaseUntil) {
+        return db.update("""
+                UPDATE ticket
+                SET close_dm_attempted = TRUE,
+                    in_flight_until = ?
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ? AND close_dm_attempted = FALSE
+                """, Timestamp.from(newLeaseUntil), ticketId, Timestamp.from(expectedLease)) == 1;
+    }
+
+    public Optional<TicketRecord> completeRetainedClose(UUID ticketId, Instant expectedLease, Instant deletedAt) {
+        return db.query("""
+                UPDATE ticket
+                SET status = 'CLOSED',
+                    in_flight_until = NULL,
+                    close_prior_status = NULL,
+                    close_channel_deleted_at = ?
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ? AND close_transcript_retained = TRUE
+                RETURNING\s""" + TICKET_COLUMNS, TICKET_MAPPER,
+                Timestamp.from(deletedAt), ticketId, Timestamp.from(expectedLease)).stream().findFirst();
+    }
+
+    public void clearCloseLease(UUID ticketId, Instant expectedLease) {
+        db.update("""
+                UPDATE ticket
+                SET in_flight_until = NULL
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ?
+                """, ticketId, Timestamp.from(expectedLease));
+    }
+
+    public void detachGuildTickets(String guildId) {
+        db.update("DELETE FROM ticket WHERE guild_id = ? AND status = 'CREATING'", guildId);
+        db.update("""
+                UPDATE ticket
+                SET status = COALESCE(close_prior_status, 'OPEN'),
+                    in_flight_until = NULL,
+                    close_prior_status = NULL,
+                    close_cutoff_at = NULL,
+                    closer_id = NULL,
+                    close_reason = NULL,
+                    closed_at = NULL
+                WHERE guild_id = ? AND status = 'CLOSING' AND close_transcript_retained = FALSE
+                """, guildId);
+        db.update("""
+                UPDATE ticket
+                SET status = 'CLOSED',
+                    in_flight_until = NULL,
+                    close_prior_status = NULL
+                WHERE guild_id = ? AND status = 'CLOSING' AND close_transcript_retained = TRUE
+                """, guildId);
+    }
+
+    public List<TicketRecord> findResumableClosingTickets(Instant now, @Nullable List<String> availableGuildIds,
+                                                          @Nullable List<UUID> excludedTicketIds, int limit) {
+        if (availableGuildIds != null && availableGuildIds.isEmpty()) {
+            return List.of();
+        }
+        var sql = new StringBuilder("SELECT ").append(ALIASED_TICKET_COLUMNS).append("""
+                 FROM ticket t
+                JOIN guild_claim gc ON gc.guild_id = t.guild_id
+                WHERE t.status = 'CLOSING'
+                  AND gc.state = 'ACTIVE'
+                  AND (t.in_flight_until IS NULL OR t.in_flight_until <= ?)
+                """);
+        var params = new java.util.ArrayList<Object>();
+        params.add(Timestamp.from(now));
+        if (availableGuildIds != null) {
+            sql.append(" AND t.guild_id = ANY(?)");
+            params.add(availableGuildIds.toArray(String[]::new));
+        }
+        if (excludedTicketIds != null && !excludedTicketIds.isEmpty()) {
+            sql.append(" AND NOT (t.id = ANY(?))");
+            params.add(excludedTicketIds.toArray(UUID[]::new));
+        }
+        sql.append(" ORDER BY t.closed_at NULLS LAST, t.created_at, t.id LIMIT ?");
+        params.add(limit);
+        return db.query(sql.toString(), TICKET_MAPPER, params.toArray());
+    }
+
     public boolean markOpenedIfPending(String guildId, String channelId, String openerId, Instant openedAt) {
         return db.update("""
                 UPDATE ticket
@@ -307,21 +532,38 @@ public class TicketRepository {
         Integer count = db.queryForObject("""
                 SELECT COUNT(*)
                 FROM ticket
-                WHERE guild_id = ? AND opener_id = ? AND status IN ('PENDING', 'OPEN', 'CLOSED')
+                WHERE guild_id = ? AND opener_id = ? AND status IN ('PENDING', 'OPEN', 'CLOSING', 'CLOSED')
                 """, Integer.class, guildId, openerId);
         return count == null ? 0 : count;
     }
 
-    public List<TicketRecord> listVisibleOpenerTickets(String guildId, String openerId, int limit, int offset) {
-        return db.query("SELECT " + TICKET_COLUMNS + """
-                 FROM ticket
-                WHERE guild_id = ? AND opener_id = ? AND status IN ('PENDING', 'OPEN', 'CLOSED')
-                ORDER BY CASE WHEN status IN ('PENDING', 'OPEN') THEN 0 ELSE 1 END, ticket_number DESC
+    public List<TicketListRow> listVisibleOpenerTickets(String guildId, String openerId, int limit, int offset) {
+        return db.query("SELECT " + ALIASED_TICKET_COLUMNS
+                + ", EXISTS (SELECT 1 FROM ticket_transcript tt WHERE tt.ticket_id = t.id) AS has_transcript" + """
+                 FROM ticket t
+                WHERE t.guild_id = ? AND t.opener_id = ? AND t.status IN ('PENDING', 'OPEN', 'CLOSING', 'CLOSED')
+                ORDER BY CASE WHEN t.status IN ('PENDING', 'OPEN', 'CLOSING') THEN 0 ELSE 1 END, t.ticket_number DESC
                 LIMIT ? OFFSET ?
-                """, TICKET_MAPPER, guildId, openerId, limit, offset);
+                """, TICKET_LIST_MAPPER, guildId, openerId, limit, offset);
     }
 
     private static @Nullable Instant toInstant(@Nullable Timestamp ts) {
         return ts == null ? null : ts.toInstant();
     }
+
+    private static @Nullable TicketStatus toTicketStatus(@Nullable String raw) {
+        return raw == null ? null : TicketStatus.valueOf(raw);
+    }
+
+    public record TicketListRow(TicketRecord ticket, boolean hasTranscript) {}
+
+    public record CloseStartRequest(
+            UUID ticketId,
+            TicketStatus priorStatus,
+            Instant leaseUntil,
+            Instant closeCutoffAt,
+            @Nullable String closerId,
+            @Nullable String closeReason,
+            Instant closedAt
+    ) {}
 }

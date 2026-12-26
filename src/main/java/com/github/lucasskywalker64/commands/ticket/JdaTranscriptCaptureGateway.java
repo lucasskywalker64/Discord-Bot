@@ -34,6 +34,7 @@ import org.slf4j.LoggerFactory;
 
 import java.awt.Color;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -46,12 +47,15 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGateway {
 
     private static final Logger log = LoggerFactory.getLogger(JdaTranscriptCaptureGateway.class);
+    private static final long DISCORD_EPOCH_MILLIS = 1420070400000L;
+    private static final int DISCORD_SNOWFLAKE_TIMESTAMP_SHIFT = 22;
     private static final int PAGE_SIZE = 100;
     private static final int MAX_REPLY_PREVIEW_LENGTH = 160;
     private static final int OVERWRITE_TYPE_ROLE = 0;
@@ -73,28 +77,55 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
     }
 
     @Override
-    public CaptureOutcome capture(String guildId, String channelId, int ticketNumber) {
+    public CaptureOutcome capture(String guildId, String channelId, int ticketNumber, @Nullable Instant cutoffAt) {
+        return capture(guildId, channelId, ticketNumber, cutoffAt, () -> true);
+    }
+
+    @Override
+    public CaptureOutcome capture(String guildId, String channelId, int ticketNumber,
+                                  @Nullable Instant cutoffAt, BooleanSupplier keepAlive) {
+        Objects.requireNonNull(keepAlive, "keepAlive");
         if (!guild.getId().equals(guildId)) {
             return new CaptureOutcome.Failed("Guild mismatch during transcript capture");
         }
         TextChannel channel = guild.getTextChannelById(channelId);
         if (channel == null) {
-            return new CaptureOutcome.Failed("Ticket channel is unavailable");
+            return verifyMissingChannel(channelId);
         }
 
         List<Message> rawMessages;
         try {
-            rawMessages = fetchChronologicalHistory(channel);
+            rawMessages = fetchChronologicalHistory(channel, cutoffAt, keepAlive);
+        } catch (CaptureAbortedException _) {
+            return new CaptureOutcome.Aborted();
+        } catch (ErrorResponseException err) {
+            if (err.getErrorResponse() == ErrorResponse.UNKNOWN_CHANNEL) {
+                return new CaptureOutcome.ChannelMissing();
+            }
+            log.warn("Failed capturing message history guildId={} channelId={} ticketNumber={}",
+                    guildId, channelId, ticketNumber, err);
+            return new CaptureOutcome.Failed("Failed to retrieve complete ticket message history from Discord");
         } catch (RuntimeException failure) {
             log.warn("Failed capturing message history guildId={} channelId={} ticketNumber={}",
                     guildId, channelId, ticketNumber, failure);
             return new CaptureOutcome.Failed("Failed to retrieve complete ticket message history from Discord");
         }
 
+        if (!keepAlive.getAsBoolean()) {
+            return new CaptureOutcome.Aborted();
+        }
+
         Map<String, String> knownUserNames = new HashMap<>();
         Set<String> channelViewers;
         try {
             channelViewers = resolveChannelViewers(channel, knownUserNames);
+        } catch (ErrorResponseException err) {
+            if (err.getErrorResponse() == ErrorResponse.UNKNOWN_CHANNEL) {
+                return new CaptureOutcome.ChannelMissing();
+            }
+            log.warn("Failed resolving channel viewers guildId={} channelId={} ticketNumber={}",
+                    guildId, channelId, ticketNumber, err);
+            return new CaptureOutcome.Failed("Failed to resolve ticket channel access overrides from Discord");
         } catch (RuntimeException failure) {
             log.warn("Failed resolving channel viewers guildId={} channelId={} ticketNumber={}",
                     guildId, channelId, ticketNumber, failure);
@@ -111,18 +142,59 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         return new CaptureOutcome.Captured(channel.getName(), ownerId, botUserId, mappedMessages, channelViewers);
     }
 
-    private List<Message> fetchChronologicalHistory(TextChannel channel) {
+    private CaptureOutcome verifyMissingChannel(String channelId) {
+        var jda = guild.getJDA();
+        if (jda == null) {
+            return new CaptureOutcome.Failed("Ticket channel is unavailable");
+        }
+        try {
+            RestAction<DataObject> action = new RestActionImpl<>(
+                    jda,
+                    Route.Channels.GET_CHANNEL.compile(channelId),
+                    (response, _) -> response.getObject());
+            action.timeout(REQUEST_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).complete();
+            return new CaptureOutcome.Failed("Ticket channel is unavailable in gateway cache");
+        } catch (ErrorResponseException err) {
+            if (err.getErrorResponse() == ErrorResponse.UNKNOWN_CHANNEL) {
+                return new CaptureOutcome.ChannelMissing();
+            }
+            log.warn("Failed verifying missing ticket channel guildId={} channelId={}", guild.getId(), channelId, err);
+            return new CaptureOutcome.Failed("Ticket channel is unavailable");
+        } catch (RuntimeException failure) {
+            log.warn("Failed verifying missing ticket channel guildId={} channelId={}", guild.getId(), channelId, failure);
+            return new CaptureOutcome.Failed("Ticket channel is unavailable");
+        }
+    }
+
+    private List<Message> fetchChronologicalHistory(TextChannel channel, @Nullable Instant cutoffAt,
+                                                    BooleanSupplier keepAlive) {
         long timeoutMs = REQUEST_TIMEOUT.toMillis();
         List<Message> newestFirst = new ArrayList<>();
-        List<Message> page = channel.getHistory()
-                .retrievePast(PAGE_SIZE)
-                .timeout(timeoutMs, TimeUnit.MILLISECONDS)
-                .complete();
+        List<Message> page;
+        if (cutoffAt == null) {
+            page = channel.getHistory()
+                    .retrievePast(PAGE_SIZE)
+                    .timeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .complete();
+        } else {
+            long cutoffMs = cutoffAt.toEpochMilli();
+            if (cutoffMs < DISCORD_EPOCH_MILLIS) {
+                return List.of();
+            }
+            long exclusiveUpperBound = ((cutoffMs + 1L) - DISCORD_EPOCH_MILLIS) << DISCORD_SNOWFLAKE_TIMESTAMP_SHIFT;
+            var initialHistory = channel.getHistoryBefore(exclusiveUpperBound, PAGE_SIZE)
+                    .timeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .complete();
+            page = initialHistory == null ? List.of() : initialHistory.getRetrievedHistory();
+        }
         if (page == null || page.isEmpty()) {
             return List.of();
         }
-        newestFirst.addAll(page);
+        appendWithinCutoff(newestFirst, page, cutoffAt);
         while (page.size() == PAGE_SIZE) {
+            if (!keepAlive.getAsBoolean()) {
+                throw new CaptureAbortedException();
+            }
             String oldestId = page.getLast().getId();
             var olderHistory = channel.getHistoryBefore(oldestId, PAGE_SIZE)
                     .timeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -131,10 +203,26 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
             if (page.isEmpty()) {
                 break;
             }
-            newestFirst.addAll(page);
+            appendWithinCutoff(newestFirst, page, cutoffAt);
         }
         Collections.reverse(newestFirst);
         return newestFirst;
+    }
+
+    private static final class CaptureAbortedException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+    }
+
+    private static void appendWithinCutoff(List<Message> target, List<Message> page, @Nullable Instant cutoffAt) {
+        if (cutoffAt == null) {
+            target.addAll(page);
+            return;
+        }
+        for (Message msg : page) {
+            if (!msg.getTimeCreated().toInstant().isAfter(cutoffAt)) {
+                target.add(msg);
+            }
+        }
     }
 
     private Set<String> resolveChannelViewers(TextChannel channel, Map<String, String> knownUserNames) {

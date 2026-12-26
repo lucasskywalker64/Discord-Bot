@@ -1,6 +1,8 @@
 package com.github.lucasskywalker64.discord;
 
 import net.dv8tion.jda.api.JDA;
+import net.dv8tion.jda.api.entities.Guild;
+import org.jspecify.annotations.Nullable;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.State;
 import okhttp3.ConnectionPool;
@@ -12,6 +14,7 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -54,6 +57,17 @@ public class DiscordLifecycle implements SmartLifecycle {
             if (guild != null) return registrations.refresh(guild);
         }
         return registrations.pending(guildId);
+    }
+
+    public synchronized @Nullable Guild guildById(String guildId) {
+        return discord == null ? null : discord.getGuildById(guildId);
+    }
+
+    public synchronized List<String> availableGuildIds() {
+        if (discord == null) {
+            return List.of();
+        }
+        return discord.getGuilds().stream().map(Guild::getId).toList();
     }
 
     @Override

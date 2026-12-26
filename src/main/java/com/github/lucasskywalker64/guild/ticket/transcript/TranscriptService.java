@@ -49,6 +49,12 @@ public class TranscriptService {
     public CaptureResult captureAndPersist(UUID ticketId, String channelId, @Nullable String closerId,
                                            @Nullable String closeReason, @Nullable Instant closedAt,
                                            TranscriptCaptureGateway gateway) {
+        return captureAndPersist(ticketId, channelId, closerId, closeReason, closedAt, null, gateway);
+    }
+
+    public CaptureResult captureAndPersist(UUID ticketId, String channelId, @Nullable String closerId,
+                                           @Nullable String closeReason, @Nullable Instant closedAt,
+                                           @Nullable Instant cutoffAt, TranscriptCaptureGateway gateway) {
         Objects.requireNonNull(ticketId, "ticketId");
         Objects.requireNonNull(channelId, "channelId");
         Objects.requireNonNull(gateway, "gateway");
@@ -62,12 +68,26 @@ public class TranscriptService {
         }
 
         TicketRecord ticket = initial.ticket();
-        CaptureOutcome outcome = gateway.capture(ticket.guildId(), channelId, ticket.ticketNumber());
+        CaptureOutcome outcome = gateway.capture(ticket.guildId(), channelId, ticket.ticketNumber(), cutoffAt);
+        if (outcome instanceof CaptureOutcome.ChannelMissing) {
+            return new CaptureResult.CaptureFailed("Ticket channel is no longer available on Discord");
+        }
+        if (outcome instanceof CaptureOutcome.Aborted) {
+            return new CaptureResult.CaptureFailed("Transcript capture was aborted");
+        }
         if (outcome instanceof CaptureOutcome.Failed failed) {
             return new CaptureResult.CaptureFailed(failed.reason());
         }
         var captured = (CaptureOutcome.Captured) outcome;
 
+        PreparedRetention prepared = prepareRetention(ticket, captured, closerId, closeReason, closedAt);
+
+        return Objects.requireNonNull(tx.execute(_ -> persistPreparedInCurrentTransaction(ticket, captured, prepared)));
+    }
+
+    public PreparedRetention prepareRetention(TicketRecord ticket, CaptureOutcome.Captured captured,
+                                              @Nullable String closerId, @Nullable String closeReason,
+                                              @Nullable Instant closedAt) {
         Instant capturedAt = clock.instant();
         String normalizedReason = closeReason == null || closeReason.isBlank() ? null : closeReason.strip();
         String humanCloser = normalizeReaderId(closerId, captured.botUserId());
@@ -86,28 +106,29 @@ public class TranscriptService {
                 capturedAt,
                 captured.messages()
         );
-        String snapshotJson = serialize(snapshot);
+        return new PreparedRetention(snapshot, serialize(snapshot), humanCloser, capturedAt);
+    }
 
-        return Objects.requireNonNull(tx.execute(_ -> {
-            Optional<StoredTranscript> existing = transcripts.findByTicketId(ticketId);
-            if (existing.isPresent()) {
-                return new CaptureResult.AlreadyRetained(existing.orElseThrow());
-            }
-            List<String> participantIds = tickets.listParticipantIds(ticketId);
-            Set<String> readers = buildAccessSnapshot(ticket, humanCloser, captured.guildOwnerId(),
-                    captured.botUserId(), captured.channelViewerIds(), participantIds);
-            boolean inserted = transcripts.saveSnapshotAndReadersIfAbsent(
-                    ticketId,
-                    snapshot.formatVersion(),
-                    snapshot.channelName(),
-                    snapshot.messages().size(),
-                    snapshotJson,
-                    capturedAt,
-                    readers);
-            StoredTranscript saved = transcripts.findByTicketId(ticketId)
-                    .orElseThrow(() -> new IllegalStateException("Saved transcript not found for ticket " + ticketId));
-            return inserted ? new CaptureResult.Captured(saved, readers) : new CaptureResult.AlreadyRetained(saved);
-        }));
+    public CaptureResult persistPreparedInCurrentTransaction(TicketRecord ticket, CaptureOutcome.Captured captured,
+                                                             PreparedRetention prepared) {
+        Optional<StoredTranscript> existing = transcripts.findByTicketId(ticket.id());
+        if (existing.isPresent()) {
+            return new CaptureResult.AlreadyRetained(existing.orElseThrow());
+        }
+        List<String> participantIds = tickets.listParticipantIds(ticket.id());
+        Set<String> readers = buildAccessSnapshot(ticket, prepared.humanCloser(), captured.guildOwnerId(),
+                captured.botUserId(), captured.channelViewerIds(), participantIds);
+        boolean inserted = transcripts.saveSnapshotAndReadersIfAbsent(
+                ticket.id(),
+                prepared.snapshot().formatVersion(),
+                prepared.snapshot().channelName(),
+                prepared.snapshot().messages().size(),
+                prepared.snapshotJson(),
+                prepared.capturedAt(),
+                readers);
+        StoredTranscript saved = transcripts.findByTicketId(ticket.id())
+                .orElseThrow(() -> new IllegalStateException("Saved transcript not found for ticket " + ticket.id()));
+        return inserted ? new CaptureResult.Captured(saved, readers) : new CaptureResult.AlreadyRetained(saved);
     }
 
     public StoredTranscript importSnapshot(UUID ticketId, TranscriptSnapshot snapshot, Set<String> authorizedReaderIds) {
@@ -225,6 +246,14 @@ public class TranscriptService {
     }
 
     public record LoadedTranscript(StoredTranscript stored, TranscriptSnapshot snapshot) {
+    }
+
+    public record PreparedRetention(
+            TranscriptSnapshot snapshot,
+            String snapshotJson,
+            @Nullable String humanCloser,
+            Instant capturedAt
+    ) {
     }
 
     public sealed interface CaptureResult {

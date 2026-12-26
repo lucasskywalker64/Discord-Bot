@@ -278,19 +278,29 @@ class TicketSettingsHttpTest {
             assertEquals(409, deniedPanel.statusCode());
             assertEquals("discord_permission_denied", JSON.readTree(deniedPanel.body()).path("code").asString());
 
-            // Guild detachment revokes transient CREATING ticket reservations while retaining historical tickets.
+            // Guild detachment revokes transient CREATING ticket reservations, reverts pre-retention CLOSING tickets,
+            // marks post-retention CLOSING tickets CLOSED locally, and retains historical tickets/transcripts.
             var jdbc = application.getBean(JdbcTemplate.class);
             jdbc.update("""
-                    INSERT INTO ticket(id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id, created_at)
-                    VALUES (gen_random_uuid(), ?, 1, '8001', NULL, 'CREATING', gen_random_uuid(), now()),
-                           (gen_random_uuid(), ?, 2, '8001', '77002', 'OPEN', gen_random_uuid(), now())
-                    """, GUILD_A, GUILD_A);
+                    INSERT INTO ticket(id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id,
+                                       created_at, close_prior_status, close_transcript_retained)
+                    VALUES (gen_random_uuid(), ?, 1, '8001', NULL, 'CREATING', gen_random_uuid(), now(), NULL, FALSE),
+                           (gen_random_uuid(), ?, 2, '8001', '77002', 'OPEN', gen_random_uuid(), now(), NULL, FALSE),
+                           (gen_random_uuid(), ?, 3, '8001', '77003', 'CLOSING', gen_random_uuid(), now(), 'PENDING', FALSE),
+                           (gen_random_uuid(), ?, 4, '8001', '77004', 'CLOSING', gen_random_uuid(), now(), 'OPEN', TRUE)
+                    """, GUILD_A, GUILD_A, GUILD_A, GUILD_A);
             ownerA.reauthenticateAs(OWNER_A);
             assertEquals(204, ownerA.postEmpty("/dashboard/api/guilds/detach?id=" + GUILD_A + "&enrollment=" + enrollmentA));
             assertEquals(0, jdbc.queryForObject(
                     "SELECT COUNT(*) FROM ticket WHERE guild_id = ? AND status = 'CREATING'", Integer.class, GUILD_A));
-            assertEquals(1, jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM ticket WHERE guild_id = ? AND status = 'OPEN'", Integer.class, GUILD_A));
+            assertEquals(0, jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM ticket WHERE guild_id = ? AND status = 'CLOSING'", Integer.class, GUILD_A));
+            assertEquals("OPEN", jdbc.queryForObject(
+                    "SELECT status FROM ticket WHERE guild_id = ? AND ticket_number = 2", String.class, GUILD_A));
+            assertEquals("PENDING", jdbc.queryForObject(
+                    "SELECT status FROM ticket WHERE guild_id = ? AND ticket_number = 3", String.class, GUILD_A));
+            assertEquals("CLOSED", jdbc.queryForObject(
+                    "SELECT status FROM ticket WHERE guild_id = ? AND ticket_number = 4", String.class, GUILD_A));
         }
     }
 
