@@ -72,6 +72,9 @@ public class TranscriptService {
         if (outcome instanceof CaptureOutcome.ChannelMissing) {
             return new CaptureResult.CaptureFailed("Ticket channel is no longer available on Discord");
         }
+        if (outcome instanceof CaptureOutcome.Aborted) {
+            return new CaptureResult.CaptureFailed("Transcript capture was aborted");
+        }
         if (outcome instanceof CaptureOutcome.Failed failed) {
             return new CaptureResult.CaptureFailed(failed.reason());
         }

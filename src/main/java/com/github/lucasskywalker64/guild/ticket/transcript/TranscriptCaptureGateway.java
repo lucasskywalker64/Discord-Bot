@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 public interface TranscriptCaptureGateway {
 
@@ -14,6 +15,11 @@ public interface TranscriptCaptureGateway {
     }
 
     CaptureOutcome capture(String guildId, String channelId, int ticketNumber, @Nullable Instant cutoffAt);
+
+    default CaptureOutcome capture(String guildId, String channelId, int ticketNumber,
+                                   @Nullable Instant cutoffAt, BooleanSupplier keepAlive) {
+        return capture(guildId, channelId, ticketNumber, cutoffAt);
+    }
 
     sealed interface CaptureOutcome {
 
@@ -32,6 +38,9 @@ public interface TranscriptCaptureGateway {
         }
 
         record ChannelMissing() implements CaptureOutcome {
+        }
+
+        record Aborted() implements CaptureOutcome {
         }
 
         record Failed(String reason) implements CaptureOutcome {

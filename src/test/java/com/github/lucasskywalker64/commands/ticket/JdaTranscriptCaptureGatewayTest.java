@@ -151,6 +151,19 @@ class JdaTranscriptCaptureGatewayTest {
         when(channel.getHistoryBefore(anyLong(), eq(100))).thenReturn(failing);
         assertInstanceOf(CaptureOutcome.ChannelMissing.class,
                 gateway.capture(GUILD_ID, CHANNEL_ID, 12, cutoff));
+
+        // When keepAlive returns false between history pages, capture aborts before fetching the next page.
+        List<Message> fullPage = new ArrayList<>();
+        for (int i = 100; i >= 1; i--) {
+            fullPage.add(mockMessage(String.valueOf(3000 + i), "201", "User", false,
+                    "msg-" + i, cutoff.minusSeconds(i)));
+        }
+        MessageHistory fullHistory = mock(MessageHistory.class);
+        when(fullHistory.getRetrievedHistory()).thenReturn(fullPage);
+        MessageHistory.MessageRetrieveAction firstPageAction = mockRetrieveAction(fullHistory);
+        when(channel.getHistoryBefore(anyLong(), eq(100))).thenReturn(firstPageAction);
+        assertInstanceOf(CaptureOutcome.Aborted.class,
+                gateway.capture(GUILD_ID, CHANNEL_ID, 12, cutoff, () -> false));
     }
 
     @Test

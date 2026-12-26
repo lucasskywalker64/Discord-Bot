@@ -30,11 +30,15 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -181,15 +185,18 @@ class TicketInteractionHandlerTest {
         command.handle(new CommandContext("100", "9001", UUID.randomUUID()), slashEvent).toCompletableFuture().join();
         verify(hook).editOriginal("Delete failed");
 
-        // Cleanup worker skips when offline, backs off failing tickets, and still processes healthy tickets.
+        // Cleanup worker excludes backed-off tickets at the DB query level so failing rows never starve healthy tickets.
         var failingTicket = sampleClosedTicket();
         var healthyTicket = new TicketRecord(
                 UUID.randomUUID(), "100", 2, "9001", "701", TicketStatus.CLOSING,
                 UUID.randomUUID(), null, failingTicket.createdAt(), null, failingTicket.createdAt(),
                 failingTicket.createdAt(), null, null, "9001", null, TicketStatus.OPEN,
                 failingTicket.createdAt(), true, true, true, null);
-        when(ticketService.findResumableClosingTickets(List.of("100"), TicketConstants.MAX_CLOSE_SWEEP_BATCH_SIZE))
+        when(ticketService.findResumableClosingTickets(List.of("100"), List.of(), TicketConstants.CLOSE_SWEEP_BATCH_SIZE))
                 .thenReturn(List.of(failingTicket, healthyTicket));
+        when(ticketService.findResumableClosingTickets(
+                List.of("100"), List.of(failingTicket.id()), TicketConstants.CLOSE_SWEEP_BATCH_SIZE))
+                .thenReturn(List.of(healthyTicket));
         when(ticketService.resumeClosingTicket(eq(failingTicket.id()), any(), any()))
                 .thenReturn(new TicketService.CloseOutcome.DeleteFailed("No perms"));
         when(ticketService.resumeClosingTicket(eq(healthyTicket.id()), any(), any()))
@@ -199,14 +206,46 @@ class TicketInteractionHandlerTest {
         var worker = new TicketCloseCleanupWorker(
                 ticketService, () -> List.of("100"), id -> "100".equals(id) ? guild : null, fixedClock);
         worker.sweepOnce();
-        // Second sweep at same timestamp skips backed-off failingTicket while still resuming healthyTicket.
+        // Second sweep at same timestamp passes failingTicket.id() in excludedTicketIds before LIMIT.
         worker.sweepOnce();
+        verify(ticketService).findResumableClosingTickets(
+                List.of("100"), List.of(failingTicket.id()), TicketConstants.CLOSE_SWEEP_BATCH_SIZE);
         verify(ticketService, org.mockito.Mockito.times(1)).resumeClosingTicket(eq(failingTicket.id()), any(), any());
         verify(ticketService, org.mockito.Mockito.times(2)).resumeClosingTicket(eq(healthyTicket.id()), any(), any());
 
         var offlineWorker = new TicketCloseCleanupWorker(ticketService, List::of, _ -> null, fixedClock);
         offlineWorker.sweepOnce();
         verify(ticketService, org.mockito.Mockito.times(2)).resumeClosingTicket(eq(healthyTicket.id()), any(), any());
+    }
+
+    @Test
+    void closeButtonTimesOutPrecheckBeforeDiscordAckDeadlineAndRepliesEphemerally() throws Exception {
+        var ticketService = mock(TicketService.class);
+        var releaseDb = new CountDownLatch(1);
+        var replied = new CountDownLatch(1);
+        when(ticketService.prepareCloseButton(eq("100"), eq("700"), any(TicketCloseActor.class)))
+                .thenAnswer(_ -> {
+                    releaseDb.await(5, TimeUnit.SECONDS);
+                    return new TicketService.CloseButtonCheck.ShowModal("100", "700", 1);
+                });
+
+        var event = mockCloseButtonEvent(TicketConstants.CLOSE_TICKET_BUTTON_ID, "100", "700", "9001");
+        var replyAction = mock(ReplyCallbackAction.class, RETURNS_SELF);
+        when(replyAction.submit()).thenAnswer(_ -> {
+            replied.countDown();
+            return CompletableFuture.completedFuture(mock(InteractionHook.class));
+        });
+        when(event.reply(anyString())).thenReturn(replyAction);
+
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var handler = new TicketInteractionHandler(ticketService, pool, Duration.ofMillis(30));
+            assertTrue(handler.handleButton(event));
+            assertTrue(replied.await(2, TimeUnit.SECONDS));
+            verify(event, never()).replyModal(any());
+            verify(event).reply("Unable to close this ticket right now. Please try again.");
+        } finally {
+            releaseDb.countDown();
+        }
     }
 
     @Test

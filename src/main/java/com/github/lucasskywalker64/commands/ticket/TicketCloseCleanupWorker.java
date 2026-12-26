@@ -59,22 +59,15 @@ public class TicketCloseCleanupWorker {
             return;
         }
         Instant now = clock.instant();
+        backoffs.entrySet().removeIf(entry -> !entry.getValue().retryAfter().isAfter(now));
+        List<UUID> excludedIds = List.copyOf(backoffs.keySet());
         List<TicketRecord> candidates = ticketService.findResumableClosingTickets(
-                connectedGuilds, TicketConstants.MAX_CLOSE_SWEEP_BATCH_SIZE);
-        int processed = 0;
+                connectedGuilds, excludedIds, TicketConstants.CLOSE_SWEEP_BATCH_SIZE);
         for (TicketRecord ticket : candidates) {
-            if (processed >= TicketConstants.CLOSE_SWEEP_BATCH_SIZE) {
-                break;
-            }
-            BackoffState backoff = backoffs.get(ticket.id());
-            if (backoff != null && backoff.retryAfter().isAfter(now)) {
-                continue;
-            }
             Guild guild = guildLookup.apply(ticket.guildId());
             if (guild == null) {
                 continue;
             }
-            processed++;
             try {
                 var outcome = ticketService.resumeClosingTicket(
                         ticket.id(),

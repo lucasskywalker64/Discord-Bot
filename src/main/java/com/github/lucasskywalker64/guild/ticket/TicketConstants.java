@@ -52,6 +52,8 @@ public final class TicketConstants {
 
     public static final Duration RESERVATION_LEASE = Duration.ofSeconds(30);
     public static final Duration CLOSE_LEASE = Duration.ofSeconds(60);
+    public static final Duration CLOSE_LEASE_RENEW_THRESHOLD = Duration.ofSeconds(20);
+    public static final Duration CLOSE_BUTTON_PRECHECK_TIMEOUT = Duration.ofMillis(2000);
     public static final Duration CHANNEL_CREATE_TIMEOUT = Duration.ofSeconds(20);
     public static final Duration PERMISSION_UPDATE_TIMEOUT = Duration.ofSeconds(15);
     public static final Duration CLOSE_ACTION_TIMEOUT = Duration.ofSeconds(15);

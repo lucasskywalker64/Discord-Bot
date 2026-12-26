@@ -19,11 +19,13 @@ import net.dv8tion.jda.api.modals.Modal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 
 public class TicketInteractionHandler {
 
@@ -31,10 +33,16 @@ public class TicketInteractionHandler {
 
     private final TicketService ticketService;
     private final Executor executor;
+    private final Duration closeButtonPrecheckTimeout;
 
     public TicketInteractionHandler(TicketService ticketService, Executor executor) {
+        this(ticketService, executor, TicketConstants.CLOSE_BUTTON_PRECHECK_TIMEOUT);
+    }
+
+    TicketInteractionHandler(TicketService ticketService, Executor executor, Duration closeButtonPrecheckTimeout) {
         this.ticketService = Objects.requireNonNull(ticketService, "ticketService");
         this.executor = Objects.requireNonNull(executor, "executor");
+        this.closeButtonPrecheckTimeout = Objects.requireNonNull(closeButtonPrecheckTimeout, "closeButtonPrecheckTimeout");
     }
 
     public boolean handleButton(ButtonInteractionEvent event) {
@@ -214,6 +222,10 @@ public class TicketInteractionHandler {
                 guild, event.getUser().getId(), event.getMember(), event.getGuildChannel());
         var work = CompletableFuture
                 .supplyAsync(() -> ticketService.prepareCloseButton(guild.getId(), channelId, actor), executor)
+                .completeOnTimeout(
+                        new TicketService.CloseButtonCheck.StorageUnavailable(),
+                        closeButtonPrecheckTimeout.toMillis(),
+                        TimeUnit.MILLISECONDS)
                 .thenCompose(check -> {
                     CompletionStage<?> stage = switch (check) {
                         case TicketService.CloseButtonCheck.ShowModal(var gId, var cId, _) ->

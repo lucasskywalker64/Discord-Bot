@@ -353,6 +353,11 @@ public class TicketRepository {
                 .stream().findFirst();
     }
 
+    public Optional<String> findChannelIdById(UUID ticketId) {
+        return db.queryForList("SELECT channel_id FROM ticket WHERE id = ? AND channel_id IS NOT NULL",
+                String.class, ticketId).stream().findFirst();
+    }
+
     public Optional<TicketRecord> startClosing(CloseStartRequest request) {
         return db.query("""
                 UPDATE ticket
@@ -428,20 +433,22 @@ public class TicketRepository {
                 Timestamp.from(renewedLeaseUntil), ticketId, Timestamp.from(expectedLease)).stream().findFirst();
     }
 
-    public boolean markCloseLogAttempted(UUID ticketId, Instant expectedLease) {
+    public boolean claimCloseLogAttempt(UUID ticketId, Instant expectedLease, Instant newLeaseUntil) {
         return db.update("""
                 UPDATE ticket
-                SET close_log_attempted = TRUE
-                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ?
-                """, ticketId, Timestamp.from(expectedLease)) == 1;
+                SET close_log_attempted = TRUE,
+                    in_flight_until = ?
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ? AND close_log_attempted = FALSE
+                """, Timestamp.from(newLeaseUntil), ticketId, Timestamp.from(expectedLease)) == 1;
     }
 
-    public boolean markCloseDmAttempted(UUID ticketId, Instant expectedLease) {
+    public boolean claimCloseDmAttempt(UUID ticketId, Instant expectedLease, Instant newLeaseUntil) {
         return db.update("""
                 UPDATE ticket
-                SET close_dm_attempted = TRUE
-                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ?
-                """, ticketId, Timestamp.from(expectedLease)) == 1;
+                SET close_dm_attempted = TRUE,
+                    in_flight_until = ?
+                WHERE id = ? AND status = 'CLOSING' AND in_flight_until = ? AND close_dm_attempted = FALSE
+                """, Timestamp.from(newLeaseUntil), ticketId, Timestamp.from(expectedLease)) == 1;
     }
 
     public Optional<TicketRecord> completeRetainedClose(UUID ticketId, Instant expectedLease, Instant deletedAt) {
@@ -487,31 +494,30 @@ public class TicketRepository {
     }
 
     public List<TicketRecord> findResumableClosingTickets(Instant now, @Nullable List<String> availableGuildIds,
-                                                          int limit) {
-        if (availableGuildIds != null) {
-            if (availableGuildIds.isEmpty()) {
-                return List.of();
-            }
-            return db.query("SELECT " + ALIASED_TICKET_COLUMNS + """
-                     FROM ticket t
-                    JOIN guild_claim gc ON gc.guild_id = t.guild_id
-                    WHERE t.status = 'CLOSING'
-                      AND gc.state = 'ACTIVE'
-                      AND t.guild_id = ANY(?)
-                      AND (t.in_flight_until IS NULL OR t.in_flight_until <= ?)
-                    ORDER BY t.closed_at NULLS LAST, t.created_at, t.id
-                    LIMIT ?
-                    """, TICKET_MAPPER, availableGuildIds.toArray(String[]::new), Timestamp.from(now), limit);
+                                                          @Nullable List<UUID> excludedTicketIds, int limit) {
+        if (availableGuildIds != null && availableGuildIds.isEmpty()) {
+            return List.of();
         }
-        return db.query("SELECT " + ALIASED_TICKET_COLUMNS + """
+        var sql = new StringBuilder("SELECT ").append(ALIASED_TICKET_COLUMNS).append("""
                  FROM ticket t
                 JOIN guild_claim gc ON gc.guild_id = t.guild_id
                 WHERE t.status = 'CLOSING'
                   AND gc.state = 'ACTIVE'
                   AND (t.in_flight_until IS NULL OR t.in_flight_until <= ?)
-                ORDER BY t.closed_at NULLS LAST, t.created_at, t.id
-                LIMIT ?
-                """, TICKET_MAPPER, Timestamp.from(now), limit);
+                """);
+        var params = new java.util.ArrayList<Object>();
+        params.add(Timestamp.from(now));
+        if (availableGuildIds != null) {
+            sql.append(" AND t.guild_id = ANY(?)");
+            params.add(availableGuildIds.toArray(String[]::new));
+        }
+        if (excludedTicketIds != null && !excludedTicketIds.isEmpty()) {
+            sql.append(" AND NOT (t.id = ANY(?))");
+            params.add(excludedTicketIds.toArray(UUID[]::new));
+        }
+        sql.append(" ORDER BY t.closed_at NULLS LAST, t.created_at, t.id LIMIT ?");
+        params.add(limit);
+        return db.query(sql.toString(), TICKET_MAPPER, params.toArray());
     }
 
     public boolean markOpenedIfPending(String guildId, String channelId, String openerId, Instant openedAt) {

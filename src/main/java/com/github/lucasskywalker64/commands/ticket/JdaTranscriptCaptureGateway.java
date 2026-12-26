@@ -47,6 +47,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -77,6 +78,13 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
 
     @Override
     public CaptureOutcome capture(String guildId, String channelId, int ticketNumber, @Nullable Instant cutoffAt) {
+        return capture(guildId, channelId, ticketNumber, cutoffAt, () -> true);
+    }
+
+    @Override
+    public CaptureOutcome capture(String guildId, String channelId, int ticketNumber,
+                                  @Nullable Instant cutoffAt, BooleanSupplier keepAlive) {
+        Objects.requireNonNull(keepAlive, "keepAlive");
         if (!guild.getId().equals(guildId)) {
             return new CaptureOutcome.Failed("Guild mismatch during transcript capture");
         }
@@ -87,7 +95,9 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
 
         List<Message> rawMessages;
         try {
-            rawMessages = fetchChronologicalHistory(channel, cutoffAt);
+            rawMessages = fetchChronologicalHistory(channel, cutoffAt, keepAlive);
+        } catch (CaptureAbortedException _) {
+            return new CaptureOutcome.Aborted();
         } catch (ErrorResponseException err) {
             if (err.getErrorResponse() == ErrorResponse.UNKNOWN_CHANNEL) {
                 return new CaptureOutcome.ChannelMissing();
@@ -99,6 +109,10 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
             log.warn("Failed capturing message history guildId={} channelId={} ticketNumber={}",
                     guildId, channelId, ticketNumber, failure);
             return new CaptureOutcome.Failed("Failed to retrieve complete ticket message history from Discord");
+        }
+
+        if (!keepAlive.getAsBoolean()) {
+            return new CaptureOutcome.Aborted();
         }
 
         Map<String, String> knownUserNames = new HashMap<>();
@@ -152,7 +166,8 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         }
     }
 
-    private List<Message> fetchChronologicalHistory(TextChannel channel, @Nullable Instant cutoffAt) {
+    private List<Message> fetchChronologicalHistory(TextChannel channel, @Nullable Instant cutoffAt,
+                                                    BooleanSupplier keepAlive) {
         long timeoutMs = REQUEST_TIMEOUT.toMillis();
         List<Message> newestFirst = new ArrayList<>();
         List<Message> page;
@@ -177,6 +192,9 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         }
         appendWithinCutoff(newestFirst, page, cutoffAt);
         while (page.size() == PAGE_SIZE) {
+            if (!keepAlive.getAsBoolean()) {
+                throw new CaptureAbortedException();
+            }
             String oldestId = page.getLast().getId();
             var olderHistory = channel.getHistoryBefore(oldestId, PAGE_SIZE)
                     .timeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -189,6 +207,10 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         }
         Collections.reverse(newestFirst);
         return newestFirst;
+    }
+
+    private static final class CaptureAbortedException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
     }
 
     private static void appendWithinCutoff(List<Message> target, List<Message> page, @Nullable Instant cutoffAt) {

@@ -416,6 +416,8 @@ class TicketCloseIntegrationTest {
             // Filtering by connected guilds excludes disconnected guilds cleanly.
             assertTrue(service.findResumableClosingTickets(List.of(GUILD_B), 10).isEmpty());
             assertEquals(1, service.findResumableClosingTickets(List.of(GUILD_A), 10).size());
+            // Excluding a backed-off ticket ID filters it out before LIMIT in PostgreSQL.
+            assertTrue(service.findResumableClosingTickets(List.of(GUILD_A), List.of(t1.ticket().id()), 1).isEmpty());
 
             var resumeGateway = new FakeCloseGateway();
             var resumed = assertInstanceOf(TicketService.CloseOutcome.Closed.class,
@@ -454,6 +456,82 @@ class TicketCloseIntegrationTest {
             assertEquals(TicketStatus.CLOSED, ticketRepo.findById(t3.ticket().id()).orElseThrow().status());
             assertTrue(service.findResumableClosingTickets(10).isEmpty());
             assertTrue(transcriptService.isAuthorizedReader(GUILD_A, t3.ticket().ticketNumber(), OPENER));
+        }
+    }
+
+    @Test
+    void closeAdmissionWaitsForParticipantRemovalRenewsLeaseDuringLongCaptureAndClaimsNoticesBeforeDispatch() throws Exception {
+        try (var context = startApplication(null)) {
+            seedGuildAndConfig(context, 3, "https://bot.example.test");
+            var service = context.getBean(TicketService.class);
+            var ticketRepo = context.getBean(TicketRepository.class);
+            var transcriptService = context.getBean(TranscriptService.class);
+            var gateway = new FakeTicketGateway(CAT_A, ROLE_A, 8500);
+
+            var created = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, gateway));
+            String channelId = created.ticket().channelId();
+            var staffActor = new TicketStaffActor(STAFF, false, false, Set.of(ROLE_A));
+
+            // Add PARTICIPANT, then start removing PARTICIPANT while closeTicket races on the same channel.
+            var removeEntered = new CountDownLatch(1);
+            var releaseRemove = new CountDownLatch(1);
+            var staffGateway = new FakeStaffGateway(BOT_ID);
+            staffGateway.guildMembers.add(PARTICIPANT);
+            assertInstanceOf(TicketService.ParticipantOutcome.Updated.class,
+                    service.addMembers(GUILD_A, channelId, false, PARTICIPANT, staffActor, staffGateway));
+            staffGateway.onRemoveOverride = () -> {
+                removeEntered.countDown();
+                try {
+                    assertTrue(releaseRemove.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(ex);
+                }
+            };
+
+            // Also verify capture renews lease when clock approaches expiry AND notice flag is committed before send.
+            var logFlagWasSetBeforeSend = new AtomicReference<>(Boolean.FALSE);
+            var closeGateway = new FakeCloseGateway();
+            closeGateway.onBeforeLog = ticket -> logFlagWasSetBeforeSend.set(
+                    ticketRepo.findById(ticket.id()).orElseThrow().closeLogAttempted());
+
+            var captureGateway = new FakeCaptureGateway();
+            captureGateway.onCaptureWithKeepAlive = keepAlive -> {
+                // Advance 45s (past the 20s remaining threshold of the 60s lease) -> keepAlive renews in_flight_until.
+                clock.advance(Duration.ofSeconds(45));
+                assertTrue(keepAlive.getAsBoolean());
+                // Advance another 30s (75s total since start, past original 60s lease) -> lease is still active!
+                clock.advance(Duration.ofSeconds(30));
+                assertInstanceOf(TicketService.CloseOutcome.InProgress.class,
+                        service.closeTicket(GUILD_A, channelId, "Concurrent",
+                                new TicketCloseActor(ADMIN, false, true, Set.of(), true),
+                                new FakeCloseGateway(), new FakeCaptureGateway()));
+            };
+
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            try {
+                var removeFuture = pool.submit(() ->
+                        service.removeMembers(GUILD_A, channelId, false, PARTICIPANT, staffActor, staffGateway));
+                assertTrue(removeEntered.await(5, TimeUnit.SECONDS));
+
+                var closeFuture = pool.submit(() ->
+                        service.closeTicket(GUILD_A, channelId, "Closed after removal",
+                                new TicketCloseActor(OPENER, false, false, Set.of(), true),
+                                closeGateway, captureGateway));
+
+                // Let closeFuture queue behind lockForChannel, then release removal so its DB delete commits first.
+                releaseRemove.countDown();
+                assertInstanceOf(TicketService.ParticipantOutcome.Updated.class, removeFuture.get(5, TimeUnit.SECONDS));
+                var closed = assertInstanceOf(TicketService.CloseOutcome.Closed.class, closeFuture.get(5, TimeUnit.SECONDS));
+                assertTrue(closed.transcriptRetained());
+                assertEquals(TicketStatus.CLOSED, closed.ticket().status());
+                // Removed participant must NOT be frozen into the retained transcript access snapshot.
+                assertFalse(transcriptService.isAuthorizedReader(GUILD_A, 1, PARTICIPANT));
+                assertTrue(logFlagWasSetBeforeSend.get());
+            } finally {
+                pool.shutdownNow();
+            }
         }
     }
 
@@ -512,10 +590,12 @@ class TicketCloseIntegrationTest {
                 new AtomicReference<>(new ChannelDeleteResult.Deleted());
         volatile boolean failLog;
         volatile boolean failDm;
+        volatile java.util.function.Consumer<TicketRecord> onBeforeLog = _ -> {};
 
         @Override
         public void logTicketClosed(String logChannelId, TicketRecord ticket,
                                     @Nullable String transcriptUrl, boolean channelAlreadyDeleted) {
+            onBeforeLog.accept(ticket);
             if (failLog) {
                 throw new IllegalStateException("log channel missing");
             }
@@ -546,12 +626,20 @@ class TicketCloseIntegrationTest {
         final AtomicReference<@Nullable Instant> lastCutoffAt = new AtomicReference<>();
         final AtomicReference<@Nullable CaptureOutcome> nextOutcome = new AtomicReference<>();
         volatile Runnable onCapture = () -> {};
+        volatile java.util.function.Consumer<java.util.function.BooleanSupplier> onCaptureWithKeepAlive = _ -> {};
 
         @Override
         public CaptureOutcome capture(String guildId, String channelId, int ticketNumber, @Nullable Instant cutoffAt) {
+            return capture(guildId, channelId, ticketNumber, cutoffAt, () -> true);
+        }
+
+        @Override
+        public CaptureOutcome capture(String guildId, String channelId, int ticketNumber,
+                                      @Nullable Instant cutoffAt, java.util.function.BooleanSupplier keepAlive) {
             captureCalls.incrementAndGet();
             lastCutoffAt.set(cutoffAt);
             onCapture.run();
+            onCaptureWithKeepAlive.accept(keepAlive);
             CaptureOutcome override = nextOutcome.get();
             if (override != null) {
                 return override;
@@ -612,6 +700,7 @@ class TicketCloseIntegrationTest {
     private static final class FakeStaffGateway implements TicketStaffGateway {
         private final String botUserId;
         final Set<String> guildMembers = ConcurrentHashMap.newKeySet();
+        volatile Runnable onRemoveOverride = () -> {};
 
         FakeStaffGateway(String botUserId) {
             this.botUserId = botUserId;
@@ -640,6 +729,7 @@ class TicketCloseIntegrationTest {
 
         @Override
         public PermissionUpdateResult removeParticipantOverrides(String channelId, List<String> userIds) {
+            onRemoveOverride.run();
             return new PermissionUpdateResult.Updated();
         }
     }
