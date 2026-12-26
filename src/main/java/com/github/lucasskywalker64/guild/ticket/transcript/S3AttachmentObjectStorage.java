@@ -33,7 +33,8 @@ import java.util.function.Supplier;
 public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(S3AttachmentObjectStorage.class);
-    private static final Duration UPLOAD_TIMEOUT = Duration.ofSeconds(30);
+    private static final Duration DEFAULT_UPLOAD_TIMEOUT = Duration.ofSeconds(30);
+    private static final Duration MIN_UPLOAD_TIMEOUT = Duration.ofMillis(100);
     private static final String DEFAULT_CONTENT_TYPE = "application/octet-stream";
 
     private final Supplier<StorageSettings> settingsSupplier;
@@ -74,32 +75,38 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
             return port > 0
                     ? uri.getScheme() + "://" + uri.getHost() + ":" + port
                     : uri.getScheme() + "://" + uri.getHost();
-        } catch (RuntimeException _) {
+        } catch (RuntimeException failure) {
+            log.warn("Failed resolving configured storage endpoint origin", failure);
             return null;
         }
     }
 
     @Override
-    public void uploadFile(String objectKey, Path file, long contentLength, String contentType) {
+    public void uploadFile(String objectKey, Path file, long contentLength, String contentType, Duration timeout) {
         Objects.requireNonNull(objectKey, "objectKey");
         Objects.requireNonNull(file, "file");
+        Objects.requireNonNull(timeout, "timeout");
         if (contentLength < 0) {
             throw new IllegalArgumentException("contentLength must be >= 0");
         }
-        CachedClients active = activeClients();
+        Duration effectiveTimeout = timeout.compareTo(MIN_UPLOAD_TIMEOUT) < 0 ? MIN_UPLOAD_TIMEOUT : timeout;
         String effectiveContentType = (contentType == null || contentType.isBlank())
                 ? DEFAULT_CONTENT_TYPE
                 : contentType.strip();
+        CachedClients active = acquireActiveClients();
         try {
             PutObjectRequest request = PutObjectRequest.builder()
                     .bucket(active.settings().bucket())
                     .key(objectKey)
                     .contentLength(contentLength)
                     .contentType(effectiveContentType)
+                    .overrideConfiguration(config -> config.apiCallTimeout(effectiveTimeout))
                     .build();
             active.client().putObject(request, RequestBody.fromFile(file));
-        } catch (SdkException | IllegalArgumentException failure) {
+        } catch (RuntimeException failure) {
             throw new StorageUnavailableException("Failed uploading attachment to object storage", failure);
+        } finally {
+            active.release();
         }
     }
 
@@ -107,8 +114,8 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
     public String presignDownload(String objectKey, String originalFileName, Duration duration) {
         Objects.requireNonNull(objectKey, "objectKey");
         Objects.requireNonNull(duration, "duration");
-        CachedClients active = activeClients();
         String disposition = TicketAttachmentKeys.attachmentContentDisposition(originalFileName);
+        CachedClients active = acquireActiveClients();
         try {
             GetObjectRequest getRequest = GetObjectRequest.builder()
                     .bucket(active.settings().bucket())
@@ -120,24 +127,27 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
                     .getObjectRequest(getRequest)
                     .build();
             return active.presigner().presignGetObject(presignRequest).url().toString();
-        } catch (SdkException | IllegalArgumentException failure) {
+        } catch (RuntimeException failure) {
             throw new StorageUnavailableException("Failed presigning attachment download URL", failure);
+        } finally {
+            active.release();
         }
     }
 
+    @Override
     @PreDestroy
     public void close() {
-        CachedClients toClose;
+        CachedClients toRetire;
         synchronized (clientLock) {
-            toClose = cached;
+            toRetire = cached;
             cached = null;
         }
-        if (toClose != null) {
-            toClose.closeQuietly();
+        if (toRetire != null) {
+            toRetire.retire();
         }
     }
 
-    private CachedClients activeClients() {
+    private CachedClients acquireActiveClients() {
         StorageSettings settings;
         try {
             settings = settingsSupplier.get();
@@ -148,20 +158,21 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
             throw new StorageUnavailableException("Attachment storage is disabled");
         }
         CachedClients stale = null;
-        CachedClients result;
+        CachedClients acquired;
         synchronized (clientLock) {
-            if (cached != null && cached.settings().equals(settings)) {
+            if (cached != null && cached.settings().equals(settings) && cached.tryAcquire()) {
                 return cached;
             }
             CachedClients created = buildClients(settings);
+            created.tryAcquire();
             stale = cached;
             cached = created;
-            result = created;
+            acquired = created;
         }
         if (stale != null) {
-            stale.closeQuietly();
+            stale.retire();
         }
-        return result;
+        return acquired;
     }
 
     private static CachedClients buildClients(StorageSettings settings) {
@@ -182,7 +193,7 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
                     .responseChecksumValidation(ResponseChecksumValidation.WHEN_REQUIRED)
                     .credentialsProvider(credentials)
                     .overrideConfiguration(config -> config
-                            .apiCallTimeout(UPLOAD_TIMEOUT)
+                            .apiCallTimeout(DEFAULT_UPLOAD_TIMEOUT)
                             .retryStrategy(StandardRetryStrategy.builder().maxAttempts(2).build()))
                     .build();
             S3Presigner presigner = S3Presigner.builder()
@@ -197,15 +208,78 @@ public class S3AttachmentObjectStorage implements AttachmentObjectStorage, AutoC
         }
     }
 
-    private record CachedClients(StorageSettings settings, S3Client client, S3Presigner presigner) {
-        void closeQuietly() {
+    private static final class CachedClients {
+        private final StorageSettings settings;
+        private final S3Client client;
+        private final S3Presigner presigner;
+        private int activeCalls;
+        private boolean retired;
+        private boolean closed;
+
+        CachedClients(StorageSettings settings, S3Client client, S3Presigner presigner) {
+            this.settings = settings;
+            this.client = client;
+            this.presigner = presigner;
+        }
+
+        StorageSettings settings() {
+            return settings;
+        }
+
+        S3Client client() {
+            return client;
+        }
+
+        S3Presigner presigner() {
+            return presigner;
+        }
+
+        synchronized boolean tryAcquire() {
+            if (retired || closed) {
+                return false;
+            }
+            activeCalls++;
+            return true;
+        }
+
+        void release() {
+            boolean shouldClose;
+            synchronized (this) {
+                activeCalls--;
+                shouldClose = retired && activeCalls == 0 && !closed;
+                if (shouldClose) {
+                    closed = true;
+                }
+            }
+            if (shouldClose) {
+                closeQuietly();
+            }
+        }
+
+        void retire() {
+            boolean shouldClose;
+            synchronized (this) {
+                retired = true;
+                shouldClose = activeCalls == 0 && !closed;
+                if (shouldClose) {
+                    closed = true;
+                }
+            }
+            if (shouldClose) {
+                closeQuietly();
+            }
+        }
+
+        private void closeQuietly() {
             try {
                 presigner.close();
-            } catch (RuntimeException _) {
+            } catch (RuntimeException failure) {
+                log.warn("Failed closing retired S3 presigner", failure);
             }
             try {
                 client.close();
-            } catch (RuntimeException _) {
+            } catch (RuntimeException failure) {
+                log.warn("Failed closing retired S3 client", failure);
             }
         }
     }

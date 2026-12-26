@@ -8,6 +8,8 @@ import java.util.Locale;
 public final class TicketAttachmentKeys {
 
     private static final int MAX_SANITIZED_FILENAME_LENGTH = 120;
+    private static final int MAX_EXTENSION_LENGTH = 16;
+    private static final int MAX_EXTENSION_WITH_DOT_LENGTH = MAX_EXTENSION_LENGTH + 1;
     private static final String DEFAULT_FILENAME = "file";
     private static final String DEFAULT_DOWNLOAD_FILENAME = "attachment";
     private static final char[] HEX = "0123456789ABCDEF".toCharArray();
@@ -39,22 +41,14 @@ public final class TicketAttachmentKeys {
         while (replaced.startsWith(".")) {
             replaced = replaced.substring(1);
         }
-        int lastDot = replaced.lastIndexOf('.');
-        String stem = lastDot > 0 ? replaced.substring(0, lastDot) : replaced;
-        boolean stemBlank = stem.isEmpty() || stem.chars().allMatch(c -> c == '_' || c == '.' || c == '-');
-        if (stemBlank) {
-            if (lastDot > 0 && lastDot < replaced.length() - 1) {
-                String ext = replaced.substring(lastDot + 1).replaceAll("[^a-zA-Z0-9]", "");
-                if (!ext.isEmpty() && ext.length() <= 16) {
-                    return DEFAULT_FILENAME + "." + ext.toLowerCase(Locale.ROOT);
-                }
-            }
-            return DEFAULT_FILENAME;
+        if (hasBlankStem(replaced)) {
+            return defaultWithExtension(DEFAULT_FILENAME, replaced, true);
         }
         if (replaced.length() <= MAX_SANITIZED_FILENAME_LENGTH) {
             return replaced;
         }
-        if (lastDot > 0 && replaced.length() - lastDot <= 17) {
+        int lastDot = replaced.lastIndexOf('.');
+        if (lastDot > 0 && replaced.length() - lastDot <= MAX_EXTENSION_WITH_DOT_LENGTH) {
             String ext = replaced.substring(lastDot);
             int prefixLen = Math.max(1, MAX_SANITIZED_FILENAME_LENGTH - ext.length());
             return replaced.substring(0, prefixLen) + ext;
@@ -101,19 +95,27 @@ public final class TicketAttachmentKeys {
             }
         }
         String fallback = sb.toString().strip();
-        int dot = fallback.lastIndexOf('.');
-        String stem = dot > 0 ? fallback.substring(0, dot) : fallback;
-        if (stem.isEmpty() || stem.chars().allMatch(c -> c == '_' || c == '.' || c == ' ')) {
-            int origDot = cleanUtf8.lastIndexOf('.');
-            if (origDot > 0 && origDot < cleanUtf8.length() - 1) {
-                String ext = cleanUtf8.substring(origDot + 1).replaceAll("[^a-zA-Z0-9]", "");
-                if (!ext.isEmpty() && ext.length() <= 16) {
-                    return DEFAULT_DOWNLOAD_FILENAME + "." + ext;
-                }
-            }
-            return DEFAULT_DOWNLOAD_FILENAME;
+        if (hasBlankStem(fallback)) {
+            return defaultWithExtension(DEFAULT_DOWNLOAD_FILENAME, cleanUtf8, false);
         }
         return fallback;
+    }
+
+    private static boolean hasBlankStem(String name) {
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        return stem.isEmpty() || stem.chars().allMatch(c -> c == '_' || c == '.' || c == '-' || c == ' ');
+    }
+
+    private static String defaultWithExtension(String defaultStem, String source, boolean lowercaseExt) {
+        int dot = source.lastIndexOf('.');
+        if (dot > 0 && dot < source.length() - 1) {
+            String ext = source.substring(dot + 1).replaceAll("[^a-zA-Z0-9]", "");
+            if (!ext.isEmpty() && ext.length() <= MAX_EXTENSION_LENGTH) {
+                return defaultStem + "." + (lowercaseExt ? ext.toLowerCase(Locale.ROOT) : ext);
+            }
+        }
+        return defaultStem;
     }
 
     private static String encodeRfc5987(String value) {

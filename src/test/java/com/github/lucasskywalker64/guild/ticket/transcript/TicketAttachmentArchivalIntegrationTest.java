@@ -28,7 +28,6 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -47,6 +46,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -305,7 +305,7 @@ class TicketAttachmentArchivalIntegrationTest {
     }
 
     @Test
-    void handlesDisabledStorageOversizedFilesTimeoutsAndLegacyImportKeysVerbatim() {
+    void handlesDisabledStorageOversizedFilesTimeoutsAndLegacyImportKeysVerbatim() throws Exception {
         var fakeStorage = new FakeAttachmentStorage();
         fakeStorage.enabled = false;
 
@@ -336,17 +336,19 @@ class TicketAttachmentArchivalIntegrationTest {
             assertEquals("Attachment storage was disabled", skippedRec.failureReason());
             assertEquals(0, fakeStorage.uploadCalls.get());
 
-            // 2. Bounded caps & timeouts using tight limits.
+            // 2. Bounded caps & timeouts using tight limits (latch-controlled, no wall-clock sleeps) and zero temp-file leak.
             fakeStorage.enabled = true;
             var tightService = new TicketAttachmentService(
                     attachmentRepo, transcriptService, fakeStorage, clock, txManager,
-                    10L, Duration.ofMillis(120), Duration.ofSeconds(5));
+                    new TicketAttachmentService.ArchivalLimits(10L, Duration.ofMillis(80), Duration.ofSeconds(5)));
             var created2 = assertInstanceOf(TicketService.CreationOutcome.Created.class,
                     ticketService.createTicket(GUILD_A, OPENER, ticketGateway));
             var attAdvertisedTooBig = new TranscriptSnapshot.Attachment("200000000000000041", "huge.bin", "application/octet-stream", 100L);
             var attStreamTooBig = new TranscriptSnapshot.Attachment("200000000000000042", "sneaky.bin", "application/octet-stream", 5L);
             var attSlow = new TranscriptSnapshot.Attachment("200000000000000043", "slow.bin", "application/octet-stream", 5L);
             var attBudget = new TranscriptSnapshot.Attachment("200000000000000044", "after-budget.bin", "application/octet-stream", 5L);
+            var releaseSlowOpen = new CountDownLatch(1);
+            var lateStreamReturned = new CountDownLatch(1);
             var msg2 = new TranscriptSnapshot.Message(
                     "300000000000000041", OPENER, "opener", null, false, clock.instant(), null,
                     TranscriptSnapshot.ContentFormat.MARKDOWN, "",
@@ -356,21 +358,27 @@ class TicketAttachmentArchivalIntegrationTest {
                     Map.of(
                             attAdvertisedTooBig.id(), _ -> new ByteArrayInputStream(new byte[100]),
                             attStreamTooBig.id(), _ -> new ByteArrayInputStream(new byte[25]),
-                            attSlow.id(), _ -> new InputStream() {
-                                @Override
-                                public int read() throws IOException {
-                                    clock.advance(Duration.ofSeconds(10));
-                                    try {
-                                        Thread.sleep(5_000);
-                                    } catch (InterruptedException ex) {
-                                        throw new IOException("interrupted", ex);
-                                    }
-                                    return -1;
+                            attSlow.id(), _ -> {
+                                clock.advance(Duration.ofSeconds(10));
+                                try {
+                                    releaseSlowOpen.await(5, TimeUnit.SECONDS);
+                                } catch (InterruptedException _) {
+                                    // Simulate a downloader returning late even after interrupt/timeout.
                                 }
+                                lateStreamReturned.countDown();
+                                return new ByteArrayInputStream("late-bytes".getBytes(StandardCharsets.UTF_8));
                             },
                             attBudget.id(), _ -> new ByteArrayInputStream("late".getBytes(StandardCharsets.UTF_8))
                     ));
+            Path tmpDir = Path.of(System.getProperty("java.io.tmpdir"));
+            Set<Path> tmpBefore;
+            try (var listing = Files.list(tmpDir)) {
+                tmpBefore = listing.filter(p -> p.getFileName().toString().startsWith("ticket-attachment-"))
+                        .collect(java.util.stream.Collectors.toSet());
+            }
             tightService.archiveBeforeDeletion(created2.ticket(), cap2, (_, _, _, _) -> cap2, () -> true);
+            releaseSlowOpen.countDown();
+            assertTrue(lateStreamReturned.await(5, TimeUnit.SECONDS));
             Map<String, TicketAttachmentRecord> bounded = attachmentRepo.findByTicketIdMap(created2.ticket().id());
             assertEquals(TicketAttachmentStatus.SKIPPED, bounded.get(attAdvertisedTooBig.id()).status());
             assertEquals(TicketAttachmentStatus.SKIPPED, bounded.get(attStreamTooBig.id()).status());
@@ -378,6 +386,44 @@ class TicketAttachmentArchivalIntegrationTest {
             assertEquals("Attachment download timed out", bounded.get(attSlow.id()).failureReason());
             assertEquals(TicketAttachmentStatus.FAILED, bounded.get(attBudget.id()).status());
             assertEquals("Attachment archival time budget exceeded", bounded.get(attBudget.id()).failureReason());
+
+            // Verify zero leaked temporary files even after late-completing stream returned.
+            Set<Path> tmpAfter;
+            try (var listing = Files.list(tmpDir)) {
+                tmpAfter = listing.filter(p -> p.getFileName().toString().startsWith("ticket-attachment-"))
+                        .filter(p -> !tmpBefore.contains(p))
+                        .collect(java.util.stream.Collectors.toSet());
+            }
+            assertTrue(tmpAfter.isEmpty(), "Expected zero leaked temp files, found " + tmpAfter);
+
+            // 3. Lease stays renewed across long attachment archival so cleanup worker cannot steal the ticket mid-upload.
+            var created3 = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    ticketService.createTicket(GUILD_A, OPENER, ticketGateway));
+            var attLong1 = new TranscriptSnapshot.Attachment("200000000000000051", "long1.bin", "application/octet-stream", 4L);
+            var attLong2 = new TranscriptSnapshot.Attachment("200000000000000052", "long2.bin", "application/octet-stream", 4L);
+            var msg3 = new TranscriptSnapshot.Message(
+                    "300000000000000051", OPENER, "opener", null, false, clock.instant(), null,
+                    TranscriptSnapshot.ContentFormat.MARKDOWN, "",
+                    TranscriptSnapshot.Mentions.EMPTY, null, List.of(), List.of(attLong1, attLong2), null);
+            var cap3 = new CaptureOutcome.Captured("ticket-3", OWNER_A, BOT_ID, List.of(msg3), Set.of(OPENER),
+                    Map.of(
+                            attLong1.id(), _ -> {
+                                clock.advance(Duration.ofSeconds(28));
+                                return new ByteArrayInputStream("one!".getBytes(StandardCharsets.UTF_8));
+                            },
+                            attLong2.id(), _ -> {
+                                clock.advance(Duration.ofSeconds(28));
+                                // Lease must still be active (never reclaimable by cleanup sweep).
+                                assertTrue(ticketService.findResumableClosingTickets(List.of(GUILD_A), List.of(), 10).isEmpty());
+                                return new ByteArrayInputStream("two!".getBytes(StandardCharsets.UTF_8));
+                            }
+                    ));
+            var closed3 = assertInstanceOf(TicketService.CloseOutcome.Closed.class,
+                    ticketService.closeTicket(GUILD_A, created3.ticket().channelId(), null,
+                            new TicketCloseActor(OPENER, false, false, Set.of(), true),
+                            new FakeCloseGateway(), (_, _, _, _) -> cap3));
+            assertEquals(TicketStatus.CLOSED, closed3.ticket().status());
+            assertEquals(2, attachmentRepo.findArchivedByTicketId(closed3.ticket().id()).size());
 
             // 3. #74 import preserves original legacy S3 keys verbatim and is idempotent.
             String legacyKey = "guild-111111111111111111/ticket-3/1553961213367427112-attachment_a1.png";
@@ -457,7 +503,7 @@ class TicketAttachmentArchivalIntegrationTest {
         }
 
         @Override
-        public void uploadFile(String objectKey, Path file, long contentLength, String contentType) {
+        public void uploadFile(String objectKey, Path file, long contentLength, String contentType, Duration timeout) {
             uploadCalls.incrementAndGet();
             for (String pattern : failKeysContaining) {
                 if (objectKey.contains(pattern)) {

@@ -266,11 +266,22 @@ class TranscriptAttachmentsHttpTest {
             assertEquals(200, oldIdentityReader.get(ticketAAttachments).statusCode());
             assertEquals(302, oldIdentityReader.get(attAPngPath).statusCode());
 
-            // 6. Disabling storage at read time keeps transcript HTML 200 with explicit notice, while signing endpoints return 503.
+            // 6. Enabled-but-unsignable storage renders transcript HTML 200 with unavailable badges (zero Download links) and 503 on signing endpoints.
+            db.update("UPDATE installation_configuration SET storage_endpoint = 'not a valid uri://' WHERE id = 1");
+            var unsignableHtml = reader.get(ticketAPath);
+            assertEquals(200, unsignableHtml.statusCode());
+            assertTrue(unsignableHtml.body().contains("Attachment storage unavailable"));
+            assertFalse(unsignableHtml.body().contains("class=\"attachment-download\""));
+            assertEquals(503, reader.get(ticketAAttachments).statusCode());
+            assertEquals(503, reader.get(attAPngPath).statusCode());
+
+            // 7. Disabling storage at read time keeps transcript HTML 200 with explicit notice, while signing endpoints return 503.
+            db.update("UPDATE installation_configuration SET storage_endpoint = ? WHERE id = 1", providers.endpoint());
             disableStorage(admin);
             var degradedHtml = reader.get(ticketAPath);
             assertEquals(200, degradedHtml.statusCode());
             assertTrue(degradedHtml.body().contains("Attachment storage unavailable"));
+            assertFalse(degradedHtml.body().contains("class=\"attachment-download\""));
             assertEquals(503, reader.get(ticketAAttachments).statusCode());
             assertEquals(503, reader.get(attAPngPath).statusCode());
         }

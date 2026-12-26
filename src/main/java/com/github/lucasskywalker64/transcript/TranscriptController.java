@@ -1,11 +1,11 @@
 package com.github.lucasskywalker64.transcript;
 
 import com.github.lucasskywalker64.dashboard.DiscordOAuthClient;
-import com.github.lucasskywalker64.guild.ticket.transcript.AttachmentObjectStorage;
 import com.github.lucasskywalker64.guild.ticket.transcript.TicketAttachmentRecord;
 import com.github.lucasskywalker64.guild.ticket.transcript.TicketAttachmentService;
 import com.github.lucasskywalker64.guild.ticket.transcript.TicketAttachmentService.PresignMapResult;
 import com.github.lucasskywalker64.guild.ticket.transcript.TicketAttachmentService.PresignSingleResult;
+import com.github.lucasskywalker64.guild.ticket.transcript.TicketAttachmentStatus;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptHtmlRenderer;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptService;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptUrls;
@@ -44,7 +44,6 @@ class TranscriptController {
 
     private final TranscriptService transcripts;
     private final TicketAttachmentService ticketAttachments;
-    private final AttachmentObjectStorage storage;
     private final TranscriptHtmlRenderer renderer;
     private final TranscriptDiscordOAuth oauth;
     private final DiscordOAuthClient discord;
@@ -52,12 +51,11 @@ class TranscriptController {
     private final TranscriptCsrfTokens csrfTokens;
 
     TranscriptController(TranscriptService transcripts, TicketAttachmentService ticketAttachments,
-                         AttachmentObjectStorage storage, TranscriptHtmlRenderer renderer,
-                         TranscriptDiscordOAuth oauth, DiscordOAuthClient discord,
-                         TranscriptReaderSessions sessions, TranscriptCsrfTokens csrfTokens) {
+                         TranscriptHtmlRenderer renderer, TranscriptDiscordOAuth oauth,
+                         DiscordOAuthClient discord, TranscriptReaderSessions sessions,
+                         TranscriptCsrfTokens csrfTokens) {
         this.transcripts = transcripts;
         this.ticketAttachments = ticketAttachments;
-        this.storage = storage;
         this.renderer = renderer;
         this.oauth = oauth;
         this.discord = discord;
@@ -93,7 +91,11 @@ class TranscriptController {
         var found = loaded.orElseThrow();
         Map<String, TicketAttachmentRecord> attachmentsById =
                 ticketAttachments.listAttachmentsForTicket(found.stored().ticketId());
-        String html = renderer.renderTranscript(found.snapshot(), attachmentsById, storage.isEnabled(),
+        boolean hasArchived = attachmentsById.values().stream()
+                .anyMatch(record -> record.status() == TicketAttachmentStatus.ARCHIVED);
+        boolean attachmentsSignable = !hasArchived
+                || ticketAttachments.presignArchivedAttachments(found.stored().ticketId()) instanceof PresignMapResult.Signed;
+        String html = renderer.renderTranscript(found.snapshot(), attachmentsById, attachmentsSignable,
                 principal.discordUsername(), csrf.getToken(), returnPath);
         return htmlResponse(HttpStatus.OK, html);
     }

@@ -417,35 +417,39 @@ public class TranscriptHtmlRenderer {
             String downloadHref = TranscriptUrls.attachmentPath(
                     snapshot.guildId(), snapshot.ticketNumber(), attachment.id());
             MediaKind kind = classifyMedia(rawContentType);
-            if (kind == MediaKind.FILE) {
-                html.append("    <div class=\"message-attachment attachment-file\" data-attachment-id=\"")
-                        .append(esc(attachment.id())).append("\">\n");
-                appendAttachmentMeta(html, displayName, displaySize, mimeDisplay);
-                html.append("      <a class=\"attachment-download\" href=\"").append(esc(downloadHref))
-                        .append("\">Download</a>\n");
-                html.append("    </div>\n");
-                return;
-            }
-            html.append("    <div class=\"message-attachment attachment-media attachment-")
-                    .append(kind.cssKind()).append("-card\" data-attachment-id=\"")
-                    .append(esc(attachment.id())).append("\" data-media-kind=\"").append(kind.cssKind()).append("\">\n");
-            html.append("      <div class=\"attachment-preview\">\n");
             switch (kind) {
-                case IMAGE -> html.append("        <img class=\"attachment-image\" alt=\"")
-                        .append(esc(displayName)).append("\" loading=\"lazy\" hidden>\n");
-                case VIDEO -> html.append("        <video class=\"attachment-video\" controls preload=\"metadata\" hidden></video>\n");
-                case AUDIO -> html.append("        <audio class=\"attachment-audio\" controls preload=\"metadata\" hidden></audio>\n");
                 case FILE -> {
+                    html.append("    <div class=\"message-attachment attachment-file\" data-attachment-id=\"")
+                            .append(esc(attachment.id())).append("\">\n");
+                    appendAttachmentMeta(html, displayName, displaySize, mimeDisplay);
+                    html.append("      <a class=\"attachment-download\" href=\"").append(esc(downloadHref))
+                            .append("\">Download</a>\n");
+                    html.append("    </div>\n");
+                }
+                case IMAGE, VIDEO, AUDIO -> {
+                    html.append("    <div class=\"message-attachment attachment-media attachment-")
+                            .append(kind.cssKind()).append("-card\" data-attachment-id=\"")
+                            .append(esc(attachment.id())).append("\" data-media-kind=\"")
+                            .append(kind.cssKind()).append("\">\n");
+                    html.append("      <div class=\"attachment-preview\">\n");
+                    if (kind == MediaKind.IMAGE) {
+                        html.append("        <img class=\"attachment-image\" alt=\"")
+                                .append(esc(displayName)).append("\" loading=\"lazy\" hidden>\n");
+                    } else if (kind == MediaKind.VIDEO) {
+                        html.append("        <video class=\"attachment-video\" controls preload=\"metadata\" hidden></video>\n");
+                    } else {
+                        html.append("        <audio class=\"attachment-audio\" controls preload=\"metadata\" hidden></audio>\n");
+                    }
+                    html.append("        <span class=\"attachment-preview-status\" hidden></span>\n");
+                    html.append("      </div>\n");
+                    html.append("      <div class=\"attachment-footer\">\n");
+                    appendAttachmentMeta(html, displayName, displaySize, mimeDisplay);
+                    html.append("        <a class=\"attachment-download\" href=\"").append(esc(downloadHref))
+                            .append("\">Download</a>\n");
+                    html.append("      </div>\n");
+                    html.append("    </div>\n");
                 }
             }
-            html.append("        <span class=\"attachment-preview-status\" hidden></span>\n");
-            html.append("      </div>\n");
-            html.append("      <div class=\"attachment-footer\">\n");
-            appendAttachmentMeta(html, displayName, displaySize, mimeDisplay);
-            html.append("        <a class=\"attachment-download\" href=\"").append(esc(downloadHref))
-                    .append("\">Download</a>\n");
-            html.append("      </div>\n");
-            html.append("    </div>\n");
             return;
         }
 

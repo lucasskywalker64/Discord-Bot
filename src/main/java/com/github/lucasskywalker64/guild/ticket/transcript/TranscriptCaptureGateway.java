@@ -29,6 +29,11 @@ public interface TranscriptCaptureGateway {
         return new AttachmentSourceLookup.Unavailable("Attachment source lookup is not configured");
     }
 
+    default AttachmentSourceLookup fetchAttachmentSources(String guildId, String channelId,
+                                                          Set<String> messageIds, BooleanSupplier keepAlive) {
+        return fetchAttachmentSources(guildId, channelId, messageIds);
+    }
+
     @FunctionalInterface
     interface AttachmentDownloader {
         InputStream openStream(Duration timeout) throws IOException;
@@ -42,6 +47,9 @@ public interface TranscriptCaptureGateway {
         }
 
         record ChannelMissing() implements AttachmentSourceLookup {
+        }
+
+        record Aborted() implements AttachmentSourceLookup {
         }
 
         record Unavailable(String reason) implements AttachmentSourceLookup {

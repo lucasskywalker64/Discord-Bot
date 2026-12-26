@@ -35,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
@@ -45,10 +46,14 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
     public static final Duration PER_ATTACHMENT_TIMEOUT = Duration.ofSeconds(30);
     public static final Duration PER_TICKET_TIMEOUT = Duration.ofMinutes(2);
     public static final Duration PRESIGN_DURATION = Duration.ofMinutes(15);
+    public static final ArchivalLimits DEFAULT_LIMITS =
+            new ArchivalLimits(MAX_ATTACHMENT_BYTES, PER_ATTACHMENT_TIMEOUT, PER_TICKET_TIMEOUT);
 
     private static final Logger log = LoggerFactory.getLogger(TicketAttachmentService.class);
     private static final int TRANSACTION_TIMEOUT_SECONDS = 5;
     private static final int COPY_BUFFER_SIZE = 8192;
+    private static final int MAX_CONTENT_TYPE_LENGTH = 255;
+    private static final Duration WORKER_JOIN_TIMEOUT = Duration.ofMillis(100);
     private static final String DEFAULT_UPLOAD_CONTENT_TYPE = "application/octet-stream";
 
     private final TicketAttachmentRepository attachments;
@@ -57,9 +62,7 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
     private final Clock clock;
     private final TransactionTemplate tx;
     private final TransactionTemplate readOnlyTx;
-    private final long maxAttachmentBytes;
-    private final Duration perAttachmentTimeout;
-    private final Duration perTicketTimeout;
+    private final ArchivalLimits limits;
 
     @Autowired
     public TicketAttachmentService(TicketAttachmentRepository attachments,
@@ -67,8 +70,7 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                                    AttachmentObjectStorage storage,
                                    Clock clock,
                                    PlatformTransactionManager transactions) {
-        this(attachments, transcripts, storage, clock, transactions,
-                MAX_ATTACHMENT_BYTES, PER_ATTACHMENT_TIMEOUT, PER_TICKET_TIMEOUT);
+        this(attachments, transcripts, storage, clock, transactions, DEFAULT_LIMITS);
     }
 
     TicketAttachmentService(TicketAttachmentRepository attachments,
@@ -76,9 +78,7 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                             AttachmentObjectStorage storage,
                             Clock clock,
                             PlatformTransactionManager transactions,
-                            long maxAttachmentBytes,
-                            Duration perAttachmentTimeout,
-                            Duration perTicketTimeout) {
+                            ArchivalLimits limits) {
         this.attachments = Objects.requireNonNull(attachments, "attachments");
         this.transcripts = Objects.requireNonNull(transcripts, "transcripts");
         this.storage = Objects.requireNonNull(storage, "storage");
@@ -88,9 +88,7 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
         this.readOnlyTx = new TransactionTemplate(transactions);
         this.readOnlyTx.setReadOnly(true);
         this.readOnlyTx.setTimeout(TRANSACTION_TIMEOUT_SECONDS);
-        this.maxAttachmentBytes = maxAttachmentBytes;
-        this.perAttachmentTimeout = Objects.requireNonNull(perAttachmentTimeout, "perAttachmentTimeout");
-        this.perTicketTimeout = Objects.requireNonNull(perTicketTimeout, "perTicketTimeout");
+        this.limits = Objects.requireNonNull(limits, "limits");
     }
 
     @Override
@@ -134,12 +132,13 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
         if (!storage.isEnabled()) {
             Instant recordedAt = nowMicros();
             for (PendingAttachment item : pending) {
-                persistOutcome(ticket.id(), item, TicketAttachmentStatus.SKIPPED, null, null,
-                        "Attachment storage was disabled", recordedAt);
+                persistOutcome(ticket.id(), item,
+                        AttachmentOutcome.skipped("Attachment storage was disabled", recordedAt));
             }
             return ArchiveResult.COMPLETED;
         }
 
+        Instant ticketDeadline = clock.instant().plus(limits.perTicketTimeout());
         Map<String, AttachmentDownloader> sources;
         if (captured != null) {
             sources = captured.attachmentSources();
@@ -158,13 +157,29 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                 recordAllFailed(ticket.id(), pending, "Attachment source unavailable during archival");
                 return ArchiveResult.COMPLETED;
             }
+            var leaseAborted = new AtomicBoolean(false);
+            BooleanSupplier lookupKeepAlive = () -> {
+                if (!keepAlive.getAsBoolean()) {
+                    leaseAborted.set(true);
+                    return false;
+                }
+                return clock.instant().isBefore(ticketDeadline);
+            };
             AttachmentSourceLookup lookup;
             try {
-                lookup = captureGateway.fetchAttachmentSources(ticket.guildId(), ticket.channelId(), neededMessageIds);
+                lookup = captureGateway.fetchAttachmentSources(
+                        ticket.guildId(), ticket.channelId(), neededMessageIds, lookupKeepAlive);
             } catch (RuntimeException failure) {
                 log.warn("Failed re-fetching attachment sources guildId={} ticketNumber={}",
                         ticket.guildId(), ticket.ticketNumber(), failure);
                 recordAllFailed(ticket.id(), pending, "Attachment source unavailable during archival");
+                return ArchiveResult.COMPLETED;
+            }
+            if (lookup instanceof AttachmentSourceLookup.Aborted) {
+                if (leaseAborted.get()) {
+                    return ArchiveResult.ABORTED;
+                }
+                recordAllFailed(ticket.id(), pending, "Attachment archival time budget exceeded");
                 return ArchiveResult.COMPLETED;
             }
             if (lookup instanceof AttachmentSourceLookup.ChannelMissing) {
@@ -178,12 +193,14 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
             sources = ((AttachmentSourceLookup.Found) lookup).sources();
         }
 
-        Instant ticketDeadline = clock.instant().plus(perTicketTimeout);
         for (PendingAttachment item : pending) {
             if (!keepAlive.getAsBoolean()) {
                 return ArchiveResult.ABORTED;
             }
-            archiveOne(ticket, item, sources.get(item.attachment().id()), ticketDeadline);
+            if (archiveOne(ticket, item, sources.get(item.attachment().id()), ticketDeadline, keepAlive)
+                    == ArchiveResult.ABORTED) {
+                return ArchiveResult.ABORTED;
+            }
         }
         return ArchiveResult.COMPLETED;
     }
@@ -272,51 +289,64 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
         });
     }
 
-    private void archiveOne(TicketRecord ticket, PendingAttachment item,
-                            @Nullable AttachmentDownloader downloader, Instant ticketDeadline) {
+    private ArchiveResult archiveOne(TicketRecord ticket, PendingAttachment item,
+                                     @Nullable AttachmentDownloader downloader, Instant ticketDeadline,
+                                     BooleanSupplier keepAlive) {
         TranscriptSnapshot.Attachment meta = item.attachment();
-        Instant now = clock.instant();
-        if (!now.isBefore(ticketDeadline)) {
-            persistOutcome(ticket.id(), item, TicketAttachmentStatus.FAILED, null, null,
-                    "Attachment archival time budget exceeded", nowMicros());
-            return;
+        Instant start = clock.instant();
+        if (!start.isBefore(ticketDeadline)) {
+            persistOutcome(ticket.id(), item,
+                    AttachmentOutcome.failed("Attachment archival time budget exceeded", nowMicros()));
+            return ArchiveResult.COMPLETED;
         }
-        if (meta.size() > maxAttachmentBytes) {
-            persistOutcome(ticket.id(), item, TicketAttachmentStatus.SKIPPED, null, null,
-                    "Attachment exceeds the 50 MB archival limit", nowMicros());
-            return;
+        if (meta.size() > limits.maxAttachmentBytes()) {
+            persistOutcome(ticket.id(), item,
+                    AttachmentOutcome.skipped("Attachment exceeds the 50 MB archival limit", nowMicros()));
+            return ArchiveResult.COMPLETED;
         }
         if (downloader == null) {
-            persistOutcome(ticket.id(), item, TicketAttachmentStatus.FAILED, null, null,
-                    "Attachment source unavailable", nowMicros());
-            return;
+            persistOutcome(ticket.id(), item, AttachmentOutcome.failed("Attachment source unavailable", nowMicros()));
+            return ArchiveResult.COMPLETED;
         }
 
-        Duration remainingTicket = Duration.between(now, ticketDeadline);
-        Duration effectiveTimeout = remainingTicket.compareTo(perAttachmentTimeout) < 0
-                ? remainingTicket : perAttachmentTimeout;
-        if (effectiveTimeout.isZero() || effectiveTimeout.isNegative()) {
-            persistOutcome(ticket.id(), item, TicketAttachmentStatus.FAILED, null, null,
-                    "Attachment archival time budget exceeded", nowMicros());
-            return;
+        Instant perAttachmentDeadline = start.plus(limits.perAttachmentTimeout());
+        Instant effectiveDeadline = perAttachmentDeadline.isBefore(ticketDeadline)
+                ? perAttachmentDeadline : ticketDeadline;
+        Duration downloadBudget = Duration.between(start, effectiveDeadline);
+        if (downloadBudget.isZero() || downloadBudget.isNegative()) {
+            persistOutcome(ticket.id(), item,
+                    AttachmentOutcome.failed("Attachment archival time budget exceeded", nowMicros()));
+            return ArchiveResult.COMPLETED;
         }
 
         Path tempFile = null;
         try {
             tempFile = Files.createTempFile("ticket-attachment-", ".tmp");
-            DownloadOutcome download = downloadToTempFile(downloader, tempFile, effectiveTimeout);
+            DownloadOutcome download = downloadToTempFile(downloader, tempFile, downloadBudget);
             switch (download) {
-                case DownloadOutcome.TooLarge _ -> persistOutcome(ticket.id(), item, TicketAttachmentStatus.SKIPPED,
-                        null, null, "Attachment exceeds the 50 MB archival limit", nowMicros());
-                case DownloadOutcome.TimedOut _ -> persistOutcome(ticket.id(), item, TicketAttachmentStatus.FAILED,
-                        null, null, "Attachment download timed out", nowMicros());
+                case DownloadOutcome.TooLarge _ -> persistOutcome(ticket.id(), item,
+                        AttachmentOutcome.skipped("Attachment exceeds the 50 MB archival limit", nowMicros()));
+                case DownloadOutcome.TimedOut _ -> persistOutcome(ticket.id(), item,
+                        AttachmentOutcome.failed("Attachment download timed out", nowMicros()));
                 case DownloadOutcome.Failed(var reason) -> {
                     log.warn("Attachment download failed guildId={} ticketNumber={} attachmentId={}: {}",
                             ticket.guildId(), ticket.ticketNumber(), meta.id(), reason);
-                    persistOutcome(ticket.id(), item, TicketAttachmentStatus.FAILED,
-                            null, null, "Attachment download failed", nowMicros());
+                    persistOutcome(ticket.id(), item,
+                            AttachmentOutcome.failed("Attachment download failed", nowMicros()));
                 }
                 case DownloadOutcome.Downloaded(long exactBytes) -> {
+                    if (!keepAlive.getAsBoolean()) {
+                        return ArchiveResult.ABORTED;
+                    }
+                    Instant beforeUpload = clock.instant();
+                    Duration uploadBudget = Duration.between(beforeUpload, effectiveDeadline);
+                    if (uploadBudget.isZero() || uploadBudget.isNegative()) {
+                        String reason = !beforeUpload.isBefore(ticketDeadline)
+                                ? "Attachment archival time budget exceeded"
+                                : "Attachment upload timed out";
+                        persistOutcome(ticket.id(), item, AttachmentOutcome.failed(reason, nowMicros()));
+                        return ArchiveResult.COMPLETED;
+                    }
                     String objectKey = TicketAttachmentKeys.buildObjectKey(
                             ticket.guildId(), ticket.ticketNumber(), meta.id(), meta.fileName());
                     String uploadContentType = normalizeContentType(meta.contentType());
@@ -324,59 +354,67 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                         uploadContentType = DEFAULT_UPLOAD_CONTENT_TYPE;
                     }
                     try {
-                        storage.uploadFile(objectKey, tempFile, exactBytes, uploadContentType);
-                        persistOutcome(ticket.id(), item, TicketAttachmentStatus.ARCHIVED,
-                                exactBytes, objectKey, null, nowMicros());
+                        storage.uploadFile(objectKey, tempFile, exactBytes, uploadContentType, uploadBudget);
+                        persistOutcome(ticket.id(), item,
+                                AttachmentOutcome.archived(exactBytes, objectKey, nowMicros()));
                     } catch (RuntimeException uploadFailure) {
                         log.warn("Attachment upload failed guildId={} ticketNumber={} attachmentId={}",
                                 ticket.guildId(), ticket.ticketNumber(), meta.id(), uploadFailure);
-                        persistOutcome(ticket.id(), item, TicketAttachmentStatus.FAILED,
-                                null, null, "Attachment upload failed", nowMicros());
+                        persistOutcome(ticket.id(), item,
+                                AttachmentOutcome.failed("Attachment upload failed", nowMicros()));
                     }
                 }
             }
+            return ArchiveResult.COMPLETED;
         } catch (IOException ioFailure) {
             log.warn("Failed creating temporary file for attachment guildId={} ticketNumber={} attachmentId={}",
                     ticket.guildId(), ticket.ticketNumber(), meta.id(), ioFailure);
-            persistOutcome(ticket.id(), item, TicketAttachmentStatus.FAILED,
-                    null, null, "Attachment download failed", nowMicros());
+            persistOutcome(ticket.id(), item, AttachmentOutcome.failed("Attachment download failed", nowMicros()));
+            return ArchiveResult.COMPLETED;
         } finally {
-            if (tempFile != null) {
-                try {
-                    Files.deleteIfExists(tempFile);
-                } catch (IOException cleanupFailure) {
-                    log.warn("Failed deleting temporary attachment file path={}", tempFile, cleanupFailure);
-                }
-            }
+            deleteTempFileQuietly(tempFile);
         }
     }
 
     private DownloadOutcome downloadToTempFile(AttachmentDownloader downloader, Path tempFile, Duration timeout) {
         var openStreamRef = new AtomicReference<@Nullable InputStream>();
+        var cancelled = new AtomicBoolean(false);
         var result = new CompletableFuture<DownloadOutcome>();
         Thread worker = Thread.ofVirtual().start(() -> {
             try (InputStream in = downloader.openStream(timeout)) {
+                if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+                    result.complete(new DownloadOutcome.TimedOut());
+                    return;
+                }
                 if (in == null) {
                     result.complete(new DownloadOutcome.Failed("Attachment stream was null"));
                     return;
                 }
                 openStreamRef.set(in);
+                if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+                    result.complete(new DownloadOutcome.TimedOut());
+                    return;
+                }
                 long total = 0L;
                 byte[] buffer = new byte[COPY_BUFFER_SIZE];
                 try (OutputStream out = Files.newOutputStream(tempFile)) {
                     int read;
                     while ((read = in.read(buffer)) != -1) {
-                        if (Thread.currentThread().isInterrupted()) {
+                        if (cancelled.get() || Thread.currentThread().isInterrupted()) {
                             result.complete(new DownloadOutcome.TimedOut());
                             return;
                         }
                         total += read;
-                        if (total > maxAttachmentBytes) {
+                        if (total > limits.maxAttachmentBytes()) {
                             result.complete(new DownloadOutcome.TooLarge());
                             return;
                         }
                         out.write(buffer, 0, read);
                     }
+                }
+                if (cancelled.get()) {
+                    result.complete(new DownloadOutcome.TimedOut());
+                    return;
                 }
                 result.complete(new DownloadOutcome.Downloaded(total));
             } catch (IOException ex) {
@@ -385,20 +423,26 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
             } catch (RuntimeException ex) {
                 result.complete(new DownloadOutcome.Failed(
                         ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage()));
+            } finally {
+                if (cancelled.get()) {
+                    deleteTempFileQuietly(tempFile);
+                }
             }
         });
         try {
             return result.get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
         } catch (TimeoutException _) {
+            cancelled.set(true);
             closeQuietly(openStreamRef.get());
             worker.interrupt();
             try {
-                worker.join(Duration.ofMillis(100));
+                worker.join(WORKER_JOIN_TIMEOUT);
             } catch (InterruptedException _) {
                 Thread.currentThread().interrupt();
             }
             return new DownloadOutcome.TimedOut();
         } catch (InterruptedException _) {
+            cancelled.set(true);
             closeQuietly(openStreamRef.get());
             worker.interrupt();
             Thread.currentThread().interrupt();
@@ -413,13 +457,11 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
     private void recordAllFailed(UUID ticketId, List<PendingAttachment> items, String reason) {
         Instant recordedAt = nowMicros();
         for (PendingAttachment item : items) {
-            persistOutcome(ticketId, item, TicketAttachmentStatus.FAILED, null, null, reason, recordedAt);
+            persistOutcome(ticketId, item, AttachmentOutcome.failed(reason, recordedAt));
         }
     }
 
-    private void persistOutcome(UUID ticketId, PendingAttachment item, TicketAttachmentStatus status,
-                                @Nullable Long storedSize, @Nullable String objectKey,
-                                @Nullable String failureReason, Instant recordedAt) {
+    private void persistOutcome(UUID ticketId, PendingAttachment item, AttachmentOutcome outcome) {
         TranscriptSnapshot.Attachment meta = item.attachment();
         var record = new TicketAttachmentRecord(
                 ticketId,
@@ -428,11 +470,11 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
                 meta.fileName(),
                 normalizeContentType(meta.contentType()),
                 meta.size(),
-                storedSize,
-                status,
-                objectKey,
-                failureReason,
-                recordedAt
+                outcome.storedSize(),
+                outcome.status(),
+                outcome.objectKey(),
+                outcome.failureReason(),
+                outcome.recordedAt()
         );
         tx.executeWithoutResult(_ -> attachments.insertIfAbsent(record));
     }
@@ -457,7 +499,7 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
         if (trimmed.isEmpty()) {
             return null;
         }
-        return trimmed.length() > 255 ? trimmed.substring(0, 255) : trimmed;
+        return trimmed.length() > MAX_CONTENT_TYPE_LENGTH ? trimmed.substring(0, MAX_CONTENT_TYPE_LENGTH) : trimmed;
     }
 
     private Instant nowMicros() {
@@ -468,12 +510,53 @@ public class TicketAttachmentService implements TicketCloseAttachmentHook {
         if (in != null) {
             try {
                 in.close();
-            } catch (IOException _) {
+            } catch (IOException failure) {
+                log.debug("Failed closing timed-out attachment stream", failure);
             }
         }
     }
 
+    private static void deleteTempFileQuietly(@Nullable Path tempFile) {
+        if (tempFile != null) {
+            try {
+                Files.deleteIfExists(tempFile);
+            } catch (IOException cleanupFailure) {
+                log.warn("Failed deleting temporary attachment file path={}", tempFile, cleanupFailure);
+            }
+        }
+    }
+
+    public record ArchivalLimits(long maxAttachmentBytes, Duration perAttachmentTimeout, Duration perTicketTimeout) {
+        public ArchivalLimits {
+            if (maxAttachmentBytes <= 0) {
+                throw new IllegalArgumentException("maxAttachmentBytes must be > 0");
+            }
+            Objects.requireNonNull(perAttachmentTimeout, "perAttachmentTimeout");
+            Objects.requireNonNull(perTicketTimeout, "perTicketTimeout");
+        }
+    }
+
     private record PendingAttachment(@Nullable String messageId, TranscriptSnapshot.Attachment attachment) {
+    }
+
+    private record AttachmentOutcome(
+            TicketAttachmentStatus status,
+            @Nullable Long storedSize,
+            @Nullable String objectKey,
+            @Nullable String failureReason,
+            Instant recordedAt
+    ) {
+        static AttachmentOutcome archived(long storedSize, String objectKey, Instant recordedAt) {
+            return new AttachmentOutcome(TicketAttachmentStatus.ARCHIVED, storedSize, objectKey, null, recordedAt);
+        }
+
+        static AttachmentOutcome failed(String reason, Instant recordedAt) {
+            return new AttachmentOutcome(TicketAttachmentStatus.FAILED, null, null, reason, recordedAt);
+        }
+
+        static AttachmentOutcome skipped(String reason, Instant recordedAt) {
+            return new AttachmentOutcome(TicketAttachmentStatus.SKIPPED, null, null, reason, recordedAt);
+        }
     }
 
     private sealed interface DownloadOutcome {

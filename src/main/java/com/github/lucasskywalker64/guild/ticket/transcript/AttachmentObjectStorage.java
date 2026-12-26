@@ -11,7 +11,11 @@ public interface AttachmentObjectStorage {
 
     @Nullable String configuredEndpointOrigin();
 
-    void uploadFile(String objectKey, Path file, long contentLength, String contentType);
+    default void uploadFile(String objectKey, Path file, long contentLength, String contentType) {
+        uploadFile(objectKey, file, contentLength, contentType, Duration.ofSeconds(30));
+    }
+
+    void uploadFile(String objectKey, Path file, long contentLength, String contentType, Duration timeout);
 
     String presignDownload(String objectKey, String originalFileName, Duration duration);
 

@@ -152,6 +152,13 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
 
     @Override
     public AttachmentSourceLookup fetchAttachmentSources(String guildId, String channelId, Set<String> messageIds) {
+        return fetchAttachmentSources(guildId, channelId, messageIds, () -> true);
+    }
+
+    @Override
+    public AttachmentSourceLookup fetchAttachmentSources(String guildId, String channelId,
+                                                         Set<String> messageIds, BooleanSupplier keepAlive) {
+        Objects.requireNonNull(keepAlive, "keepAlive");
         if (!guild.getId().equals(guildId)) {
             return new AttachmentSourceLookup.Unavailable("Guild mismatch during attachment lookup");
         }
@@ -167,6 +174,9 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         Map<String, AttachmentDownloader> sources = new LinkedHashMap<>();
         long timeoutMs = REQUEST_TIMEOUT.toMillis();
         for (String messageId : messageIds) {
+            if (!keepAlive.getAsBoolean()) {
+                return new AttachmentSourceLookup.Aborted();
+            }
             if (!TranscriptUrls.isValidDiscordId(messageId)) {
                 continue;
             }
@@ -201,12 +211,14 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
 
     private static AttachmentDownloader toDownloader(Message.Attachment attachment) {
         return timeout -> {
+            CompletableFuture<java.io.InputStream> downloadFuture = attachment.getProxy().download();
             try {
-                return attachment.getProxy().download()
-                        .get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
+                return downloadFuture.get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
             } catch (TimeoutException ex) {
+                closeLateStream(downloadFuture);
                 throw new IOException("Timed out opening Discord attachment download stream", ex);
             } catch (InterruptedException ex) {
+                closeLateStream(downloadFuture);
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted opening Discord attachment download stream", ex);
             } catch (ExecutionException ex) {
@@ -218,6 +230,19 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
                         cause == null ? ex : cause);
             }
         };
+    }
+
+    private static void closeLateStream(CompletableFuture<java.io.InputStream> future) {
+        future.whenComplete((stream, _) -> {
+            if (stream != null) {
+                try {
+                    stream.close();
+                } catch (IOException failure) {
+                    log.debug("Failed closing late Discord attachment stream", failure);
+                }
+            }
+        });
+        future.cancel(true);
     }
 
     private CaptureOutcome verifyMissingChannel(String channelId) {

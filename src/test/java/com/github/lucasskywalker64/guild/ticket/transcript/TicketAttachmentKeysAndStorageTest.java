@@ -16,7 +16,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -121,6 +124,58 @@ class TicketAttachmentKeysAndStorageTest {
             assertNull(storage.configuredEndpointOrigin());
             assertThrows(AttachmentObjectStorage.StorageUnavailableException.class,
                     () -> storage.presignDownload(key, "hello.bin", Duration.ofMinutes(5)));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void rotatingStorageSettingsWhileUploadIsInFlightDoesNotAbortActiveUpload(@TempDir Path tempDir) throws Exception {
+        var uploadEntered = new CountDownLatch(1);
+        var releaseUpload = new CountDownLatch(1);
+        Map<String, byte[]> objects = new ConcurrentHashMap<>();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(task -> Thread.startVirtualThread(task));
+        server.createContext("/bucket-a/", exchange -> {
+            try (exchange) {
+                if ("PUT".equals(exchange.getRequestMethod())) {
+                    uploadEntered.countDown();
+                    try {
+                        releaseUpload.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException _) {
+                        Thread.currentThread().interrupt();
+                    }
+                    objects.put(exchange.getRequestURI().getPath(), exchange.getRequestBody().readAllBytes());
+                    exchange.sendResponseHeaders(200, -1);
+                } else {
+                    exchange.sendResponseHeaders(405, -1);
+                }
+            }
+        });
+        server.start();
+        String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+        var settings = new AtomicReference<>(new StorageSettings(
+                true, endpoint, "bucket-a", "auto", "access-1", "secret-1"));
+
+        try (var storage = new S3AttachmentObjectStorage(settings::get)) {
+            byte[] payload = "in-flight-upload-bytes".getBytes(StandardCharsets.UTF_8);
+            Path tempFile = tempDir.resolve("inflight.bin");
+            Files.write(tempFile, payload);
+            String key = TicketAttachmentKeys.buildObjectKey("111", 8, "1441518057536356599", "inflight.bin");
+
+            var uploadFuture = CompletableFuture.runAsync(() ->
+                    storage.uploadFile(key, tempFile, payload.length, "application/octet-stream", Duration.ofSeconds(10)));
+            assertTrue(uploadEntered.await(5, TimeUnit.SECONDS));
+
+            // Rotate credentials and trigger a concurrent presign (retiring the previous client while upload is active).
+            settings.set(new StorageSettings(true, endpoint, "bucket-a", "auto", "access-2", "secret-2"));
+            String rotatedUrl = storage.presignDownload(key, "inflight.bin", Duration.ofMinutes(5));
+            assertTrue(rotatedUrl.contains("access-2"));
+
+            releaseUpload.countDown();
+            uploadFuture.get(5, TimeUnit.SECONDS);
+            assertArrayEquals(payload, objects.get("/bucket-a/" + key));
         } finally {
             server.stop(0);
         }
