@@ -206,10 +206,17 @@ public class TicketService {
         if (!configuredGuilds.contains(guildId)) {
             return false;
         }
-        return runBounded(writeTransactions,
-                () -> tickets.markOpenedIfPending(
-                        guildId, channelId, authorId, clock.instant().truncatedTo(ChronoUnit.MICROS)),
-                () -> false);
+        return runBounded(writeTransactions, () -> {
+            var ticketOpt = tickets.findByGuildAndChannel(guildId, channelId);
+            if (ticketOpt.isEmpty()
+                    || ticketOpt.get().status() != TicketStatus.PENDING
+                    || !authorId.equals(ticketOpt.get().openerId())
+                    || tickets.findActiveConfigurationForShare(guildId).isEmpty()) {
+                return false;
+            }
+            return tickets.markOpenedIfPending(
+                    guildId, channelId, authorId, clock.instant().truncatedTo(ChronoUnit.MICROS));
+        }, () -> false);
     }
 
     public ListOutcome listOpenerTickets(String guildId, String openerId, int requestedPage,

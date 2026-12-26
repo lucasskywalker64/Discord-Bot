@@ -6,6 +6,7 @@ import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptCaptureGate
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptRepository;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot;
 import com.github.lucasskywalker64.guild.ticket.transcript.TranscriptUrls;
+import org.flywaydb.core.Flyway;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -13,6 +14,8 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -551,6 +554,162 @@ class TicketFirstReplyDeadlineIntegrationTest {
                     service.closeUnansweredTicket(importedId, closeC, unansweredCapture(1, t0)));
             assertEquals(List.of("8999"), closeC.deletedChannels);
         }
+    }
+
+    @Test
+    void concurrentDetachAndUnconfiguredReenrollmentBlockMarkOpenedByOpenerMessage() throws Exception {
+        try (var context = startApplication()) {
+            UUID accountA = seedGuildAndConfig(context, GUILD_A, OWNER_A, CAT_A, ROLE_A, LOG_A, 12, null);
+            var service = context.getBean(TicketService.class);
+            var ticketRepo = context.getBean(TicketRepository.class);
+            var configured = context.getBean(ConfiguredGuilds.class);
+            var jdbc = context.getBean(JdbcTemplate.class);
+            var txTemplate = new TransactionTemplate(context.getBean(PlatformTransactionManager.class));
+            var gatewayA = new FakeTicketGateway(CAT_A, ROLE_A, 8500);
+
+            var pending = assertInstanceOf(TicketService.CreationOutcome.Created.class,
+                    service.createTicket(GUILD_A, OPENER, gatewayA)).ticket();
+            Instant originalDeadline = pending.firstReplyDeadlineAt();
+
+            var detachLocked = new CountDownLatch(1);
+            var releaseDetach = new CountDownLatch(1);
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            try {
+                var detachFuture = pool.submit(() -> txTemplate.executeWithoutResult(_ -> {
+                    jdbc.update("UPDATE guild_claim SET state = 'LEAVING' WHERE guild_id = ?", GUILD_A);
+                    jdbc.update("DELETE FROM guild_configuration WHERE guild_id = ?", GUILD_A);
+                    ticketRepo.detachGuildTickets(GUILD_A);
+                    detachLocked.countDown();
+                    awaitLatch(releaseDetach);
+                }));
+                assertTrue(detachLocked.await(5, TimeUnit.SECONDS));
+
+                // Opener message arrives while detach holds guild_claim/ticket locks and before configuredGuilds.refresh().
+                var replyFuture = pool.submit(() ->
+                        service.markOpenedByOpenerMessage(GUILD_A, pending.channelId(), OPENER));
+                // Give replyFuture a moment to enqueue behind the guild_claim lock, then commit detach.
+                Thread.sleep(100);
+                releaseDetach.countDown();
+
+                detachFuture.get(5, TimeUnit.SECONDS);
+                assertFalse(replyFuture.get(5, TimeUnit.SECONDS));
+            } finally {
+                pool.shutdownNow();
+            }
+
+            var afterDetach = ticketRepo.findById(pending.id()).orElseThrow();
+            assertEquals(TicketStatus.PENDING, afterDetach.status());
+            assertTrue(afterDetach.autoClosePaused());
+            assertEquals(originalDeadline, afterDetach.firstReplyDeadlineAt());
+
+            // Re-enroll GUILD_A WITHOUT ticket_configuration -> markOpenedByOpenerMessage must still reject.
+            jdbc.update("DELETE FROM guild_claim WHERE guild_id = ?", GUILD_A);
+            jdbc.update("INSERT INTO guild_configuration(guild_id) VALUES (?)", GUILD_A);
+            jdbc.update("INSERT INTO guild_claim(guild_id, account_id, state) VALUES (?,?,'ACTIVE')", GUILD_A, accountA);
+            configured.refresh();
+            configured.membership(GUILD_A, true);
+
+            assertFalse(service.markOpenedByOpenerMessage(GUILD_A, pending.channelId(), OPENER));
+            var afterReenrollWithoutSetup = ticketRepo.findById(pending.id()).orElseThrow();
+            assertEquals(TicketStatus.PENDING, afterReenrollWithoutSetup.status());
+            assertTrue(afterReenrollWithoutSetup.autoClosePaused());
+            assertEquals(originalDeadline, afterReenrollWithoutSetup.firstReplyDeadlineAt());
+        }
+    }
+
+    @Test
+    void v21MigrationBackfillsPauseStateForPreV21DetachedTicketsOnly() throws SQLException {
+        Flyway.configure()
+                .dataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())
+                .locations("classpath:db/migration")
+                .target("20")
+                .load()
+                .migrate();
+
+        Instant t0 = clock.instant();
+        UUID accountA = UUID.randomUUID();
+        UUID detachedTicketId = UUID.randomUUID();
+        UUID postDetachTicketId = UUID.randomUUID();
+        UUID importedTicketId = UUID.randomUUID();
+        UUID botRemovedTicketId = UUID.randomUUID();
+
+        try (var connection = DriverManager.getConnection(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())) {
+            try (var ps = connection.prepareStatement(
+                    "INSERT INTO dashboard_account(id, discord_id, discord_username, discord_login_version) VALUES (?,?,?,0)")) {
+                ps.setObject(1, accountA);
+                ps.setString(2, OWNER_A);
+                ps.setString(3, "OwnerA");
+                ps.executeUpdate();
+            }
+            // Guild A detached at t0 - 4h (after detachedTicketId at t0 - 5h, before postDetachTicketId at t0 - 1h).
+            try (var ps = connection.prepareStatement("""
+                    INSERT INTO guild_audit(occurred_at, account_id, discord_id, guild_id, destination, action, outcome)
+                    VALUES (?, ?, ?, ?, NULL, ?, ?)
+                    """)) {
+                ps.setTimestamp(1, Timestamp.from(t0.minus(Duration.ofHours(4))));
+                ps.setObject(2, accountA);
+                ps.setString(3, OWNER_A);
+                ps.setString(4, GUILD_A);
+                ps.setString(5, "DETACH");
+                ps.setString(6, "LEAVING");
+                ps.executeUpdate();
+
+                // Guild B had temporary bot removal only (SUSPEND/REMOVED), never detached.
+                ps.setTimestamp(1, Timestamp.from(t0.minus(Duration.ofHours(2))));
+                ps.setObject(2, accountA);
+                ps.setString(3, OWNER_A);
+                ps.setString(4, GUILD_B);
+                ps.setString(5, "SUSPEND");
+                ps.setString(6, "REMOVED");
+                ps.executeUpdate();
+            }
+            try (var ps = connection.prepareStatement("""
+                    INSERT INTO ticket(id, guild_id, ticket_number, opener_id, channel_id, status, correlation_id,
+                                       created_at, first_reply_deadline_at)
+                    VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
+                    """)) {
+                insertPreV21Pending(ps, detachedTicketId, GUILD_A, 1, "9101", t0.minus(Duration.ofHours(5)), t0.minus(Duration.ofHours(1)));
+                insertPreV21Pending(ps, postDetachTicketId, GUILD_A, 2, "9102", t0.minus(Duration.ofHours(1)), t0.minus(Duration.ofMinutes(5)));
+                insertPreV21Pending(ps, importedTicketId, GUILD_C, 1, "9103", t0.minus(Duration.ofHours(10)), t0.minus(Duration.ofHours(2)));
+                insertPreV21Pending(ps, botRemovedTicketId, GUILD_B, 1, "9104", t0.minus(Duration.ofHours(3)), t0.minus(Duration.ofMinutes(10)));
+            }
+        }
+
+        // Booting the app runs V21 migration and verifies backfilled pause states after re-enrollment.
+        try (var context = startApplication()) {
+            var ticketRepo = context.getBean(TicketRepository.class);
+            var service = context.getBean(TicketService.class);
+
+            assertTrue(ticketRepo.findById(detachedTicketId).orElseThrow().autoClosePaused());
+            assertFalse(ticketRepo.findById(postDetachTicketId).orElseThrow().autoClosePaused());
+            assertFalse(ticketRepo.findById(importedTicketId).orElseThrow().autoClosePaused());
+            assertFalse(ticketRepo.findById(botRemovedTicketId).orElseThrow().autoClosePaused());
+
+            // Re-enroll GUILD_A, enroll GUILD_B and GUILD_C with ticket configuration: only non-detached tickets are due.
+            seedGuildAndConfig(context, GUILD_A, "300000000000000088", CAT_A, ROLE_A, LOG_A, 12, null);
+            seedGuildAndConfig(context, GUILD_B, "300000000000000089", CAT_B, ROLE_B, LOG_B, 12, null);
+            seedGuildAndConfig(context, GUILD_C, OWNER_C, CAT_C, ROLE_C, LOG_C, 12, null);
+
+            var dueIds = service.findDuePendingTickets(List.of(GUILD_A, GUILD_B, GUILD_C), List.of(), 10)
+                    .stream().map(TicketRecord::id).toList();
+            assertEquals(Set.of(postDetachTicketId, importedTicketId, botRemovedTicketId), Set.copyOf(dueIds));
+            assertInstanceOf(TicketService.CloseOutcome.DeadlineNotDue.class,
+                    service.closeUnansweredTicket(detachedTicketId, new FakeCloseGateway(), unansweredCapture(1, t0)));
+        }
+    }
+
+    private static void insertPreV21Pending(java.sql.PreparedStatement ps, UUID id, String guildId, int ticketNumber,
+                                            String channelId, Instant createdAt, Instant deadlineAt) throws SQLException {
+        ps.setObject(1, id);
+        ps.setString(2, guildId);
+        ps.setInt(3, ticketNumber);
+        ps.setString(4, OPENER);
+        ps.setString(5, channelId);
+        ps.setObject(6, UUID.randomUUID());
+        ps.setTimestamp(7, Timestamp.from(createdAt));
+        ps.setTimestamp(8, Timestamp.from(deadlineAt));
+        ps.executeUpdate();
     }
 
     private UUID seedGuildAndConfig(ConfigurableApplicationContext context, String guildId, String ownerId,
