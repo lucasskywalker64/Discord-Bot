@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
@@ -846,23 +847,29 @@ public class TicketService {
     }
 
     private CloseLeaseStep acquireSystemCloseUnderChannelLock(UUID ticketId, @Nullable String normalizedReason) {
-        var channelIdOpt = runBounded(readTransactions,
-                () -> tickets.findChannelIdById(ticketId),
-                java.util.Optional::<String>empty);
-        if (channelIdOpt.isEmpty()) {
-            return runBounded(writeTransactions,
+        var channelLookup = runBounded(readTransactions,
+                () -> tickets.findChannelIdById(ticketId)
+                        .<ChannelIdLookup>map(ChannelIdLookup.Found::new)
+                        .orElseGet(ChannelIdLookup.Missing::new),
+                ChannelIdLookup.StorageFailure::new);
+        return switch (channelLookup) {
+            case ChannelIdLookup.StorageFailure _ ->
+                    new CloseLeaseStep.Rejected(new CloseOutcome.StorageUnavailable());
+            case ChannelIdLookup.Missing _ -> runBounded(writeTransactions,
                     () -> acquireSystemCloseLease(ticketId, normalizedReason),
                     () -> new CloseLeaseStep.Rejected(new CloseOutcome.StorageUnavailable()));
-        }
-        ReentrantLock lock = lockForChannel(channelIdOpt.get());
-        lock.lock();
-        try {
-            return runBounded(writeTransactions,
-                    () -> acquireSystemCloseLease(ticketId, normalizedReason),
-                    () -> new CloseLeaseStep.Rejected(new CloseOutcome.StorageUnavailable()));
-        } finally {
-            lock.unlock();
-        }
+            case ChannelIdLookup.Found(var channelId) -> {
+                ReentrantLock lock = lockForChannel(channelId);
+                lock.lock();
+                try {
+                    yield runBounded(writeTransactions,
+                            () -> acquireSystemCloseLease(ticketId, normalizedReason),
+                            () -> new CloseLeaseStep.Rejected(new CloseOutcome.StorageUnavailable()));
+                } finally {
+                    lock.unlock();
+                }
+            }
+        };
     }
 
     private CloseLeaseStep acquireSystemCloseLease(UUID ticketId, @Nullable String normalizedReason) {
@@ -991,6 +998,7 @@ public class TicketService {
         UUID ticketId = current.id();
         String channelId = current.channelId();
         var leaseRef = new AtomicReference<>(leaseUntil);
+        var renewalStorageFailed = new AtomicBoolean(false);
         BooleanSupplier keepAlive = () -> {
             Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
             Instant held = leaseRef.get();
@@ -1004,6 +1012,9 @@ public class TicketService {
             if (extended instanceof LeaseExtendStep.Extended(var renewed)) {
                 leaseRef.set(renewed);
                 return true;
+            }
+            if (extended instanceof LeaseExtendStep.StorageError) {
+                renewalStorageFailed.set(true);
             }
             return false;
         };
@@ -1025,8 +1036,13 @@ public class TicketService {
 
         Instant activeLease = leaseRef.get();
         return switch (captureOutcome) {
-            case TranscriptCaptureGateway.CaptureOutcome.Aborted _ ->
-                    new CapturePhaseStep.Finished(new CloseOutcome.InProgress());
+            case TranscriptCaptureGateway.CaptureOutcome.Aborted _ -> {
+                if (renewalStorageFailed.get()) {
+                    rollbackPreRetentionCloseBestEffort(ticketId, activeLease);
+                    yield new CapturePhaseStep.Finished(new CloseOutcome.StorageUnavailable());
+                }
+                yield new CapturePhaseStep.Finished(new CloseOutcome.InProgress());
+            }
             case TranscriptCaptureGateway.CaptureOutcome.Failed(var reason) -> {
                 rollbackPreRetentionCloseBestEffort(ticketId, activeLease);
                 yield new CapturePhaseStep.Finished(new CloseOutcome.CaptureFailed(reason));
@@ -1393,6 +1409,14 @@ public class TicketService {
         record LeaseLost(boolean deleteUnadoptedChannel) implements FinalizationStep {}
 
         record StorageFailure() implements FinalizationStep {}
+    }
+
+    private sealed interface ChannelIdLookup {
+        record Found(String channelId) implements ChannelIdLookup {}
+
+        record Missing() implements ChannelIdLookup {}
+
+        record StorageFailure() implements ChannelIdLookup {}
     }
 
     private sealed interface CloseLeaseStep {

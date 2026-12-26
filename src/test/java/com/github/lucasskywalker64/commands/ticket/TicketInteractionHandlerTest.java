@@ -32,6 +32,7 @@ import org.mockito.ArgumentCaptor;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
@@ -39,6 +40,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -216,6 +218,71 @@ class TicketInteractionHandlerTest {
         var offlineWorker = new TicketCloseCleanupWorker(ticketService, List::of, _ -> null, fixedClock);
         offlineWorker.sweepOnce();
         verify(ticketService, org.mockito.Mockito.times(2)).resumeClosingTicket(eq(healthyTicket.id()), any(), any());
+    }
+
+    @Test
+    void cleanupWorkerEscalatesBackoffAcrossDueRetriesAndClearsOnSuccess() {
+        var ticketService = mock(TicketService.class);
+        var guild = mock(Guild.class);
+        Instant start = Instant.parse("2026-12-21T12:00:00Z");
+        var nowRef = new AtomicReference<>(start);
+        Clock advancingClock = new Clock() {
+            @Override
+            public ZoneId getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return nowRef.get();
+            }
+        };
+        var flakyTicket = new TicketRecord(
+                UUID.randomUUID(), "100", 1, "9001", "701", TicketStatus.CLOSING,
+                UUID.randomUUID(), start.minusSeconds(120), start, null, start, start, null, null,
+                "9001", null, TicketStatus.OPEN, start, false, false, false, null);
+
+        when(ticketService.findResumableClosingTickets(List.of("100"), List.of(), TicketConstants.CLOSE_SWEEP_BATCH_SIZE))
+                .thenReturn(List.of(flakyTicket));
+        when(ticketService.findResumableClosingTickets(
+                List.of("100"), List.of(flakyTicket.id()), TicketConstants.CLOSE_SWEEP_BATCH_SIZE))
+                .thenReturn(List.of());
+        when(ticketService.resumeClosingTicket(eq(flakyTicket.id()), any(), any()))
+                .thenReturn(
+                        new TicketService.CloseOutcome.DeleteFailed("Transient 1"),
+                        new TicketService.CloseOutcome.DeleteFailed("Transient 2"),
+                        new TicketService.CloseOutcome.Closed(flakyTicket, true));
+
+        var worker = new TicketCloseCleanupWorker(
+                ticketService, () -> List.of("100"), id -> "100".equals(id) ? guild : null, advancingClock);
+
+        // Failure #1 at t=0 -> 30s backoff (retryAfter = t+30s).
+        worker.sweepOnce();
+        // t=15s -> excluded.
+        nowRef.set(start.plusSeconds(15));
+        worker.sweepOnce();
+        // t=30s -> due for retry; failure #2 escalates backoff to 60s (retryAfter = t+90s).
+        nowRef.set(start.plusSeconds(30));
+        worker.sweepOnce();
+        // t=60s -> still excluded because 2nd failure preserved failure count instead of resetting to 30s.
+        nowRef.set(start.plusSeconds(60));
+        worker.sweepOnce();
+        // t=90s -> due for retry; succeeds and clears backoff state.
+        nowRef.set(start.plusSeconds(90));
+        worker.sweepOnce();
+        // Subsequent sweep at t=90s has no excluded IDs.
+        worker.sweepOnce();
+
+        verify(ticketService, org.mockito.Mockito.times(2)).findResumableClosingTickets(
+                List.of("100"), List.of(flakyTicket.id()), TicketConstants.CLOSE_SWEEP_BATCH_SIZE);
+        verify(ticketService, org.mockito.Mockito.times(4)).findResumableClosingTickets(
+                List.of("100"), List.of(), TicketConstants.CLOSE_SWEEP_BATCH_SIZE);
+        verify(ticketService, org.mockito.Mockito.times(4)).resumeClosingTicket(eq(flakyTicket.id()), any(), any());
     }
 
     @Test

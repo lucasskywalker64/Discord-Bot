@@ -58,9 +58,11 @@ public class TicketCloseCleanupWorker {
         if (connectedGuilds.isEmpty()) {
             return;
         }
-        Instant now = clock.instant();
-        backoffs.entrySet().removeIf(entry -> !entry.getValue().retryAfter().isAfter(now));
-        List<UUID> excludedIds = List.copyOf(backoffs.keySet());
+        Instant sweepStartedAt = clock.instant();
+        List<UUID> excludedIds = backoffs.entrySet().stream()
+                .filter(entry -> entry.getValue().retryAfter().isAfter(sweepStartedAt))
+                .map(Map.Entry::getKey)
+                .toList();
         List<TicketRecord> candidates = ticketService.findResumableClosingTickets(
                 connectedGuilds, excludedIds, TicketConstants.CLOSE_SWEEP_BATCH_SIZE);
         for (TicketRecord ticket : candidates) {
@@ -73,16 +75,16 @@ public class TicketCloseCleanupWorker {
                         ticket.id(),
                         new JdaTicketCloseGateway(guild),
                         new JdaTranscriptCaptureGateway(guild));
-                updateBackoff(ticket.id(), outcome, now);
+                updateBackoff(ticket.id(), outcome);
             } catch (RuntimeException failure) {
-                recordFailureBackoff(ticket.id(), now);
+                recordFailureBackoff(ticket.id(), clock.instant());
                 log.warn("Unexpected error resuming ticket closure ticketId={} guildId={} ticketNumber={}",
                         ticket.id(), ticket.guildId(), ticket.ticketNumber(), failure);
             }
         }
     }
 
-    private void updateBackoff(UUID ticketId, TicketService.CloseOutcome outcome, Instant now) {
+    private void updateBackoff(UUID ticketId, TicketService.CloseOutcome outcome) {
         switch (outcome) {
             case TicketService.CloseOutcome.Closed _,
                  TicketService.CloseOutcome.AlreadyClosed _,
@@ -94,13 +96,14 @@ public class TicketCloseCleanupWorker {
                  TicketService.CloseOutcome.StorageUnavailable _,
                  TicketService.CloseOutcome.Forbidden _,
                  TicketService.CloseOutcome.InvalidReason _,
-                 TicketService.CloseOutcome.TicketNotPending _ -> recordFailureBackoff(ticketId, now);
+                 TicketService.CloseOutcome.TicketNotPending _ -> recordFailureBackoff(ticketId, clock.instant());
         }
     }
 
     private void recordFailureBackoff(UUID ticketId, Instant now) {
         if (backoffs.size() >= MAX_TRACKED_BACKOFFS) {
-            backoffs.entrySet().removeIf(entry -> !entry.getValue().retryAfter().isAfter(now));
+            backoffs.entrySet().removeIf(entry ->
+                    !entry.getKey().equals(ticketId) && !entry.getValue().retryAfter().isAfter(now));
         }
         backoffs.compute(ticketId, (_, previous) -> {
             int failures = previous == null ? 1 : previous.failures() + 1;
