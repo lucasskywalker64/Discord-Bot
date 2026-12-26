@@ -67,11 +67,11 @@ class TicketCloseUnitTest {
         var openTicket = new TicketRecord(
                 ticketId, GUILD_ID, 1, OPENER_ID, CHANNEL_ID, TicketStatus.OPEN,
                 UUID.randomUUID(), null, start, null, start, start, null, null,
-                null, null, null, null, false, false, false, false, null);
+                null, null, null, null, false, false, false, false, null, false);
         var closingTicket = new TicketRecord(
                 ticketId, GUILD_ID, 1, OPENER_ID, CHANNEL_ID, TicketStatus.CLOSING,
                 openTicket.correlationId(), leaseUntil, start, null, start, start, null, null,
-                OPENER_ID, "Done", TicketStatus.OPEN, start, false, false, false, false, null);
+                OPENER_ID, "Done", TicketStatus.OPEN, start, false, false, false, false, null, false);
 
         when(tickets.findActiveConfigurationForShare(GUILD_ID)).thenReturn(Optional.of(config));
         when(tickets.findByGuildAndChannelForUpdate(GUILD_ID, CHANNEL_ID)).thenReturn(Optional.of(openTicket));
@@ -107,11 +107,11 @@ class TicketCloseUnitTest {
         var openTicket = new TicketRecord(
                 ticketId, GUILD_ID, 1, OPENER_ID, CHANNEL_ID, TicketStatus.OPEN,
                 UUID.randomUUID(), null, start, null, start, start, null, null,
-                null, null, null, null, false, false, false, false, null);
+                null, null, null, null, false, false, false, false, null, false);
         var closingTicket = new TicketRecord(
                 ticketId, GUILD_ID, 1, OPENER_ID, CHANNEL_ID, TicketStatus.CLOSING,
                 openTicket.correlationId(), leaseUntil, start, null, start, start, null, null,
-                OPENER_ID, "Done", TicketStatus.OPEN, start, false, false, false, false, null);
+                OPENER_ID, "Done", TicketStatus.OPEN, start, false, false, false, false, null, false);
 
         when(tickets.findActiveConfigurationForShare(GUILD_ID)).thenReturn(Optional.of(config));
         when(tickets.findByGuildAndChannelForUpdate(GUILD_ID, CHANNEL_ID)).thenReturn(Optional.of(openTicket));
@@ -130,6 +130,74 @@ class TicketCloseUnitTest {
 
         assertInstanceOf(TicketService.CloseOutcome.InProgress.class, outcome);
         verify(tickets, never()).rollbackPreRetentionClose(any(), any());
+    }
+
+    @Test
+    void closeUnansweredTicketDoesNotTakeOverExpiredManualClose() {
+        var tickets = mock(TicketRepository.class);
+        Instant start = Instant.parse("2026-12-21T12:00:00Z");
+        var service = createService(tickets, Clock.fixed(start, ZoneOffset.UTC));
+        UUID ticketId = UUID.randomUUID();
+        var manualClosing = new TicketRecord(
+                ticketId, GUILD_ID, 1, OPENER_ID, CHANNEL_ID, TicketStatus.CLOSING,
+                UUID.randomUUID(), start.minusSeconds(120), start.minus(Duration.ofHours(73)),
+                start.minus(Duration.ofHours(1)), null, start.minusSeconds(180), null, null,
+                "9003", "Staff closing", TicketStatus.PENDING, start.minusSeconds(180),
+                false, false, false, false, null, false);
+
+        when(tickets.findChannelIdById(ticketId)).thenReturn(Optional.of(CHANNEL_ID));
+        when(tickets.findGuildIdById(ticketId)).thenReturn(Optional.of(GUILD_ID));
+        when(tickets.findActiveConfigurationForShare(GUILD_ID)).thenReturn(Optional.of(sampleConfig()));
+        when(tickets.findByIdForUpdate(ticketId)).thenReturn(Optional.of(manualClosing));
+
+        var outcome = service.closeUnansweredTicket(
+                ticketId, mock(TicketCloseGateway.class), mock(TranscriptCaptureGateway.class));
+
+        assertInstanceOf(TicketService.CloseOutcome.InProgress.class, outcome);
+        verify(tickets, never()).renewCloseLease(any(), any(), any());
+    }
+
+    @Test
+    void historyReconciliationStorageFailureRollsBackWithoutRetainingOrDeleting() {
+        var tickets = mock(TicketRepository.class);
+        Instant start = Instant.parse("2026-12-21T12:00:00Z");
+        var service = createService(tickets, Clock.fixed(start, ZoneOffset.UTC));
+        UUID ticketId = UUID.randomUUID();
+        Instant leaseUntil = start.plus(TicketConstants.CLOSE_LEASE);
+        var pendingTicket = new TicketRecord(
+                ticketId, GUILD_ID, 1, OPENER_ID, CHANNEL_ID, TicketStatus.PENDING,
+                UUID.randomUUID(), null, start.minus(Duration.ofHours(72)), start, null, null, null, null,
+                null, null, null, null, false, false, false, false, null, false);
+        var closingTicket = new TicketRecord(
+                ticketId, GUILD_ID, 1, OPENER_ID, CHANNEL_ID, TicketStatus.CLOSING,
+                pendingTicket.correlationId(), leaseUntil, pendingTicket.createdAt(), start, null, start, null, null,
+                null, TicketConstants.AUTO_CLOSE_REASON, TicketStatus.PENDING, start,
+                false, false, false, false, null, false);
+
+        when(tickets.findChannelIdById(ticketId)).thenReturn(Optional.of(CHANNEL_ID));
+        when(tickets.findGuildIdById(ticketId)).thenReturn(Optional.of(GUILD_ID));
+        when(tickets.findActiveConfigurationForShare(GUILD_ID)).thenReturn(Optional.of(sampleConfig()));
+        when(tickets.findByIdForUpdate(ticketId)).thenReturn(Optional.of(pendingTicket));
+        when(tickets.startClosing(any())).thenReturn(Optional.of(closingTicket));
+        when(tickets.reopenPreRetentionAutoClose(eq(ticketId), eq(leaseUntil), any()))
+                .thenThrow(new QueryTimeoutException("reopen timed out"));
+        when(tickets.rollbackPreRetentionClose(ticketId, leaseUntil)).thenReturn(true);
+
+        var closeGateway = mock(TicketCloseGateway.class);
+        TranscriptCaptureGateway captureGateway = (_, _, _, _) -> new TranscriptCaptureGateway.CaptureOutcome.Captured(
+                "ticket-1", "300", "999",
+                java.util.List.of(new com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.Message(
+                        "2001", OPENER_ID, "Opener", null, false, start.minusSeconds(30), null,
+                        com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.ContentFormat.MARKDOWN,
+                        "I replied offline", com.github.lucasskywalker64.guild.ticket.transcript.TranscriptSnapshot.Mentions.EMPTY,
+                        null, java.util.List.of(), java.util.List.of(), null)),
+                Set.of());
+
+        var outcome = service.closeUnansweredTicket(ticketId, closeGateway, captureGateway);
+
+        assertInstanceOf(TicketService.CloseOutcome.StorageUnavailable.class, outcome);
+        verify(tickets).rollbackPreRetentionClose(ticketId, leaseUntil);
+        verify(closeGateway, never()).deleteTicketChannel(any());
     }
 
     @SuppressWarnings("unchecked")

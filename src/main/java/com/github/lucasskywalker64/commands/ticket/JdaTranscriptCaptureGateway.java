@@ -138,8 +138,13 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
 
         List<TranscriptSnapshot.Message> mappedMessages = new ArrayList<>(rawMessages.size());
         Map<String, AttachmentDownloader> attachmentSources = new LinkedHashMap<>();
+        Set<String> systemMessageIds = new HashSet<>();
         for (Message msg : rawMessages) {
             mappedMessages.add(mapMessage(msg, knownUserNames));
+            MessageType type = msg.getType();
+            if (type != null && type.isSystem() && msg.getId() != null) {
+                systemMessageIds.add(msg.getId());
+            }
             for (Message.Attachment att : msg.getAttachments()) {
                 attachmentSources.putIfAbsent(att.getId(), toDownloader(att));
             }
@@ -148,7 +153,7 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
         String ownerId = guild.getOwnerIdLong() > 0 ? guild.getOwnerId() : null;
         String botUserId = resolveBotUserId();
         return new CaptureOutcome.Captured(
-                channel.getName(), ownerId, botUserId, mappedMessages, channelViewers, attachmentSources);
+                channel.getName(), ownerId, botUserId, mappedMessages, channelViewers, attachmentSources, systemMessageIds);
     }
 
     @Override
@@ -532,7 +537,7 @@ public final class JdaTranscriptCaptureGateway implements TranscriptCaptureGatew
                 authorId,
                 authorName,
                 author.getEffectiveAvatarUrl(),
-                author.isBot(),
+                author.isBot() || msg.isWebhookMessage(),
                 msg.getTimeCreated().toInstant(),
                 msg.isEdited() && msg.getTimeEdited() != null ? msg.getTimeEdited().toInstant() : null,
                 ContentFormat.MARKDOWN,

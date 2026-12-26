@@ -207,7 +207,8 @@ public class TicketService {
             return false;
         }
         return runBounded(writeTransactions,
-                () -> tickets.markOpenedIfPending(guildId, channelId, authorId, clock.instant()),
+                () -> tickets.markOpenedIfPending(
+                        guildId, channelId, authorId, clock.instant().truncatedTo(ChronoUnit.MICROS)),
                 () -> false);
     }
 
@@ -275,9 +276,14 @@ public class TicketService {
             Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
             return switch (ticket.status()) {
                 case PENDING, OPEN -> new CloseButtonCheck.ShowModal(guildId, channelId, ticket.ticketNumber());
-                case CLOSING -> ticket.inFlightUntil() != null && ticket.inFlightUntil().isAfter(now)
-                        ? new CloseButtonCheck.InProgress()
-                        : new CloseButtonCheck.ResumeCleanup();
+                case CLOSING -> {
+                    if (ticket.inFlightUntil() != null && ticket.inFlightUntil().isAfter(now)) {
+                        yield new CloseButtonCheck.InProgress();
+                    }
+                    yield (!ticket.closeTranscriptRetained() && ticket.closerId() == null)
+                            ? new CloseButtonCheck.ShowModal(guildId, channelId, ticket.ticketNumber())
+                            : new CloseButtonCheck.ResumeCleanup();
+                }
                 case CLOSED -> new CloseButtonCheck.AlreadyClosed();
                 case CREATING -> new CloseButtonCheck.NotATicket();
             };
@@ -319,6 +325,12 @@ public class TicketService {
         }
         var lease = (CloseLeaseStep.Acquired) acquired;
         return executeClose(lease.ticket(), lease.configuration(), lease.leaseUntil(), closeGateway, captureGateway);
+    }
+
+    public CloseOutcome closeUnansweredTicket(UUID ticketId,
+                                              TicketCloseGateway closeGateway,
+                                              TranscriptCaptureGateway captureGateway) {
+        return closeUnansweredTicket(ticketId, TicketConstants.AUTO_CLOSE_REASON, closeGateway, captureGateway);
     }
 
     public CloseOutcome closeUnansweredTicket(UUID ticketId, @Nullable String rawReason,
@@ -373,6 +385,19 @@ public class TicketService {
         Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
         return runBounded(readTransactions,
                 () -> tickets.findResumableClosingTickets(now, availableGuildIds, excludedTicketIds, capped),
+                List::of);
+    }
+
+    public List<TicketRecord> findDuePendingTickets(int limit) {
+        return findDuePendingTickets(null, null, limit);
+    }
+
+    public List<TicketRecord> findDuePendingTickets(@Nullable List<String> availableGuildIds,
+                                                    @Nullable List<UUID> excludedTicketIds, int limit) {
+        int capped = Math.max(1, Math.min(limit, TicketConstants.MAX_CLOSE_SWEEP_BATCH_SIZE));
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        return runBounded(readTransactions,
+                () -> tickets.findDuePendingTickets(now, availableGuildIds, excludedTicketIds, capped),
                 List::of);
     }
 
@@ -762,7 +787,8 @@ public class TicketService {
                     existing.claimerId(), existing.claimedAt(),
                     existing.closerId(), existing.closeReason(), existing.closePriorStatus(),
                     existing.closeCutoffAt(), existing.closeTranscriptRetained(), existing.closeAttachmentsAttempted(),
-                    existing.closeLogAttempted(), existing.closeDmAttempted(), existing.closeChannelDeletedAt());
+                    existing.closeLogAttempted(), existing.closeDmAttempted(), existing.closeChannelDeletedAt(),
+                    existing.autoClosePaused());
             return new ReservationStep.Acquired(renewed, config, true);
         }
 
@@ -841,7 +867,10 @@ public class TicketService {
         Instant leaseUntil = now.plus(TicketConstants.CLOSE_LEASE);
         return switch (ticket.status()) {
             case PENDING, OPEN -> startNewCloseLease(ticket, config, now, leaseUntil, actor.userId(), normalizedReason);
-            case CLOSING -> renewClosingLeaseIfExpired(ticket, config, now, leaseUntil);
+            case CLOSING -> (!ticket.closeTranscriptRetained() && ticket.closerId() == null)
+                    ? takeOverExpiredAutoCloseForManual(
+                            ticket, config, now, leaseUntil, actor.userId(), normalizedReason)
+                    : renewClosingLeaseIfExpired(ticket, config, now, leaseUntil);
             case CLOSED -> new CloseLeaseStep.Rejected(new CloseOutcome.AlreadyClosed());
             case CREATING -> new CloseLeaseStep.Rejected(new CloseOutcome.NotATicket());
         };
@@ -895,9 +924,21 @@ public class TicketService {
         Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
         Instant leaseUntil = now.plus(TicketConstants.CLOSE_LEASE);
         return switch (ticket.status()) {
-            case PENDING -> startNewCloseLease(ticket, config, now, leaseUntil, null, normalizedReason);
+            case PENDING -> {
+                if (ticket.autoClosePaused()
+                        || ticket.firstReplyDeadlineAt() == null
+                        || ticket.firstReplyDeadlineAt().isAfter(now)) {
+                    yield new CloseLeaseStep.Rejected(new CloseOutcome.DeadlineNotDue());
+                }
+                yield startNewCloseLease(ticket, config, now, leaseUntil, null, normalizedReason);
+            }
             case OPEN -> new CloseLeaseStep.Rejected(new CloseOutcome.TicketNotPending());
-            case CLOSING -> renewClosingLeaseIfExpired(ticket, config, now, leaseUntil);
+            case CLOSING -> {
+                if (ticket.closerId() != null) {
+                    yield new CloseLeaseStep.Rejected(new CloseOutcome.InProgress());
+                }
+                yield renewClosingLeaseIfExpired(ticket, config, now, leaseUntil);
+            }
             case CLOSED -> new CloseLeaseStep.Rejected(new CloseOutcome.AlreadyClosed());
             case CREATING -> new CloseLeaseStep.Rejected(new CloseOutcome.NotATicket());
         };
@@ -938,6 +979,17 @@ public class TicketService {
                 ticket.id(), ticket.status(), leaseUntil, now, closerId, normalizedReason, now);
         return tickets.startClosing(request)
                 .<CloseLeaseStep>map(started -> new CloseLeaseStep.Acquired(started, config, leaseUntil))
+                .orElseGet(() -> new CloseLeaseStep.Rejected(new CloseOutcome.InProgress()));
+    }
+
+    private CloseLeaseStep takeOverExpiredAutoCloseForManual(TicketRecord ticket, TicketConfiguration config,
+                                                             Instant now, Instant leaseUntil,
+                                                             String closerId, @Nullable String normalizedReason) {
+        if (ticket.inFlightUntil() != null && ticket.inFlightUntil().isAfter(now)) {
+            return new CloseLeaseStep.Rejected(new CloseOutcome.InProgress());
+        }
+        return tickets.takeOverExpiredPreRetentionAutoClose(ticket.id(), now, leaseUntil, closerId, normalizedReason)
+                .<CloseLeaseStep>map(takenOver -> new CloseLeaseStep.Acquired(takenOver, config, leaseUntil))
                 .orElseGet(() -> new CloseLeaseStep.Rejected(new CloseOutcome.InProgress()));
     }
 
@@ -1145,6 +1197,10 @@ public class TicketService {
                 yield new CapturePhaseStep.Finished(new CloseOutcome.Closed(closedTicket, false));
             }
             case TranscriptCaptureGateway.CaptureOutcome.Captured captured -> {
+                var reconciled = reconcileOpenerReplyBeforeRetention(current, activeLease, captured);
+                if (reconciled != null) {
+                    yield reconciled;
+                }
                 var prepared = transcripts.prepareRetention(
                         current, captured, current.closerId(), current.closeReason(), current.closedAt());
                 Instant renewedLease = nextLeaseInstant(activeLease);
@@ -1249,6 +1305,31 @@ public class TicketService {
                 clearCloseLeaseBestEffort(ticketId, activeLease);
                 yield new CloseOutcome.DeleteFailed(
                         "The transcript was saved, but deleting the Discord channel failed. Retry closing or wait for automatic cleanup.");
+            }
+        };
+    }
+
+    private @Nullable CapturePhaseStep reconcileOpenerReplyBeforeRetention(
+            TicketRecord current, Instant activeLease, TranscriptCaptureGateway.CaptureOutcome.Captured captured) {
+        if (current.closerId() != null) {
+            return null;
+        }
+        var existingOpenerReply = captured.findEarliestHumanReply(current.openerId(), current.closeCutoffAt());
+        if (existingOpenerReply.isEmpty()) {
+            return null;
+        }
+        Instant openedAt = existingOpenerReply.get().truncatedTo(ChronoUnit.MICROS);
+        var reopened = runBounded(writeTransactions,
+                () -> tickets.reopenPreRetentionAutoClose(current.id(), activeLease, openedAt)
+                        .<CloseMutationStep>map(CloseMutationStep.Applied::new)
+                        .orElseGet(CloseMutationStep.LeaseLost::new),
+                CloseMutationStep.StorageFailure::new);
+        return switch (reopened) {
+            case CloseMutationStep.Applied _ -> new CapturePhaseStep.Finished(new CloseOutcome.TicketNotPending());
+            case CloseMutationStep.LeaseLost _ -> new CapturePhaseStep.Finished(new CloseOutcome.InProgress());
+            case CloseMutationStep.StorageFailure _ -> {
+                rollbackPreRetentionCloseBestEffort(current.id(), activeLease);
+                yield new CapturePhaseStep.Finished(new CloseOutcome.StorageUnavailable());
             }
         };
     }
@@ -1395,6 +1476,8 @@ public class TicketService {
         record NotATicket() implements CloseOutcome {}
 
         record TicketNotPending() implements CloseOutcome {}
+
+        record DeadlineNotDue() implements CloseOutcome {}
 
         record InvalidReason(String message) implements CloseOutcome {}
 
