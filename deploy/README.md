@@ -29,12 +29,12 @@ Deploy Discord-Bot with Docker Compose (or Dockge) and finish setup in the priva
 
 ## Selecting channels, tags, and digests
 
-Set `DISCORD_BOT_IMAGE` in `.env` (or Dockge's environment editor) without editing `compose.yaml`:
+Published GHCR images are multi-architecture OCI indexes (`linux/amd64` and `linux/arm64`). Set `DISCORD_BOT_IMAGE` in `.env` (or Dockge's environment editor) without editing `compose.yaml`:
 
 - Stable channel: `ghcr.io/lucasskywalker64/discord-bot:latest`
 - Development channel: `ghcr.io/lucasskywalker64/discord-bot:develop`
-- Exact release tag: `ghcr.io/lucasskywalker64/discord-bot:v6.0.0`
-- Exact commit (develop): `ghcr.io/lucasskywalker64/discord-bot:<full-commit-hash>`
+- Exact stable release tag: `ghcr.io/lucasskywalker64/discord-bot:v6.0.0`
+- Exact prerelease tag: `ghcr.io/lucasskywalker64/discord-bot:v6.0.0-rc.1`
 - Immutable digest: `ghcr.io/lucasskywalker64/discord-bot@sha256:<digest>`
 
 Update the bot while PostgreSQL stays pinned on `postgres:17-alpine`:

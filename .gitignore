@@ -36,3 +36,6 @@ hs_err_pid*
 # Local scratch notes and temporary artifacts
 /docs/scratch/
 /.tmp/
+/prebuilt-jar/
+__pycache__/
+*.pyc

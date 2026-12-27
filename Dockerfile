@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM maven:3.9.16-eclipse-temurin-25 AS builder
+FROM --platform=$BUILDPLATFORM maven:3.9.16-eclipse-temurin-25 AS builder
 
 WORKDIR /build
 
@@ -14,7 +14,7 @@ RUN --mount=type=cache,target=/root/.m2 \
     && [ "$#" -eq 1 ] \
     && cp "$1" /build/discord-bot.jar
 
-FROM eclipse-temurin:25-jre-alpine AS runtime
+FROM eclipse-temurin:25-jre-alpine AS runtime-base
 
 ARG OCI_SOURCE="https://github.com/lucasskywalker64/Discord-Bot"
 ARG OCI_REVISION="unknown"
@@ -36,7 +36,6 @@ RUN addgroup -g 10001 -S discordbot \
 
 WORKDIR /app
 
-COPY --from=builder --chown=10001:10001 /build/discord-bot.jar /app/discord-bot.jar
 COPY --chmod=0755 docker/bootstrap-db-secret.sh /usr/local/bin/discord-bot-bootstrap
 COPY --chmod=0755 docker/discord-bot /usr/local/bin/discord-bot
 
@@ -55,3 +54,9 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=6 \
     CMD ["sh", "-c", "wget -qO- \"http://127.0.0.1:${SERVER_PORT:-8080}/actuator/health/readiness\" | grep -q '\"UP\"'"]
 
 ENTRYPOINT ["/usr/local/bin/discord-bot"]
+
+FROM runtime-base AS ci-runtime
+COPY --chown=10001:10001 prebuilt-jar/discord-bot.jar /app/discord-bot.jar
+
+FROM runtime-base AS runtime
+COPY --from=builder --chown=10001:10001 /build/discord-bot.jar /app/discord-bot.jar
