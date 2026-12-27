@@ -23,6 +23,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
 @Service
@@ -92,13 +93,24 @@ public class MemberCountService {
 
     public void clearGuild(String guildId) {
         Objects.requireNonNull(guildId, "guildId");
-        GuildSlot slot = slots.get(guildId);
-        if (slot == null) {
-            return;
+        GuildSlot slot = acquireDispatchLock(guildId);
+        boolean cleared = false;
+        try {
+            UUID activeEnrollment = configuredGuilds.enrollment(guildId);
+            if (activeEnrollment != null
+                    && readActiveChannel(guildId, activeEnrollment) instanceof ActiveChannelLookup.Found) {
+                // A newer save already committed a channel for this guild; preserve its slot.
+                return;
+            }
+            synchronized (slot) {
+                slot.clear();
+            }
+            cleared = true;
+        } finally {
+            slot.dispatchLock.unlock();
         }
-        synchronized (slot) {
-            slot.clear();
-            slots.remove(guildId, slot);
+        if (cleared) {
+            pruneClearedSlot(guildId);
         }
     }
 
@@ -120,15 +132,23 @@ public class MemberCountService {
     }
 
     public void discardStale() {
-        for (var entry : slots.entrySet()) {
-            String guildId = entry.getKey();
-            GuildSlot slot = entry.getValue();
+        for (String guildId : List.copyOf(slots.keySet())) {
+            GuildSlot slot = slots.get(guildId);
+            if (slot == null) {
+                continue;
+            }
             UUID activeEnrollment = configuredGuilds.enrollment(guildId);
+            boolean cleared;
             synchronized (slot) {
                 if (activeEnrollment == null || (slot.enrollment != null && !activeEnrollment.equals(slot.enrollment))) {
                     slot.clear();
-                    slots.remove(guildId, slot);
+                    cleared = true;
+                } else {
+                    cleared = false;
                 }
+            }
+            if (cleared) {
+                pruneClearedSlot(guildId);
             }
         }
     }
@@ -138,26 +158,80 @@ public class MemberCountService {
         Objects.requireNonNull(guildId, "guildId");
         Objects.requireNonNull(enrollment, "enrollment");
         Objects.requireNonNull(channelId, "channelId");
-        PreparedSync prepared = prepareSlot(guildId, enrollment, channelId, true);
-        if (gateway == null || !enrollment.equals(configuredGuilds.enrollment(guildId))) {
-            return MemberCountStatus.pending();
+        GuildSlot slot = acquireDispatchLock(guildId);
+        boolean cleared = false;
+        try {
+            if (!enrollment.equals(configuredGuilds.enrollment(guildId))) {
+                return MemberCountStatus.pending();
+            }
+            switch (readActiveChannel(guildId, enrollment)) {
+                case ActiveChannelLookup.Unavailable _ -> {
+                    return MemberCountStatus.pending();
+                }
+                case ActiveChannelLookup.Absent _ -> {
+                    synchronized (slot) {
+                        slot.clear();
+                    }
+                    cleared = true;
+                    return MemberCountStatus.pending();
+                }
+                case ActiveChannelLookup.Found(String currentChannel) -> {
+                    if (!channelId.equals(currentChannel)) {
+                        // A newer save already committed a different channel; do not replace its slot
+                        // or borrow its status for this superseded save.
+                        return MemberCountStatus.pending();
+                    }
+                }
+            }
+            long expectedGeneration;
+            synchronized (slot) {
+                expectedGeneration = slot.prepare(enrollment, channelId, true);
+            }
+            if (gateway == null) {
+                return MemberCountStatus.pending();
+            }
+            return runRenameLocked(guildId, enrollment, channelId, slot, expectedGeneration, gateway);
+        } finally {
+            slot.dispatchLock.unlock();
+            if (cleared) {
+                pruneClearedSlot(guildId);
+            }
         }
-        return executeSync(guildId, enrollment, channelId, prepared.slot(), prepared.generation(), gateway);
     }
 
     public void syncIfConfigured(String guildId, MemberCountVoiceChannelGateway gateway) {
         Objects.requireNonNull(guildId, "guildId");
         Objects.requireNonNull(gateway, "gateway");
-        UUID enrollment = configuredGuilds.enrollment(guildId);
-        if (enrollment == null) {
+        if (configuredGuilds.enrollment(guildId) == null) {
             return;
         }
-        switch (readActiveChannel(guildId, enrollment)) {
-            case ActiveChannelLookup.Unavailable _ -> {}
-            case ActiveChannelLookup.Absent _ -> clearGuild(guildId);
-            case ActiveChannelLookup.Found(String channelId) -> {
-                PreparedSync prepared = prepareSlot(guildId, enrollment, channelId, false);
-                executeSync(guildId, enrollment, channelId, prepared.slot(), prepared.generation(), gateway);
+        GuildSlot slot = acquireDispatchLock(guildId);
+        boolean cleared = false;
+        try {
+            UUID enrollment = configuredGuilds.enrollment(guildId);
+            if (enrollment == null) {
+                return;
+            }
+            switch (readActiveChannel(guildId, enrollment)) {
+                case ActiveChannelLookup.Unavailable _ -> {}
+                case ActiveChannelLookup.Absent _ -> {
+                    synchronized (slot) {
+                        slot.clear();
+                    }
+                    cleared = true;
+                }
+                case ActiveChannelLookup.Found(String channelId) -> {
+                    long expectedGeneration;
+                    synchronized (slot) {
+                        expectedGeneration = slot.prepare(enrollment, channelId, false);
+                    }
+                    runRenameLocked(guildId, enrollment, channelId, slot, expectedGeneration, gateway);
+                }
+            }
+        } finally {
+            slot.dispatchLock.unlock();
+            if (cleared) {
+                pruneClearedSlot(guildId);
             }
         }
     }
@@ -185,10 +259,25 @@ public class MemberCountService {
 
         for (String trackedGuildId : List.copyOf(slots.keySet())) {
             if (!seenGuildIds.contains(trackedGuildId)) {
-                UUID activeEnrollment = configuredGuilds.enrollment(trackedGuildId);
-                if (activeEnrollment == null
-                        || readActiveChannel(trackedGuildId, activeEnrollment) instanceof ActiveChannelLookup.Absent) {
-                    clearGuild(trackedGuildId);
+                GuildSlot slot = tryAcquireDispatchLock(trackedGuildId);
+                if (slot == null) {
+                    continue;
+                }
+                boolean cleared = false;
+                try {
+                    UUID activeEnrollment = configuredGuilds.enrollment(trackedGuildId);
+                    if (activeEnrollment == null
+                            || readActiveChannel(trackedGuildId, activeEnrollment) instanceof ActiveChannelLookup.Absent) {
+                        synchronized (slot) {
+                            slot.clear();
+                        }
+                        cleared = true;
+                    }
+                } finally {
+                    slot.dispatchLock.unlock();
+                }
+                if (cleared) {
+                    pruneClearedSlot(trackedGuildId);
                 }
             }
         }
@@ -205,37 +294,52 @@ public class MemberCountService {
         if (isScheduledLater(guildId, enrollment, snapshotChannelId, sweepNow)) {
             return;
         }
-
-        // Re-verify live DB state before mutating slot or acquiring the gateway, so a stale sweep
-        // snapshot never overwrites a concurrent channel change or clear.
-        String liveChannelId;
-        switch (readActiveChannel(guildId, enrollment)) {
-            case ActiveChannelLookup.Unavailable _ -> {
-                return;
-            }
-            case ActiveChannelLookup.Absent _ -> {
-                clearGuild(guildId);
-                return;
-            }
-            case ActiveChannelLookup.Found(String found) -> liveChannelId = found;
-        }
-        if (!snapshotChannelId.equals(liveChannelId)) {
-            // A concurrent save already switched this guild to another channel; let that save own its sync.
-            return;
-        }
-
-        PreparedSync due = prepareIfDue(guildId, enrollment, liveChannelId, sweepNow);
-        if (due == null) {
-            return;
-        }
         MemberCountVoiceChannelGateway gateway = gatewayLookup.apply(guildId);
         if (gateway == null) {
             return;
         }
+
+        GuildSlot slot = tryAcquireDispatchLock(guildId);
+        if (slot == null) {
+            // Another save, startup sync, or removal already holds this guild's dispatch lock.
+            return;
+        }
+        boolean cleared = false;
         try {
-            executeSync(guildId, enrollment, liveChannelId, due.slot(), due.generation(), gateway);
-        } catch (RuntimeException failure) {
-            log.warn("Unexpected error during member-count sync for guild={}", guildId, failure);
+            if (!enrollment.equals(configuredGuilds.enrollment(guildId))) {
+                return;
+            }
+            String liveChannelId;
+            switch (readActiveChannel(guildId, enrollment)) {
+                case ActiveChannelLookup.Unavailable _ -> {
+                    return;
+                }
+                case ActiveChannelLookup.Absent _ -> {
+                    synchronized (slot) {
+                        slot.clear();
+                    }
+                    cleared = true;
+                    return;
+                }
+                case ActiveChannelLookup.Found(String found) -> liveChannelId = found;
+            }
+            long expectedGeneration;
+            synchronized (slot) {
+                if (slot.matchesTarget(enrollment, liveChannelId) && slot.isDeferredUntilAfter(sweepNow)) {
+                    return;
+                }
+                expectedGeneration = slot.prepare(enrollment, liveChannelId, false);
+            }
+            try {
+                runRenameLocked(guildId, enrollment, liveChannelId, slot, expectedGeneration, gateway);
+            } catch (RuntimeException failure) {
+                log.warn("Unexpected error during member-count sync for guild={}", guildId, failure);
+            }
+        } finally {
+            slot.dispatchLock.unlock();
+            if (cleared) {
+                pruneClearedSlot(guildId);
+            }
         }
     }
 
@@ -249,60 +353,51 @@ public class MemberCountService {
         }
     }
 
-    private PreparedSync prepareSlot(String guildId, UUID enrollment, String channelId, boolean forceReset) {
+    private GuildSlot acquireDispatchLock(String guildId) {
         while (true) {
             GuildSlot slot = slots.computeIfAbsent(guildId, _ -> new GuildSlot());
-            synchronized (slot) {
-                if (slots.get(guildId) != slot) {
-                    continue;
-                }
-                return new PreparedSync(slot, slot.prepare(enrollment, channelId, forceReset));
+            slot.dispatchLock.lock();
+            if (slots.get(guildId) == slot) {
+                return slot;
             }
+            slot.dispatchLock.unlock();
         }
     }
 
-    private @Nullable PreparedSync prepareIfDue(String guildId, UUID enrollment, String channelId, Instant now) {
+    private @Nullable GuildSlot tryAcquireDispatchLock(String guildId) {
         while (true) {
             GuildSlot slot = slots.computeIfAbsent(guildId, _ -> new GuildSlot());
-            synchronized (slot) {
-                if (slots.get(guildId) != slot) {
-                    continue;
-                }
-                if (slot.matchesTarget(enrollment, channelId) && slot.isDeferredUntilAfter(now)) {
-                    return null;
-                }
-                if (slot.enrollment != null && !slot.matchesTarget(enrollment, channelId)) {
-                    // Slot was concurrently updated to another target after our DB read; do not clobber it.
-                    return null;
-                }
-                return new PreparedSync(slot, slot.prepare(enrollment, channelId, false));
+            if (!slot.dispatchLock.tryLock()) {
+                return null;
             }
+            if (slots.get(guildId) == slot) {
+                return slot;
+            }
+            slot.dispatchLock.unlock();
         }
     }
 
-    private MemberCountStatus executeSync(String guildId, UUID enrollment, String channelId,
-                                          GuildSlot slot, long expectedGeneration,
-                                          MemberCountVoiceChannelGateway gateway) {
-        if (!enrollment.equals(configuredGuilds.enrollment(guildId))) {
-            return MemberCountStatus.unset();
-        }
-        switch (readActiveChannel(guildId, enrollment)) {
-            case ActiveChannelLookup.Unavailable _ -> {
-                return currentStatus(slot);
+    private void pruneClearedSlot(String guildId) {
+        slots.computeIfPresent(guildId, (_, slot) -> {
+            if (!slot.dispatchLock.tryLock()) {
+                return slot;
             }
-            case ActiveChannelLookup.Absent _ -> {
-                clearGuild(guildId);
-                return MemberCountStatus.unset();
-            }
-            case ActiveChannelLookup.Found(String currentChannel) -> {
-                if (!channelId.equals(currentChannel)) {
-                    return currentStatus(slot);
+            try {
+                synchronized (slot) {
+                    return slot.isCleared() ? null : slot;
                 }
+            } finally {
+                slot.dispatchLock.unlock();
             }
-        }
+        });
+    }
+
+    private MemberCountStatus runRenameLocked(String guildId, UUID enrollment, String channelId,
+                                              GuildSlot slot, long expectedGeneration,
+                                              MemberCountVoiceChannelGateway gateway) {
         synchronized (slot) {
-            if (slots.get(guildId) != slot || !slot.matchesExecution(enrollment, channelId, expectedGeneration)) {
-                return slot.status;
+            if (!slot.matchesExecution(enrollment, channelId, expectedGeneration)) {
+                return MemberCountStatus.pending();
             }
         }
 
@@ -316,8 +411,8 @@ public class MemberCountService {
 
         Instant completedAt = clock.instant();
         synchronized (slot) {
-            if (slots.get(guildId) != slot || !slot.matchesExecution(enrollment, channelId, expectedGeneration)) {
-                return slot.status;
+            if (!slot.matchesExecution(enrollment, channelId, expectedGeneration)) {
+                return MemberCountStatus.pending();
             }
             MemberCountStatus updated = mapResult(guildId, channelId, result, completedAt, slot.status);
             slot.recordResult(updated, completedAt.plus(syncInterval));
@@ -377,12 +472,6 @@ public class MemberCountService {
         }
     }
 
-    private static MemberCountStatus currentStatus(GuildSlot slot) {
-        synchronized (slot) {
-            return slot.status;
-        }
-    }
-
     private sealed interface ActiveChannelLookup {
         record Found(String channelId) implements ActiveChannelLookup {}
 
@@ -391,14 +480,17 @@ public class MemberCountService {
         record Unavailable() implements ActiveChannelLookup {}
     }
 
-    private record PreparedSync(GuildSlot slot, long generation) {}
-
     private static final class GuildSlot {
+        final ReentrantLock dispatchLock = new ReentrantLock();
         long generation;
         @Nullable UUID enrollment;
         @Nullable String channelId;
         @Nullable Instant nextSyncAt;
         MemberCountStatus status = MemberCountStatus.unset();
+
+        boolean isCleared() {
+            return enrollment == null && channelId == null && status.state() == MemberCountStatus.State.UNSET;
+        }
 
         boolean matchesTarget(UUID targetEnrollment, String targetChannelId) {
             return targetEnrollment.equals(enrollment) && targetChannelId.equals(channelId);

@@ -18,6 +18,7 @@ import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
@@ -105,11 +106,13 @@ class JdaMemberCountGatewayTest {
         assertInstanceOf(RenameResult.RateLimited.class,
                 new JdaMemberCountGateway(guild).rename("rate", Duration.ofSeconds(5)));
 
-        // Timeout
-        var stalled = mockVoiceChannel(new CompletableFuture<>());
+        // Timeout cancels the queued JDA future so it cannot execute stale later
+        var stalledFuture = new CompletableFuture<Void>();
+        var stalled = mockVoiceChannel(stalledFuture);
         when(guild.getVoiceChannelById("timeout")).thenReturn(stalled);
         assertInstanceOf(RenameResult.Failed.class,
                 new JdaMemberCountGateway(guild).rename("timeout", Duration.ofMillis(20)));
+        assertTrue(stalledFuture.isCancelled(), "Timed-out rename future should be cancelled");
     }
 
     private static VoiceChannel mockVoiceChannel(CompletableFuture<Void> future) {

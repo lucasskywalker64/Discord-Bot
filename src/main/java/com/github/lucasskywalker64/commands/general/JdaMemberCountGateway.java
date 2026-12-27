@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -42,16 +43,23 @@ public class JdaMemberCountGateway implements MemberCountVoiceChannelGateway {
         if (targetName.equals(channel.getName())) {
             return new RenameResult.Unchanged(memberCount);
         }
+        CompletableFuture<?> pending = null;
         try {
-            channel.getManager().setName(targetName).submit()
-                    .get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
+            pending = channel.getManager().setName(targetName).submit();
+            pending.get(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
             return new RenameResult.Renamed(memberCount);
         } catch (InterruptedException interrupted) {
+            if (pending != null) {
+                pending.cancel(true);
+            }
             Thread.currentThread().interrupt();
             log.warn("Interrupted while renaming member-count voice channel guild={} channel={}",
                     guild.getId(), channelId, interrupted);
             return new RenameResult.Failed();
         } catch (TimeoutException timeoutException) {
+            if (pending != null) {
+                pending.cancel(true);
+            }
             log.warn("Timed out renaming member-count voice channel guild={} channel={}",
                     guild.getId(), channelId, timeoutException);
             return new RenameResult.Failed();

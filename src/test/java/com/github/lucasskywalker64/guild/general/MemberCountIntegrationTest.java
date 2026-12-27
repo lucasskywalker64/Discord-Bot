@@ -223,6 +223,12 @@ class MemberCountIntegrationTest {
             assertEquals("Member count: 50", restartedChannelA.awaitNextRename());
             assertEquals("Member count: 70", restartedChannelB.awaitNextRename());
             var service = restarted.getBean(MemberCountService.class);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < deadline
+                    && (service.status(GUILD_A, CHANNEL_A, false).state() != MemberCountStatus.State.ACTIVE
+                    || service.status(GUILD_B, CHANNEL_B, false).state() != MemberCountStatus.State.ACTIVE)) {
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+            }
             assertEquals(MemberCountStatus.State.ACTIVE, service.status(GUILD_A, CHANNEL_A, false).state());
             assertEquals(MemberCountStatus.State.ACTIVE, service.status(GUILD_B, CHANNEL_B, false).state());
         }
@@ -407,6 +413,66 @@ class MemberCountIntegrationTest {
             assertEquals(List.of("Member count: 22"), replacementChannel.renames());
             assertEquals(MemberCountStatus.State.ACTIVE, service.status(GUILD_A, channelA2, false).state());
             assertEquals(22, service.status(GUILD_A, channelA2, false).lastMemberCount());
+
+            // Delayed stale syncOnSave for old CHANNEL_A must not replace channelA2's slot,
+            // must return PENDING (not channelA2's ACTIVE status), and must not stall future sweeps.
+            var enrollmentA = app.getBean(com.github.lucasskywalker64.guild.ConfiguredGuilds.class).enrollment(GUILD_A);
+            var staleStatus = service.syncOnSave(GUILD_A, enrollmentA, CHANNEL_A, worker.gatewayFor(GUILD_A));
+            assertEquals(MemberCountStatus.State.PENDING, staleStatus.state());
+            assertEquals(MemberCountStatus.State.ACTIVE, service.status(GUILD_A, channelA2, false).state());
+            assertEquals(List.of("Member count: 15"), channelA.renames());
+
+            // Delayed clearGuild after channelA2 is active must not erase channelA2's status.
+            service.clearGuild(GUILD_A);
+            assertEquals(MemberCountStatus.State.ACTIVE, service.status(GUILD_A, channelA2, false).state());
+            assertEquals(22, service.status(GUILD_A, channelA2, false).lastMemberCount());
+
+            // Future hourly sweep still updates channelA2 cleanly.
+            guildA.setMemberCount(29);
+            clock.advance(Duration.ofHours(1));
+            worker.sweepDueGuilds();
+            assertEquals(List.of("Member count: 22", "Member count: 29"), replacementChannel.renames());
+            assertEquals(29, service.status(GUILD_A, channelA2, false).lastMemberCount());
+        }
+    }
+
+    @Test
+    void concurrentSweepSkipsGuildWhileSyncIsInFlight() throws Exception {
+        var guildA = new FakeGuild(GUILD_A, OWNER_A, 33);
+        var channelA = guildA.addVoiceChannel(CHANNEL_A, "Stats A");
+
+        try (var app = startHeadlessApp(Map.of(GUILD_A, guildA), true)) {
+            var service = app.getBean(MemberCountService.class);
+            var enrollmentA = app.getBean(com.github.lucasskywalker64.guild.ConfiguredGuilds.class).enrollment(GUILD_A);
+            assertEquals("Member-count voice channel set to <#" + CHANNEL_A + ">.",
+                    invokeSlash(app.jda(), app.listener(), guildA.guild(), OWNER_A, "addmembercount", channelA.union()));
+
+            // Advance 1 hour and start a sync whose gateway pauses mid-rename while sweepDueGuilds runs concurrently.
+            clock.advance(Duration.ofHours(1));
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            var calls = new AtomicInteger();
+            MemberCountVoiceChannelGateway blockingGateway = (_, _) -> {
+                calls.incrementAndGet();
+                entered.countDown();
+                try {
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return new MemberCountVoiceChannelGateway.RenameResult.Renamed(33);
+            };
+            var syncFuture = CompletableFuture.supplyAsync(() ->
+                    service.syncOnSave(GUILD_A, enrollmentA, CHANNEL_A, blockingGateway));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+            // Sweep runs while syncOnSave holds the guild's dispatch lock -> must skip without duplicate rename.
+            service.sweepDueGuilds(_ -> blockingGateway);
+            release.countDown();
+            var result = syncFuture.get(5, TimeUnit.SECONDS);
+
+            assertEquals(MemberCountStatus.State.ACTIVE, result.state());
+            assertEquals(1, calls.get(), "Concurrent sweep must not invoke a duplicate rename while sync is in flight");
         }
     }
 
