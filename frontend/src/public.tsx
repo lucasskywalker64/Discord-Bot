@@ -39,6 +39,8 @@ function PublicDashboard() {
     linkCode !== null || new URLSearchParams(location.search).get("oauth") === "recovery_invalid");
   const [saving, setSaving] = useState(false);
   const [sectionBusy, setSectionBusy] = useState(false);
+  const [twitchNotificationsBusy, setTwitchNotificationsBusy] = useState(false);
+  const [twitchPanelBusy, setTwitchPanelBusy] = useState(false);
   const [error, setError] = useState("");
   const [active, setActive] = useState<"guild" | "general" | "tickets" | "twitch" | "account">(() => {
     const params = new URLSearchParams(location.search);
@@ -135,17 +137,19 @@ function PublicDashboard() {
     : active === "account" ? "Your account"
     : "Managed guild";
 
+  const navBusy = sectionBusy || twitchNotificationsBusy || twitchPanelBusy;
+
   return <DashboardShell context="Public dashboard"
     navigation={account && !replacement ? <>
-      <button aria-current={active === "guild" ? "page" : undefined} disabled={sectionBusy}
+      <button aria-current={active === "guild" ? "page" : undefined} disabled={navBusy}
         onClick={() => setActive("guild")}>Guild</button>
-      <button aria-current={active === "general" ? "page" : undefined} disabled={sectionBusy}
+      <button aria-current={active === "general" ? "page" : undefined} disabled={navBusy}
         onClick={() => setActive("general")}>General</button>
-      <button aria-current={active === "tickets" ? "page" : undefined} disabled={sectionBusy}
+      <button aria-current={active === "tickets" ? "page" : undefined} disabled={navBusy}
         onClick={() => setActive("tickets")}>Tickets</button>
-      <button aria-current={active === "twitch" ? "page" : undefined} disabled={sectionBusy}
+      <button aria-current={active === "twitch" ? "page" : undefined} disabled={navBusy}
         onClick={() => setActive("twitch")}>Twitch</button>
-      <button aria-current={active === "account" ? "page" : undefined} disabled={sectionBusy}
+      <button aria-current={active === "account" ? "page" : undefined} disabled={navBusy}
         onClick={() => setActive("account")}>Account</button>
     </> : null}
     account={account && <>
@@ -181,9 +185,9 @@ function PublicDashboard() {
         onBusyChange={setSectionBusy} />
     ) : active === "twitch" ? <>
       <TwitchNotificationsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
-        onBusyChange={setSectionBusy} />
+        onBusyChange={setTwitchNotificationsBusy} />
       <TwitchPanel csrf={session.csrfToken} initialOutcome={twitchOutcome}
-        onClearOutcome={clearTwitchOutcome} onBusyChange={setSectionBusy} />
+        onClearOutcome={clearTwitchOutcome} onBusyChange={setTwitchPanelBusy} />
     </> : <>
       <Panel title="Discord login">
         <p className="muted">{account.discordUsername} ({account.discordId})</p>

@@ -149,7 +149,7 @@ public class EventSubSubscriptionRepository {
                     retry_at = NULL,
                     updated_at = ?
                 WHERE remote_subscription_id = ?
-                   OR (subscription_type = ? AND condition_key = ?)
+                   OR (remote_subscription_id IS NULL AND subscription_type = ? AND condition_key = ?)
                 """, remoteSubscriptionId, sanitized, Timestamp.from(now),
                 remoteSubscriptionId, subscriptionType, key);
     }
@@ -240,7 +240,13 @@ public class EventSubSubscriptionRepository {
                 """, Timestamp.from(now), id);
     }
 
-    public void recordFailure(UUID id, String state, String error, int nextFailures, Instant retryAt, Instant now) {
+    public void recordFailure(UUID id,
+                              boolean expectedDesired,
+                              String state,
+                              String error,
+                              int nextFailures,
+                              Instant retryAt,
+                              Instant now) {
         db.update("""
                 UPDATE twitch_eventsub_subscription
                 SET state = ?,
@@ -248,8 +254,9 @@ public class EventSubSubscriptionRepository {
                     failures = ?,
                     retry_at = ?,
                     updated_at = ?
-                WHERE id = ?
-                """, state, truncateError(error), nextFailures, Timestamp.from(retryAt), Timestamp.from(now), id);
+                WHERE id = ? AND desired = ?
+                """, state, truncateError(error), nextFailures, Timestamp.from(retryAt), Timestamp.from(now),
+                id, expectedDesired);
     }
 
     public void deleteLocalIfUndesired(UUID id) {

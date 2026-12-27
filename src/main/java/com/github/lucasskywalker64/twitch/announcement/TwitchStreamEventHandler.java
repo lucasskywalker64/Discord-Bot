@@ -59,13 +59,20 @@ public class TwitchStreamEventHandler implements EventSubNotificationHandler {
         }
         Instant now = clock.instant();
         String normalizedLogin = broadcasterLogin.toLowerCase(Locale.ROOT);
-        notifications.updateIdentityLoginIfPresent(broadcasterId, normalizedLogin, now);
+        var lockedOpt = notifications.lockIdentityForWebhook(broadcasterId, normalizedLogin, now);
+        if (lockedOpt.isEmpty()) {
+            return;
+        }
 
         if (!"live".equalsIgnoreCase(streamType)) {
             return;
         }
 
         Instant startedAt = parseInstantOr(text(event, "started_at"), notification.messageTimestamp());
+        Instant lastOfflineAt = lockedOpt.get().lastOfflineAt();
+        if (lastOfflineAt != null && !startedAt.isAfter(lastOfflineAt)) {
+            return;
+        }
         String displayName = broadcasterName != null ? broadcasterName : normalizedLogin;
 
         for (var follower : notifications.findActiveFollowersForBroadcaster(broadcasterId)) {
@@ -94,9 +101,11 @@ public class TwitchStreamEventHandler implements EventSubNotificationHandler {
             return;
         }
         Instant now = clock.instant();
-        if (broadcasterLogin != null) {
-            notifications.updateIdentityLoginIfPresent(broadcasterId, broadcasterLogin.toLowerCase(Locale.ROOT), now);
+        var lockedOpt = notifications.lockIdentityForWebhook(broadcasterId, broadcasterLogin, now);
+        if (lockedOpt.isEmpty()) {
+            return;
         }
+        notifications.recordIdentityOfflineAt(broadcasterId, notification.messageTimestamp(), now);
         announcements.recordOfflineForBroadcaster(broadcasterId, notification.messageTimestamp(), now);
     }
 

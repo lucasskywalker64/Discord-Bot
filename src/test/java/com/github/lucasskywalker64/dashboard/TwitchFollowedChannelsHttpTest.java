@@ -3,13 +3,16 @@ package com.github.lucasskywalker64.dashboard;
 import com.github.lucasskywalker64.DiscordBotApplication;
 import com.github.lucasskywalker64.discord.DiscordGatewayFactory;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
+import com.github.lucasskywalker64.guild.twitch.TwitchNotificationRepository;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.ProviderTestServer;
+import com.github.lucasskywalker64.twitch.TwitchAppTokenClient;
 import com.github.lucasskywalker64.twitch.announcement.TwitchAnnouncementDiscordGateway;
 import com.github.lucasskywalker64.twitch.announcement.TwitchAnnouncementWorker;
 import com.github.lucasskywalker64.twitch.announcement.TwitchStreamAnnouncementRepository;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubReconciler;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubSignatureVerifier;
+import com.github.lucasskywalker64.twitch.eventsub.EventSubSubscriptionRepository;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
 import net.dv8tion.jda.api.Permission;
@@ -495,6 +498,11 @@ class TwitchFollowedChannelsHttpTest {
             announcementGateway.failNextSendForGuild(GUILD_B, new TwitchAnnouncementDiscordGateway.SendResult.AmbiguousFailure("Socket timeout"));
             announcementGateway.reconcileResults.put(GUILD_B, new TwitchAnnouncementDiscordGateway.ReconcileResult.HistoryUnreadable());
 
+            providers.twitchStreamsByUserId.put("9001", """
+                    {"id":"stream-ambig","user_id":"9001","user_login":"alpha_tv","user_name":"AlphaTV",
+                     "game_id":"g1","game_name":"Elden Ring","type":"live","title":"Boss Rush",
+                     "thumbnail_url":"https://cdn.example/live-{width}x{height}.jpg","started_at":"%s"}
+                    """.formatted(clock.instant()));
             assertEquals(204, sendStreamOnline(ownerA.port, secret, "msg-ambig-1", "stream-ambig", "9001", "alpha_tv", "AlphaTV", "live", clock.instant()).statusCode());
             worker.processOnce();
             clock.advance(Duration.ofSeconds(10));
@@ -522,6 +530,11 @@ class TwitchFollowedChannelsHttpTest {
 
             // New live event after Guild A detachment announces ONLY to Guild B, never Guild A.
             clock.advance(Duration.ofMinutes(1));
+            providers.twitchStreamsByUserId.put("9001", """
+                    {"id":"stream-after","user_id":"9001","user_login":"alpha_tv","user_name":"AlphaTV",
+                     "game_id":"g1","game_name":"Elden Ring","type":"live","title":"Post Detach",
+                     "thumbnail_url":"https://cdn.example/live-{width}x{height}.jpg","started_at":"%s"}
+                    """.formatted(clock.instant()));
             assertEquals(204, sendStreamOnline(ownerA.port, secret, "msg-post-detach", "stream-after", "9001", "alpha_tv", "AlphaTV", "live", clock.instant()).statusCode());
             worker.processOnce();
             assertEquals(0, announcementGateway.liveSendsForGuild(GUILD_A).size());
@@ -561,6 +574,11 @@ class TwitchFollowedChannelsHttpTest {
             assertEquals(3, providers.remoteEventSubSubscriptions.size());
 
             // Enqueue live stream and send it, leaving 5m thumbnail refresh pending across restart!
+            providers.twitchStreamsByUserId.put("9001", """
+                    {"id":"stream-restart","user_id":"9001","user_login":"alpha_tv","user_name":"AlphaTV",
+                     "game_id":"g1","game_name":"Elden Ring","type":"live","title":"Restart Stream",
+                     "thumbnail_url":"https://cdn.example/live-{width}x{height}.jpg","started_at":"%s"}
+                    """.formatted(clock.instant()));
             assertEquals(204, sendStreamOnline(ownerA.port, secret, "msg-restart-1", "stream-restart", "9001", "alpha_tv", "AlphaTV", "live", clock.instant()).statusCode());
             worker.processOnce();
             assertEquals(1, announcementGateway.liveSendsForGuild(GUILD_A).size());
@@ -640,6 +658,174 @@ class TwitchFollowedChannelsHttpTest {
             reconciler2.reconcileNow();
             assertTrue(providers.remoteEventSubSubscriptions.values().stream()
                     .anyMatch(s -> s.contains(newPublicUrl + "/api/webhooks/twitch")));
+        }
+    }
+
+    @Test
+    void handlesEdgeCasesForReconciliationOrderingVodMatchingTokenErrorsAndWildcards() throws Exception {
+        registerTwitchUser("9003", "alphaxtv", "AlphaXTV", "https://cdn.example/alphax.png");
+        var gateway = mockGateway();
+        try (var app = startApplication(gateway.factory());
+             var admin = new Browser(adminPort(webServer(app)));
+             var ownerA = new Browser(webServer(app).getPort())) {
+            saveInstallation(admin, ownerA.port);
+            String secret = app.getBean(InstallationConfigurationService.class).twitchEventSubSettings().webhookSecret();
+            var configuredGuilds = app.getBean(ConfiguredGuilds.class);
+            var subRepo = app.getBean(EventSubSubscriptionRepository.class);
+            var notifRepo = app.getBean(TwitchNotificationRepository.class);
+            var announceRepo = app.getBean(TwitchStreamAnnouncementRepository.class);
+            var reconciler = app.getBean(EventSubReconciler.class);
+            var worker = app.getBean(TwitchAnnouncementWorker.class);
+
+            ownerA.signInAs(OWNER_A);
+            String enrollA = enrollGuild(ownerA, GUILD_A);
+            configuredGuilds.membership(GUILD_A, true);
+
+            assertEquals(200, ownerA.postJson("/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/notifications",
+                    "{\"enrollment\":\"" + enrollA + "\",\"username\":\"alpha_tv\",\"channelId\":\"" + TEXT_A + "\",\"message\":\"Alpha\",\"roleId\":null}").statusCode());
+            assertEquals(200, ownerA.postJson("/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/notifications",
+                    "{\"enrollment\":\"" + enrollA + "\",\"username\":\"alphaxtv\",\"channelId\":\"" + TEXT_A + "\",\"message\":\"AlphaX\",\"roleId\":null}").statusCode());
+            assertEquals(200, ownerA.postJson("/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/notifications",
+                    "{\"enrollment\":\"" + enrollA + "\",\"username\":\"beta_tv\",\"channelId\":\"" + NEWS_A + "\",\"message\":\"Beta\",\"roleId\":null}").statusCode());
+
+            // 1. Autocomplete escapes LIKE wildcard '_' literally.
+            assertEquals(List.of("alpha_tv"), notifRepo.findLoginsByGuildPrefix(GUILD_A, "alpha_", 25));
+
+            // 2. Reconcile subscriptions, verify, then confirm stale revocation for an older subscription ID does NOT revoke the active one.
+            reconciler.reconcileNow();
+            var alphaSub = subRepo.findByBroadcasterIds(List.of("9001")).stream()
+                    .filter(s -> "stream.online".equals(s.subscriptionType()))
+                    .findFirst().orElseThrow();
+            assertNotNull(alphaSub.remoteSubscriptionId());
+            subRepo.markVerified(alphaSub.remoteSubscriptionId(), "stream.online",
+                    Map.of("broadcaster_user_id", "9001"), "twitch-client",
+                    "http://127.0.0.1:" + ownerA.port + "/api/webhooks/twitch", clock.instant());
+
+            subRepo.markRevoked("sub-stale-old-id", "stream.online",
+                    Map.of("broadcaster_user_id", "9001"), "authorization_revoked", clock.instant());
+            var afterStaleRevoke = subRepo.findByBroadcasterIds(List.of("9001")).stream()
+                    .filter(s -> "stream.online".equals(s.subscriptionType()))
+                    .findFirst().orElseThrow();
+            assertEquals(EventSubSubscriptionRepository.STATE_ENABLED, afterStaleRevoke.state());
+
+            // 3. Guarded recordFailure does not overwrite desired=TRUE row with DELETING.
+            subRepo.recordFailure(alphaSub.id(), false, EventSubSubscriptionRepository.STATE_DELETING,
+                    "stale delete error", 1, clock.instant().plusSeconds(30), clock.instant());
+            var afterGuardedFail = subRepo.findByBroadcasterIds(List.of("9001")).stream()
+                    .filter(s -> "stream.online".equals(s.subscriptionType()))
+                    .findFirst().orElseThrow();
+            assertEquals(EventSubSubscriptionRepository.STATE_ENABLED, afterGuardedFail.state());
+
+            // 4. Offline arriving while send_ambiguous=TRUE keeps reconciliation alive and transitions Found -> OFFLINE_PENDING,
+            //    and VOD lookup with first=10 matches stream-amb-vod even when a newer stream's VOD is result #1.
+            Instant ambStart = clock.instant();
+            providers.twitchStreamsByUserId.put("9001", """
+                    {"id":"stream-amb-vod","user_id":"9001","user_login":"alpha_tv","user_name":"AlphaTV",
+                     "game_id":"g1","game_name":"Elden Ring","type":"live","title":"Ambiguous Stream",
+                     "thumbnail_url":"https://cdn.example/live-{width}x{height}.jpg","started_at":"%s"}
+                    """.formatted(ambStart));
+            announcementGateway.failNextSendForGuild(GUILD_A,
+                    new TwitchAnnouncementDiscordGateway.SendResult.AmbiguousFailure("Socket reset"));
+            assertEquals(204, sendStreamOnline(ownerA.port, secret, "msg-amb-vod-on", "stream-amb-vod",
+                    "9001", "alpha_tv", "AlphaTV", "live", ambStart).statusCode());
+            worker.processOnce();
+
+            clock.advance(Duration.ofSeconds(2));
+            assertEquals(204, sendStreamOffline(ownerA.port, secret, "msg-amb-vod-off",
+                    "9001", "alpha_tv", "AlphaTV", clock.instant()).statusCode());
+            var stillPending = announceRepo.findByGuild(GUILD_A).stream()
+                    .filter(r -> "stream-amb-vod".equals(r.streamId())).findFirst().orElseThrow();
+            assertEquals(TwitchStreamAnnouncementRepository.STATE_PENDING_SEND, stillPending.state());
+            assertNotNull(stillPending.offlineAt());
+
+            // Reconcile finds the posted message -> transitions straight to OFFLINE_PENDING.
+            announcementGateway.reconcileResults.put(GUILD_A,
+                    new TwitchAnnouncementDiscordGateway.ReconcileResult.Found("msg-recovered-vod"));
+            clock.advance(Duration.ofSeconds(10));
+            worker.processOnce();
+            var offlinePending = announceRepo.findByGuild(GUILD_A).stream()
+                    .filter(r -> "stream-amb-vod".equals(r.streamId())).findFirst().orElseThrow();
+            assertEquals(TwitchStreamAnnouncementRepository.STATE_OFFLINE_PENDING, offlinePending.state());
+
+            // Newer stream VOD is #1, prior stream-amb-vod VOD is #2 -> still matches stream-amb-vod!
+            providers.twitchArchiveVideosByUserId.put("9001", """
+                    {"id":"vod-newer","stream_id":"stream-newer-2","user_id":"9001","title":"Newer Stream VOD",
+                     "url":"https://www.twitch.tv/videos/2222","thumbnail_url":"https://cdn.example/v2-%{width}x%{height}.jpg","duration":"10m"},
+                    {"id":"vod-target","stream_id":"stream-amb-vod","user_id":"9001","title":"Target Stream VOD",
+                     "url":"https://www.twitch.tv/videos/1111","thumbnail_url":"https://cdn.example/v1-%{width}x%{height}.jpg","duration":"1h5m"}
+                    """);
+            clock.advance(Duration.ofMinutes(2));
+            worker.processOnce();
+            assertEquals(1, announcementGateway.vodEditsForGuild(GUILD_A).size());
+            assertEquals("https://www.twitch.tv/videos/1111",
+                    announcementGateway.vodEditsForGuild(GUILD_A).getFirst().payload().vodUrl());
+
+            // 5. Delayed older stream.online is rejected when a newer stream already exists.
+            assertEquals(204, sendStreamOnline(ownerA.port, secret, "msg-older-online", "stream-much-older",
+                    "9001", "alpha_tv", "AlphaTV", "live", ambStart.minusSeconds(60)).statusCode());
+            assertTrue(announceRepo.findByGuild(GUILD_A).stream().noneMatch(r -> "stream-much-older".equals(r.streamId())));
+
+            // 6. Offline-before-online suppresses delayed stream.online for the ended stream, then allows a later stream.
+            Instant betaOfflineAt = clock.instant().plusSeconds(30);
+            clock.advance(Duration.ofSeconds(30));
+            assertEquals(204, sendStreamOffline(ownerA.port, secret, "msg-beta-early-off",
+                    "9002", "beta_tv", "BetaTV", betaOfflineAt).statusCode());
+            assertEquals(204, sendStreamOnline(ownerA.port, secret, "msg-beta-late-on", "stream-beta-ended",
+                    "9002", "beta_tv", "BetaTV", "live", betaOfflineAt.minusSeconds(10)).statusCode());
+            assertTrue(announceRepo.findByGuild(GUILD_A).stream().noneMatch(r -> "stream-beta-ended".equals(r.streamId())));
+
+            // 7. Ambiguous reconcile transient failures persist failure count and cap at UNVERIFIED.
+            clock.advance(Duration.ofSeconds(10));
+            Instant retryStart = clock.instant();
+            providers.twitchStreamsByUserId.put("9002", """
+                    {"id":"stream-amb-cap","user_id":"9002","user_login":"beta_tv","user_name":"BetaTV",
+                     "game_id":"g1","game_name":"Elden Ring","type":"live","title":"Cap Stream",
+                     "thumbnail_url":"https://cdn.example/beta-{width}x{height}.jpg","started_at":"%s"}
+                    """.formatted(retryStart));
+            announcementGateway.failNextSendForGuild(GUILD_A,
+                    new TwitchAnnouncementDiscordGateway.SendResult.AmbiguousFailure("Timeout"));
+            announcementGateway.reconcileResults.put(GUILD_A,
+                    new TwitchAnnouncementDiscordGateway.ReconcileResult.TransientFailure("Discord 502"));
+            assertEquals(204, sendStreamOnline(ownerA.port, secret, "msg-amb-cap-on", "stream-amb-cap",
+                    "9002", "beta_tv", "BetaTV", "live", retryStart).statusCode());
+            worker.processOnce(); // Initial send -> send_ambiguous = true, failures = 0
+            for (int attempt = 1; attempt <= 8; attempt++) {
+                clock.advance(Duration.ofMinutes(6));
+                worker.processOnce();
+                var cur = announceRepo.findByGuild(GUILD_A).stream()
+                        .filter(r -> "stream-amb-cap".equals(r.streamId())).findFirst().orElseThrow();
+                if (TwitchStreamAnnouncementRepository.STATE_UNVERIFIED.equals(cur.state())) {
+                    break;
+                }
+                assertEquals(attempt, cur.failures());
+            }
+            var capped = announceRepo.findByGuild(GUILD_A).stream()
+                    .filter(r -> "stream-amb-cap".equals(r.streamId())).findFirst().orElseThrow();
+            assertEquals(TwitchStreamAnnouncementRepository.STATE_UNVERIFIED, capped.state());
+
+            // 8. Enrichment cancels a delayed pending stream when Helix reports a strictly newer live stream.
+            clock.advance(Duration.ofMinutes(1));
+            Instant staleStreamStart = clock.instant();
+            providers.twitchStreamsByUserId.put("9003", """
+                    {"id":"stream-x-newer","user_id":"9003","user_login":"alphaxtv","user_name":"AlphaXTV",
+                     "game_id":"g1","game_name":"Elden Ring","type":"live","title":"Newer Live",
+                     "thumbnail_url":"https://cdn.example/x-{width}x{height}.jpg","started_at":"%s"}
+                    """.formatted(staleStreamStart.plusSeconds(30)));
+            assertEquals(204, sendStreamOnline(ownerA.port, secret, "msg-x-old-on", "stream-x-old",
+                    "9003", "alphaxtv", "AlphaXTV", "live", staleStreamStart).statusCode());
+            worker.processOnce();
+            var cancelledByNewer = announceRepo.findByGuild(GUILD_A).stream()
+                    .filter(r -> "stream-x-old".equals(r.streamId())).findFirst().orElseThrow();
+            assertEquals(TwitchStreamAnnouncementRepository.STATE_CANCELLED, cancelledByNewer.state());
+
+            // 9. /oauth2/token HTTP 400 returns 503 twitch_unavailable instead of 400 twitch_user_not_found.
+            app.getBean(TwitchAppTokenClient.class).invalidate("twitch-client",
+                    app.getBean(InstallationConfigurationService.class).twitchEventSubSettings().revision());
+            providers.status("/twitch/oauth2/token", 400);
+            var tokenErrorResp = ownerA.postJson("/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/notifications",
+                    "{\"enrollment\":\"" + enrollA + "\",\"username\":\"gamma_tv\",\"channelId\":\"" + TEXT_A + "\",\"message\":\"Hi\"}");
+            assertEquals(503, tokenErrorResp.statusCode());
+            assertEquals("twitch_unavailable", JSON.readTree(tokenErrorResp.body()).path("code").asString());
         }
     }
 

@@ -31,7 +31,8 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
     private static final Logger log = LoggerFactory.getLogger(JdaTwitchAnnouncementGateway.class);
     private static final String TWITCH_BASE_URL = "https://twitch.tv/";
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final int HISTORY_SCAN_LIMIT = 20;
+    private static final int HISTORY_PAGE_SIZE = 50;
+    private static final int MAX_HISTORY_PAGES = 5;
     private static final int RECONCILE_SKEW_SECONDS = 5;
     static final int MAX_EMBED_TITLE_LENGTH = 256;
     private static final int MAX_EMBED_FIELD_LENGTH = 1024;
@@ -105,19 +106,31 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
         try {
             String selfId = guild.getJDA().getSelfUser().getId();
             Instant cutoff = since.minusSeconds(RECONCILE_SKEW_SECONDS);
-            List<Message> recent = channel.getHistory().retrievePast(HISTORY_SCAN_LIMIT).complete();
-            for (Message message : recent) {
-                if (!selfId.equals(message.getAuthor().getId())) {
-                    continue;
+            var history = channel.getHistory();
+            for (int page = 0; page < MAX_HISTORY_PAGES; page++) {
+                List<Message> batch = history.retrievePast(HISTORY_PAGE_SIZE).complete();
+                if (batch.isEmpty()) {
+                    return new ReconcileResult.NotFound();
                 }
-                if (message.getTimeCreated().toInstant().isBefore(cutoff)) {
-                    continue;
+                boolean reachedBeforeCutoff = false;
+                for (Message message : batch) {
+                    if (message.getTimeCreated().toInstant().isBefore(cutoff)) {
+                        reachedBeforeCutoff = true;
+                        continue;
+                    }
+                    if (!selfId.equals(message.getAuthor().getId())) {
+                        continue;
+                    }
+                    if (matchesFingerprint(message, watchStreamUrl, expectedTitle)) {
+                        return new ReconcileResult.Found(message.getId());
+                    }
                 }
-                if (matchesFingerprint(message, watchStreamUrl, expectedTitle)) {
-                    return new ReconcileResult.Found(message.getId());
+                if (reachedBeforeCutoff || batch.size() < HISTORY_PAGE_SIZE) {
+                    return new ReconcileResult.NotFound();
                 }
             }
-            return new ReconcileResult.NotFound();
+            return new ReconcileResult.Inconclusive(
+                    "Ambiguous send could not be verified within the channel history scan limit.");
         } catch (InsufficientPermissionException _) {
             return new ReconcileResult.HistoryUnreadable();
         } catch (ErrorResponseException failure) {

@@ -54,14 +54,24 @@ public class TwitchStreamAnnouncementRepository {
                                Instant streamStartedAt,
                                Instant now) {
         Timestamp ts = Timestamp.from(now);
+        Timestamp startedTs = Timestamp.from(streamStartedAt);
         int inserted = db.update("""
                 INSERT INTO twitch_stream_announcement (
                     id, guild_id, twitch_user_id, stream_id, channel_id, message_text, role_id,
                     broadcaster_login, broadcaster_name, stream_started_at, state, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_SEND', ?, ?)
+                )
+                SELECT CAST(? AS UUID), CAST(? AS VARCHAR), CAST(? AS VARCHAR), CAST(? AS VARCHAR),
+                       CAST(? AS VARCHAR), CAST(? AS VARCHAR), CAST(? AS VARCHAR),
+                       CAST(? AS VARCHAR), CAST(? AS VARCHAR), CAST(? AS TIMESTAMPTZ),
+                       'PENDING_SEND', CAST(? AS TIMESTAMPTZ), CAST(? AS TIMESTAMPTZ)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM twitch_stream_announcement
+                    WHERE guild_id = ? AND twitch_user_id = ? AND stream_started_at > ?
+                )
                 ON CONFLICT (guild_id, twitch_user_id, stream_id) DO NOTHING
                 """, UUID.randomUUID(), guildId, twitchUserId, streamId, channelId, messageText, roleId,
-                broadcasterLogin, broadcasterName, Timestamp.from(streamStartedAt), ts, ts);
+                broadcasterLogin, broadcasterName, startedTs, ts, ts,
+                guildId, twitchUserId, startedTs);
         if (inserted == 1) {
             db.update("""
                     UPDATE twitch_stream_announcement
@@ -72,7 +82,7 @@ public class TwitchStreamAnnouncementRepository {
                     WHERE guild_id = ? AND twitch_user_id = ? AND stream_id <> ?
                       AND stream_started_at <= ?
                       AND NOT superseded
-                    """, ts, guildId, twitchUserId, streamId, Timestamp.from(streamStartedAt));
+                    """, ts, guildId, twitchUserId, streamId, startedTs);
             return true;
         }
         return false;
@@ -105,9 +115,15 @@ public class TwitchStreamAnnouncementRepository {
             if (STATE_PENDING_SEND.equals(latest.state())) {
                 db.update("""
                         UPDATE twitch_stream_announcement
-                        SET state = 'CANCELLED',
+                        SET state = CASE
+                                WHEN send_ambiguous OR send_attempt_started_at IS NOT NULL THEN 'PENDING_SEND'
+                                ELSE 'CANCELLED'
+                            END,
                             offline_at = COALESCE(offline_at, CAST(? AS TIMESTAMPTZ)),
-                            retry_at = NULL,
+                            retry_at = CASE
+                                WHEN send_ambiguous OR send_attempt_started_at IS NOT NULL THEN retry_at
+                                ELSE NULL
+                            END,
                             thumbnail_refresh_at = NULL,
                             updated_at = ?
                         WHERE id = ? AND state = 'PENDING_SEND'
@@ -213,15 +229,6 @@ public class TwitchStreamAnnouncementRepository {
                 """, TwitchStreamAnnouncementRepository::mapRow, ts, ts, limit, lease, ts);
     }
 
-    public boolean isStillPendingSend(UUID id) {
-        return Boolean.TRUE.equals(db.queryForObject("""
-                SELECT EXISTS(
-                    SELECT 1 FROM twitch_stream_announcement
-                    WHERE id = ? AND state = 'PENDING_SEND' AND NOT superseded
-                )
-                """, Boolean.class, id));
-    }
-
     public void saveEnrichment(UUID id,
                                String streamTitle,
                                @Nullable String gameName,
@@ -255,13 +262,21 @@ public class TwitchStreamAnnouncementRepository {
                 """, nextAttempts, Timestamp.from(retryAt), Timestamp.from(now), id);
     }
 
-    public void markSendAttemptStarted(UUID id, Instant startedAt) {
-        db.update("""
+    public boolean markSendAttemptStarted(UUID id, Instant startedAt) {
+        return db.update("""
                 UPDATE twitch_stream_announcement
                 SET send_attempt_started_at = COALESCE(send_attempt_started_at, CAST(? AS TIMESTAMPTZ)),
                     updated_at = ?
-                WHERE id = ? AND state = 'PENDING_SEND'
-                """, Timestamp.from(startedAt), Timestamp.from(startedAt), id);
+                WHERE id = ?
+                  AND state = 'PENDING_SEND'
+                  AND NOT superseded
+                  AND offline_at IS NULL
+                  AND EXISTS(
+                      SELECT 1 FROM twitch_notification_source s
+                      WHERE s.guild_id = twitch_stream_announcement.guild_id
+                        AND s.twitch_user_id = twitch_stream_announcement.twitch_user_id
+                  )
+                """, Timestamp.from(startedAt), Timestamp.from(startedAt), id) == 1;
     }
 
     public void markLiveSent(UUID id, String messageId, Instant now) {
@@ -272,20 +287,27 @@ public class TwitchStreamAnnouncementRepository {
                 SET discord_message_id = ?,
                     send_ambiguous = FALSE,
                     state = CASE
-                        WHEN state = 'CANCELLED' AND offline_at IS NOT NULL
-                             AND EXISTS(SELECT 1 FROM twitch_notification_source s
-                                        WHERE s.guild_id = twitch_stream_announcement.guild_id
-                                          AND s.twitch_user_id = twitch_stream_announcement.twitch_user_id)
-                        THEN 'OFFLINE_PENDING'
+                        WHEN offline_at IS NOT NULL AND state IN ('PENDING_SEND', 'CANCELLED') THEN
+                            CASE
+                                WHEN EXISTS(SELECT 1 FROM twitch_notification_source s
+                                            WHERE s.guild_id = twitch_stream_announcement.guild_id
+                                              AND s.twitch_user_id = twitch_stream_announcement.twitch_user_id)
+                                THEN 'OFFLINE_PENDING'
+                                ELSE 'CANCELLED'
+                            END
                         WHEN state = 'PENDING_SEND' THEN 'LIVE'
                         ELSE state
                     END,
                     thumbnail_refresh_at = CASE
-                        WHEN state = 'PENDING_SEND' AND NOT superseded THEN CAST(? AS TIMESTAMPTZ)
+                        WHEN state = 'PENDING_SEND' AND offline_at IS NULL AND NOT superseded
+                        THEN CAST(? AS TIMESTAMPTZ)
                         ELSE NULL
                     END,
                     vod_next_check_at = CASE
-                        WHEN state = 'CANCELLED' AND offline_at IS NOT NULL
+                        WHEN offline_at IS NOT NULL AND state IN ('PENDING_SEND', 'CANCELLED')
+                             AND EXISTS(SELECT 1 FROM twitch_notification_source s
+                                        WHERE s.guild_id = twitch_stream_announcement.guild_id
+                                          AND s.twitch_user_id = twitch_stream_announcement.twitch_user_id)
                         THEN offline_at + INTERVAL '2 minutes'
                         ELSE vod_next_check_at
                     END,
@@ -298,26 +320,35 @@ public class TwitchStreamAnnouncementRepository {
                 """, messageId, refreshAt, ts, id);
     }
 
-    public void markSendAmbiguous(UUID id, String error, Instant retryAt, Instant now) {
+    public void markSendAmbiguous(UUID id, String error, int failures, Instant retryAt, Instant now) {
         db.update("""
                 UPDATE twitch_stream_announcement
                 SET send_ambiguous = TRUE,
+                    failures = ?,
                     last_error = ?,
                     retry_at = ?,
                     lease_until = NULL,
                     updated_at = ?
                 WHERE id = ? AND state = 'PENDING_SEND'
-                """, truncate(error), Timestamp.from(retryAt), Timestamp.from(now), id);
+                """, failures, truncate(error), Timestamp.from(retryAt), Timestamp.from(now), id);
     }
 
-    public void clearAmbiguousAndProceed(UUID id, Instant now) {
-        db.update("""
+    public boolean clearAmbiguousAndProceed(UUID id, Instant now) {
+        return db.update("""
                 UPDATE twitch_stream_announcement
                 SET send_ambiguous = FALSE,
                     send_attempt_started_at = ?,
                     updated_at = ?
-                WHERE id = ? AND state = 'PENDING_SEND'
-                """, Timestamp.from(now), Timestamp.from(now), id);
+                WHERE id = ?
+                  AND state = 'PENDING_SEND'
+                  AND NOT superseded
+                  AND offline_at IS NULL
+                  AND EXISTS(
+                      SELECT 1 FROM twitch_notification_source s
+                      WHERE s.guild_id = twitch_stream_announcement.guild_id
+                        AND s.twitch_user_id = twitch_stream_announcement.twitch_user_id
+                  )
+                """, Timestamp.from(now), Timestamp.from(now), id) == 1;
     }
 
     public void recordPendingSendRetry(UUID id, String error, int nextFailures, Instant retryAt, Instant now) {

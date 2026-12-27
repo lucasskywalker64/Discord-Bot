@@ -117,7 +117,21 @@ public class TwitchAnnouncementWorker {
                             clock.instant());
                     return;
                 }
-                case ReconcileResult.NotFound _ -> repository.clearAmbiguousAndProceed(record.id(), clock.instant());
+                case ReconcileResult.Inconclusive(var reason) -> {
+                    repository.markTerminal(record.id(), TwitchStreamAnnouncementRepository.STATE_UNVERIFIED,
+                            reason, clock.instant());
+                    return;
+                }
+                case ReconcileResult.NotFound _ -> {
+                    if (record.offlineAt() != null) {
+                        repository.markTerminal(record.id(), TwitchStreamAnnouncementRepository.STATE_CANCELLED,
+                                "Stream went offline before live announcement was sent.", clock.instant());
+                        return;
+                    }
+                    if (!repository.clearAmbiguousAndProceed(record.id(), clock.instant())) {
+                        return;
+                    }
+                }
                 case ReconcileResult.BotAbsent _ -> {
                     retryAmbiguousReconcile(record, "Discord gateway is not connected to guild.");
                     return;
@@ -129,6 +143,12 @@ public class TwitchAnnouncementWorker {
             }
         }
 
+        if (record.offlineAt() != null) {
+            repository.markTerminal(record.id(), TwitchStreamAnnouncementRepository.STATE_CANCELLED,
+                    "Stream went offline before live announcement was sent.", clock.instant());
+            return;
+        }
+
         AnnouncementRecord enriched = record;
         if (record.streamTitle() == null) {
             enriched = enrichStreamMetadata(record);
@@ -137,18 +157,17 @@ public class TwitchAnnouncementWorker {
             }
         }
 
-        if (!repository.isStillPendingSend(enriched.id())) {
+        Instant attemptStart = clock.instant();
+        if (!repository.markSendAttemptStarted(enriched.id(), attemptStart)) {
             return;
         }
-
-        Instant attemptStart = clock.instant();
-        repository.markSendAttemptStarted(enriched.id(), attemptStart);
         LivePayload payload = toLivePayload(enriched, attemptStart);
 
         switch (discord.sendLiveAnnouncement(enriched.guildId(), enriched.channelId(), payload)) {
             case SendResult.Sent(var messageId) -> repository.markLiveSent(enriched.id(), messageId, clock.instant());
             case SendResult.AmbiguousFailure(var reason) ->
-                    repository.markSendAmbiguous(enriched.id(), reason, clock.instant().plus(AMBIGUOUS_RECONCILE_DELAY), clock.instant());
+                    repository.markSendAmbiguous(enriched.id(), reason, 0,
+                            clock.instant().plus(AMBIGUOUS_RECONCILE_DELAY), clock.instant());
             case SendResult.TransientFailure(var reason) -> retryPendingSend(enriched, reason);
             case SendResult.BotAbsent _ -> {
                 if (configuredGuilds.missing(enriched.guildId())) {
@@ -170,26 +189,34 @@ public class TwitchAnnouncementWorker {
             var streamOpt = helix.lookupStreamByUserId(record.twitchUserId());
             if (streamOpt.isPresent()) {
                 var stream = streamOpt.get();
-                String profileUrl = lookupProfileImageBestEffort(record.twitchUserId());
-                String gameName = stream.gameName();
-                String boxArtUrl = null;
-                if (stream.gameId() != null && !stream.gameId().isBlank()) {
-                    try {
-                        var gameOpt = helix.lookupGameById(stream.gameId());
-                        if (gameOpt.isPresent()) {
-                            if (gameName == null || gameName.isBlank()) {
-                                gameName = gameOpt.get().name();
-                            }
-                            boxArtUrl = gameOpt.get().boxArtUrl();
-                        }
-                    } catch (RestClientException failure) {
-                        log.warn("Twitch game lookup failed gameId={}", stream.gameId(), failure);
+                if (!record.streamId().equals(stream.id())) {
+                    if (stream.startedAt() != null && stream.startedAt().isAfter(record.streamStartedAt())) {
+                        repository.markTerminal(record.id(), TwitchStreamAnnouncementRepository.STATE_CANCELLED,
+                                "Broadcaster is already live on a newer stream.", now);
+                        return null;
                     }
+                } else {
+                    String profileUrl = lookupProfileImageBestEffort(record.twitchUserId());
+                    String gameName = stream.gameName();
+                    String boxArtUrl = null;
+                    if (stream.gameId() != null && !stream.gameId().isBlank()) {
+                        try {
+                            var gameOpt = helix.lookupGameById(stream.gameId());
+                            if (gameOpt.isPresent()) {
+                                if (gameName == null || gameName.isBlank()) {
+                                    gameName = gameOpt.get().name();
+                                }
+                                boxArtUrl = gameOpt.get().boxArtUrl();
+                            }
+                        } catch (RestClientException failure) {
+                            log.warn("Twitch game lookup failed gameId={}", stream.gameId(), failure);
+                        }
+                    }
+                    String title = stream.title().isBlank() ? fallbackTitle(record.broadcasterName()) : stream.title();
+                    repository.saveEnrichment(record.id(), title, gameName, boxArtUrl, profileUrl,
+                            stream.thumbnailUrl(), record.enrichmentAttempts() + 1, now);
+                    return withEnrichment(record, title, gameName, boxArtUrl, profileUrl, stream.thumbnailUrl());
                 }
-                String title = stream.title().isBlank() ? fallbackTitle(record.broadcasterName()) : stream.title();
-                repository.saveEnrichment(record.id(), title, gameName, boxArtUrl, profileUrl,
-                        stream.thumbnailUrl(), record.enrichmentAttempts() + 1, now);
-                return withEnrichment(record, title, gameName, boxArtUrl, profileUrl, stream.thumbnailUrl());
             }
         } catch (RestClientException failure) {
             log.warn("Twitch stream lookup failed broadcasterId={}", record.twitchUserId(), failure);
@@ -255,9 +282,7 @@ public class TwitchAnnouncementWorker {
 
         TwitchHelixClient.HelixVideo matchedVod;
         try {
-            var latestOpt = helix.lookupLatestArchiveVideo(record.twitchUserId());
-            matchedVod = latestOpt
-                    .filter(vod -> record.streamId().equals(vod.streamId()))
+            matchedVod = helix.lookupArchiveVideoForStream(record.twitchUserId(), record.streamId())
                     .orElse(null);
         } catch (RestClientException failure) {
             log.warn("Twitch VOD lookup failed broadcasterId={}", record.twitchUserId(), failure);
@@ -330,7 +355,7 @@ public class TwitchAnnouncementWorker {
             repository.markTerminal(record.id(), TwitchStreamAnnouncementRepository.STATE_UNVERIFIED, reason, now);
             return;
         }
-        repository.markSendAmbiguous(record.id(), reason, nextRetry, now);
+        repository.markSendAmbiguous(record.id(), reason, nextFailures, nextRetry, now);
     }
 
     private void retryPendingSend(AnnouncementRecord record, String reason) {

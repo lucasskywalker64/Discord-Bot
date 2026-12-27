@@ -53,15 +53,15 @@ public class TwitchNotificationRepository {
     }
 
     public List<String> findLoginsByGuildPrefix(String guildId, String prefix, int limit) {
-        String normalized = prefix.trim().toLowerCase(Locale.ROOT);
+        String escaped = escapeLikePrefix(prefix.trim().toLowerCase(Locale.ROOT));
         return db.query("""
                 SELECT i.login
                 FROM twitch_notification_source s
                 JOIN twitch_identity i ON i.twitch_user_id = s.twitch_user_id
-                WHERE s.guild_id = ? AND LOWER(i.login) LIKE ?
+                WHERE s.guild_id = ? AND LOWER(i.login) LIKE ? ESCAPE '\\'
                 ORDER BY LOWER(i.login) ASC
                 LIMIT ?
-                """, (rs, _) -> rs.getString(1), guildId, normalized + "%", limit);
+                """, (rs, _) -> rs.getString(1), guildId, escaped + "%", limit);
     }
 
     public Optional<SourceRecord> findInGuildByTarget(String guildId, String target) {
@@ -186,6 +186,7 @@ public class TwitchNotificationRepository {
                 JOIN guild_claim c ON c.guild_id = s.guild_id
                 WHERE s.twitch_user_id = ? AND c.state = 'ACTIVE'
                 ORDER BY s.guild_id ASC
+                FOR SHARE OF s
                 """, (rs, _) -> new ActiveFollower(
                 rs.getString(1),
                 rs.getString(2),
@@ -194,16 +195,51 @@ public class TwitchNotificationRepository {
         ), broadcasterUserId);
     }
 
-    public void updateIdentityLoginIfPresent(String twitchUserId, String login, Instant now) {
-        if (login.isBlank()) {
-            return;
+    public Optional<LockedIdentity> lockIdentityForWebhook(String twitchUserId,
+                                                           @Nullable String login,
+                                                           Instant now) {
+        List<LockedIdentity> rows = db.query("""
+                SELECT twitch_user_id, login, last_offline_at
+                FROM twitch_identity
+                WHERE twitch_user_id = ?
+                FOR UPDATE
+                """, (rs, _) -> new LockedIdentity(
+                rs.getString(1),
+                rs.getString(2),
+                rs.getTimestamp(3) == null ? null : rs.getTimestamp(3).toInstant()
+        ), twitchUserId);
+        if (rows.isEmpty()) {
+            return Optional.empty();
         }
+        var locked = rows.getFirst();
+        if (login != null && !login.isBlank()) {
+            String normalized = login.toLowerCase(Locale.ROOT);
+            if (!normalized.equals(locked.login())) {
+                db.update("""
+                        UPDATE twitch_identity
+                        SET login = ?, updated_at = ?
+                        WHERE twitch_user_id = ?
+                        """, normalized, Timestamp.from(now), twitchUserId);
+            }
+        }
+        return Optional.of(locked);
+    }
+
+    public void recordIdentityOfflineAt(String twitchUserId, Instant offlineAt, Instant now) {
+        Timestamp offlineTs = Timestamp.from(offlineAt);
         db.update("""
                 UPDATE twitch_identity
-                SET login = ?, updated_at = ?
-                WHERE twitch_user_id = ? AND login <> ?
-                """, login.toLowerCase(Locale.ROOT), Timestamp.from(now),
-                twitchUserId, login.toLowerCase(Locale.ROOT));
+                SET last_offline_at = GREATEST(COALESCE(last_offline_at, CAST(? AS TIMESTAMPTZ)), CAST(? AS TIMESTAMPTZ)),
+                    updated_at = ?
+                WHERE twitch_user_id = ?
+                """, offlineTs, offlineTs, Timestamp.from(now), twitchUserId);
+    }
+
+    private static String escapeLikePrefix(String value) {
+        return value
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
     }
 
     private void ensureBroadcasterSubscriptionsDesired(String broadcasterUserId, Instant now) {
@@ -272,5 +308,11 @@ public class TwitchNotificationRepository {
             String channelId,
             String message,
             @Nullable String roleId
+    ) {}
+
+    public record LockedIdentity(
+            String twitchUserId,
+            String login,
+            @Nullable Instant lastOfflineAt
     ) {}
 }

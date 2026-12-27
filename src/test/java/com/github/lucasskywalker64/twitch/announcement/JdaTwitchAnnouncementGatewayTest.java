@@ -3,21 +3,32 @@ package com.github.lucasskywalker64.twitch.announcement;
 import com.github.lucasskywalker64.discord.DiscordLifecycle;
 import com.github.lucasskywalker64.twitch.announcement.TwitchAnnouncementDiscordGateway.LivePayload;
 import com.github.lucasskywalker64.twitch.announcement.TwitchAnnouncementDiscordGateway.OfflineVodPayload;
+import com.github.lucasskywalker64.twitch.announcement.TwitchAnnouncementDiscordGateway.ReconcileResult;
 import com.github.lucasskywalker64.twitch.announcement.TwitchAnnouncementDiscordGateway.SendResult;
 import net.dv8tion.jda.api.JDA;
+import net.dv8tion.jda.api.components.MessageTopLevelComponentUnion;
+import net.dv8tion.jda.api.components.actionrow.ActionRow;
+import net.dv8tion.jda.api.components.buttons.Button;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.MessageEmbed;
+import net.dv8tion.jda.api.entities.MessageHistory;
 import net.dv8tion.jda.api.entities.SelfUser;
+import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel;
+import net.dv8tion.jda.api.requests.RestAction;
 import net.dv8tion.jda.api.requests.restaction.MessageCreateAction;
 import net.dv8tion.jda.api.requests.restaction.MessageEditAction;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.EnumSet;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -120,5 +131,68 @@ class JdaTwitchAnnouncementGatewayTest {
         assertEquals("Game", embed.getFields().get(0).getName());
         assertEquals("Duration", embed.getFields().get(1).getName());
         assertEquals("2h15m", embed.getFields().get(1).getValue());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void findRecentLiveAnnouncementPaginatesAcrossBusyChannelAndStopsInconclusiveAtCap() {
+        var lifecycle = mock(DiscordLifecycle.class);
+        var guild = mock(Guild.class);
+        var jda = mock(JDA.class);
+        var self = mock(SelfUser.class);
+        var channel = mock(GuildMessageChannel.class);
+        var history = mock(MessageHistory.class);
+        var retrieveAction = mock(RestAction.class);
+
+        when(lifecycle.guildById("111")).thenReturn(guild);
+        when(guild.getChannelById(GuildMessageChannel.class, "6001")).thenReturn(channel);
+        when(guild.getJDA()).thenReturn(jda);
+        when(jda.getSelfUser()).thenReturn(self);
+        when(self.getId()).thenReturn("bot-1");
+        when(channel.getHistory()).thenReturn(history);
+        when(history.retrievePast(50)).thenReturn(retrieveAction);
+
+        Instant since = Instant.parse("2026-12-27T12:00:00Z");
+        Message chatter = mockMessage("other-msg", "other-user", since.plusSeconds(10), null, null);
+        Message match = mockMessage("matched-msg", "bot-1", since.plusSeconds(2),
+                "https://twitch.tv/alpha_tv", "Boss Rush");
+        List<Message> fullChatterPage = Collections.nCopies(50, chatter);
+        List<Message> secondPage = List.of(chatter, match);
+
+        when(retrieveAction.complete()).thenReturn(fullChatterPage, secondPage);
+
+        var gateway = new JdaTwitchAnnouncementGateway(lifecycle);
+        var found = gateway.findRecentLiveAnnouncement("111", "6001", since, "https://twitch.tv/alpha_tv", "Boss Rush");
+        assertEquals("matched-msg", assertInstanceOf(ReconcileResult.Found.class, found).messageId());
+
+        // When 5 full pages are still newer than cutoff with no match, return Inconclusive instead of NotFound.
+        when(retrieveAction.complete()).thenReturn(fullChatterPage);
+        var inconclusive = gateway.findRecentLiveAnnouncement("111", "6001", since, "https://twitch.tv/alpha_tv", "Boss Rush");
+        assertInstanceOf(ReconcileResult.Inconclusive.class, inconclusive);
+    }
+
+    private static Message mockMessage(String id, String authorId, Instant createdAt,
+                                       String watchUrl, String embedTitle) {
+        var message = mock(Message.class);
+        var author = mock(User.class);
+        when(message.getId()).thenReturn(id);
+        when(message.getAuthor()).thenReturn(author);
+        when(author.getId()).thenReturn(authorId);
+        when(message.getTimeCreated()).thenReturn(OffsetDateTime.ofInstant(createdAt, ZoneOffset.UTC));
+        if (watchUrl != null) {
+            var component = mock(MessageTopLevelComponentUnion.class);
+            when(component.asActionRow()).thenReturn(ActionRow.of(Button.link(watchUrl, "Watch Stream")));
+            when(message.getComponents()).thenReturn(List.of(component));
+        } else {
+            when(message.getComponents()).thenReturn(List.of());
+        }
+        if (embedTitle != null) {
+            var embed = mock(MessageEmbed.class);
+            when(embed.getTitle()).thenReturn(embedTitle);
+            when(message.getEmbeds()).thenReturn(List.of(embed));
+        } else {
+            when(message.getEmbeds()).thenReturn(List.of());
+        }
+        return message;
     }
 }

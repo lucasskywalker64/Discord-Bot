@@ -1,6 +1,9 @@
 ALTER TABLE installation_configuration
     ADD COLUMN twitch_eventsub_secret TEXT;
 
+ALTER TABLE twitch_identity
+    ADD COLUMN last_offline_at TIMESTAMPTZ;
+
 CREATE TABLE twitch_eventsub_message (
     message_id VARCHAR(128) PRIMARY KEY,
     received_at TIMESTAMPTZ NOT NULL,

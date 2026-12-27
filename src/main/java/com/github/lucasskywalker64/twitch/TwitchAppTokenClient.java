@@ -55,16 +55,21 @@ public class TwitchAppTokenClient {
             form.add("client_id", settings.clientId());
             form.add("client_secret", settings.clientSecret());
             form.add("grant_type", "client_credentials");
-            var response = api.post()
-                    .uri("/oauth2/token")
-                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
-                    .body(form)
-                    .retrieve()
-                    .body(TokenResponse.class);
+            TokenResponse response;
+            try {
+                response = api.post()
+                        .uri("/oauth2/token")
+                        .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                        .body(form)
+                        .retrieve()
+                        .body(TokenResponse.class);
+            } catch (RestClientException failure) {
+                throw new TwitchTokenException("Twitch app access token request failed.", failure);
+            }
             if (response == null
                     || response.accessToken() == null || response.accessToken().isBlank()
                     || response.expiresIn() == null || response.expiresIn() <= 0) {
-                throw new RestClientException("Twitch did not return a valid app access token.");
+                throw new TwitchTokenException("Twitch did not return a valid app access token.");
             }
             Instant expiresAt = clock.instant().plusSeconds(response.expiresIn());
             cached = new CachedToken(settings.clientId(), settings.revision(), response.accessToken(), expiresAt);
@@ -84,4 +89,14 @@ public class TwitchAppTokenClient {
 
     private record TokenResponse(@JsonProperty("access_token") @Nullable String accessToken,
                                  @JsonProperty("expires_in") @Nullable Long expiresIn) {}
+
+    static final class TwitchTokenException extends RestClientException {
+        TwitchTokenException(String message) {
+            super(message);
+        }
+
+        TwitchTokenException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
 }

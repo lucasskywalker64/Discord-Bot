@@ -103,7 +103,7 @@ public class EventSubReconciler {
                     subscriptions.deleteLocalIfUndesired(item.id());
             case SubscriptionDeleteResult.TransientFailure(var message) -> {
                 int nextFailures = item.failures() + 1;
-                subscriptions.recordFailure(item.id(), EventSubSubscriptionRepository.STATE_DELETING,
+                subscriptions.recordFailure(item.id(), false, EventSubSubscriptionRepository.STATE_DELETING,
                         message, nextFailures, backoff(now, nextFailures), now);
             }
         }
@@ -124,7 +124,7 @@ public class EventSubReconciler {
                 var deleted = helix.deleteEventSubSubscription(settings, item.remoteSubscriptionId());
                 if (deleted instanceof SubscriptionDeleteResult.TransientFailure(var message)) {
                     int nextFailures = item.failures() + 1;
-                    subscriptions.recordFailure(item.id(), EventSubSubscriptionRepository.STATE_PENDING,
+                    subscriptions.recordFailure(item.id(), true, EventSubSubscriptionRepository.STATE_PENDING,
                             message, nextFailures, backoff(now, nextFailures), now);
                     return;
                 }
@@ -163,12 +163,12 @@ public class EventSubReconciler {
             case SubscriptionCreateResult.AlreadyExists _ -> reconcileConflict(settings, secret, item, now);
             case SubscriptionCreateResult.Rejected(_, var message) -> {
                 int nextFailures = item.failures() + 1;
-                subscriptions.recordFailure(item.id(), EventSubSubscriptionRepository.STATE_FAILED,
+                subscriptions.recordFailure(item.id(), true, EventSubSubscriptionRepository.STATE_FAILED,
                         message, nextFailures, rejectedBackoff(now, nextFailures), now);
             }
             case SubscriptionCreateResult.TransientFailure(var message) -> {
                 int nextFailures = item.failures() + 1;
-                subscriptions.recordFailure(item.id(), EventSubSubscriptionRepository.STATE_PENDING,
+                subscriptions.recordFailure(item.id(), true, EventSubSubscriptionRepository.STATE_PENDING,
                         message, nextFailures, backoff(now, nextFailures), now);
             }
         }
@@ -200,7 +200,7 @@ public class EventSubReconciler {
             return;
         }
         int nextFailures = item.failures() + 1;
-        subscriptions.recordFailure(item.id(), EventSubSubscriptionRepository.STATE_PENDING,
+        subscriptions.recordFailure(item.id(), true, EventSubSubscriptionRepository.STATE_PENDING,
                 "Unable to reconcile existing EventSub subscription.", nextFailures, backoff(now, nextFailures), now);
     }
 
@@ -230,7 +230,7 @@ public class EventSubReconciler {
         } catch (RestClientException failure) {
             log.warn("EventSub remote subscription lookup failed for broadcasterId={}", item.broadcasterUserId(), failure);
             int nextFailures = item.failures() + 1;
-            subscriptions.recordFailure(item.id(), EventSubSubscriptionRepository.STATE_PENDING,
+            subscriptions.recordFailure(item.id(), true, EventSubSubscriptionRepository.STATE_PENDING,
                     "Twitch EventSub status check failed.", nextFailures, backoff(now, nextFailures), now);
             return RemoteSync.TRANSIENT_FAILURE;
         }

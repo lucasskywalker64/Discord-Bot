@@ -385,6 +385,12 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
     )}
     {actionError && <p role="alert" className="form-error">{actionError}</p>}
     {notice && <p role="status" className="saved">{notice}</p>}
+    <div className="form-actions">
+      <button className="secondary" type="button" disabled={busy}
+        onClick={() => setRevision(v => v + 1)}>
+        Refresh channels
+      </button>
+    </div>
 
     {settings.follows.length === 0 ? (
       <p className="muted">No Twitch channels are currently followed in this guild.</p>
@@ -560,10 +566,6 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
           <button className="primary" type="submit"
             disabled={busy || !settings.twitchEnabled || settings.channels.length === 0}>
             {busy ? "Adding…" : "Add followed channel"}
-          </button>
-          <button className="secondary" type="button" disabled={busy}
-            onClick={() => setRevision(v => v + 1)}>
-            Refresh channels
           </button>
         </div>
       </form>

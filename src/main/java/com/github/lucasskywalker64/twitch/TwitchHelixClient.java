@@ -32,6 +32,7 @@ public class TwitchHelixClient {
     private static final Logger log = LoggerFactory.getLogger(TwitchHelixClient.class);
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(5);
     private static final int MAX_SUBSCRIPTION_PAGES = 25;
+    private static final int ARCHIVE_VIDEO_PAGE_SIZE = 10;
 
     private final RestClient api;
     private final InstallationConfigurationService installation;
@@ -169,7 +170,7 @@ public class TwitchHelixClient {
         return Optional.of(new HelixGame(item.id(), item.name(), blankToNull(item.boxArtUrl())));
     }
 
-    public Optional<HelixVideo> lookupLatestArchiveVideo(String userId) {
+    public Optional<HelixVideo> lookupArchiveVideoForStream(String userId, String streamId) {
         var settings = installation.twitchEventSubSettings();
         if (!hasAppCredentials(settings)) {
             return Optional.empty();
@@ -178,7 +179,7 @@ public class TwitchHelixClient {
                 .uri(uriBuilder -> uriBuilder.path("/videos")
                         .queryParam("user_id", userId)
                         .queryParam("type", "archive")
-                        .queryParam("first", 1)
+                        .queryParam("first", ARCHIVE_VIDEO_PAGE_SIZE)
                         .build())
                 .header("Authorization", "Bearer " + token)
                 .header("Client-Id", settings.clientId())
@@ -187,20 +188,26 @@ public class TwitchHelixClient {
         if (response == null || response.data() == null || response.data().isEmpty()) {
             return Optional.empty();
         }
-        var item = response.data().getFirst();
-        if (item == null || item.id() == null || item.id().isBlank()
-                || item.url() == null || item.url().isBlank()) {
-            return Optional.empty();
+        for (var item : response.data()) {
+            if (item == null || item.id() == null || item.id().isBlank()
+                    || item.url() == null || item.url().isBlank()) {
+                continue;
+            }
+            String itemStreamId = blankToNull(item.streamId());
+            if (!streamId.equals(itemStreamId)) {
+                continue;
+            }
+            return Optional.of(new HelixVideo(
+                    item.id(),
+                    itemStreamId,
+                    item.userId() == null ? userId : item.userId(),
+                    item.title() == null ? "" : item.title(),
+                    item.url(),
+                    blankToNull(item.thumbnailUrl()),
+                    blankToNull(item.duration()),
+                    parseInstant(item.createdAt())));
         }
-        return Optional.of(new HelixVideo(
-                item.id(),
-                blankToNull(item.streamId()),
-                item.userId() == null ? userId : item.userId(),
-                item.title() == null ? "" : item.title(),
-                item.url(),
-                blankToNull(item.thumbnailUrl()),
-                blankToNull(item.duration()),
-                parseInstant(item.createdAt())));
+        return Optional.empty();
     }
 
     /**
@@ -248,6 +255,10 @@ public class TwitchHelixClient {
             if (cursor == null) {
                 break;
             }
+        }
+        if (cursor != null) {
+            throw new RestClientException("Twitch EventSub subscription listing exceeded "
+                    + MAX_SUBSCRIPTION_PAGES + " pages.");
         }
         return List.copyOf(collected);
     }

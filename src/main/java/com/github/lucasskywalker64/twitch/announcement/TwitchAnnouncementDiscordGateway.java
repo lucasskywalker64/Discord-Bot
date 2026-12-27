@@ -53,6 +53,7 @@ public interface TwitchAnnouncementDiscordGateway {
         record Found(String messageId) implements ReconcileResult {}
         record NotFound() implements ReconcileResult {}
         record HistoryUnreadable() implements ReconcileResult {}
+        record Inconclusive(String reason) implements ReconcileResult {}
         record TransientFailure(String reason) implements ReconcileResult {}
         record BotAbsent() implements ReconcileResult {}
     }
