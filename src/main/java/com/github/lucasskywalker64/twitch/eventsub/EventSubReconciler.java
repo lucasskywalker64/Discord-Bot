@@ -24,6 +24,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class EventSubReconciler {
 
     private static final Logger log = LoggerFactory.getLogger(EventSubReconciler.class);
+    private static final long MAX_BACKOFF_SECONDS = 300L;
+    private static final long MAX_REJECTED_BACKOFF_SECONDS = 900L;
 
     private final EventSubSubscriptionRepository subscriptions;
     private final InstallationConfigurationService installation;
@@ -151,8 +153,12 @@ public class EventSubReconciler {
         switch (created) {
             case SubscriptionCreateResult.Created(var remote) -> {
                 boolean enabled = "enabled".equalsIgnoreCase(remote.status());
-                subscriptions.recordCreated(item.id(), remote.id(), settings.clientId(),
+                boolean recorded = subscriptions.recordCreated(item.id(), remote.id(), settings.clientId(),
                         settings.webhookUrl(), enabled, clock.instant());
+                if (!recorded) {
+                    // Desired state became false concurrently while POST was in flight; clean up immediately.
+                    helix.deleteEventSubSubscription(settings, remote.id());
+                }
             }
             case SubscriptionCreateResult.AlreadyExists _ -> reconcileConflict(settings, secret, item, now);
             case SubscriptionCreateResult.Rejected(_, var message) -> {
@@ -169,41 +175,40 @@ public class EventSubReconciler {
     }
 
     private boolean syncExistingRemote(TwitchEventSubSettings settings, SubscriptionRecord item, Instant now) {
-        try {
-            List<RemoteEventSubSubscription> remotes = helix.listEventSubSubscriptions(
-                    settings, item.subscriptionType(), item.broadcasterUserId());
-            for (var remote : remotes) {
-                if (!matchesCondition(item, remote)) {
-                    continue;
-                }
-                if (Objects.equals(remote.callbackUrl(), settings.webhookUrl())
-                        && "enabled".equalsIgnoreCase(remote.status())) {
-                    subscriptions.recordCreated(item.id(), remote.id(), settings.clientId(),
-                            settings.webhookUrl(), true, now);
-                    return true;
-                }
-                if (Objects.equals(remote.callbackUrl(), settings.webhookUrl())
-                        && "webhook_callback_verification_pending".equalsIgnoreCase(remote.status())) {
-                    subscriptions.recordCreated(item.id(), remote.id(), settings.clientId(),
-                            settings.webhookUrl(), false, now);
-                    return true;
-                }
-                helix.deleteEventSubSubscription(settings, remote.id());
+        return switch (adoptOrPruneRemote(settings, item, now)) {
+            case RemoteSync.ADOPTED, RemoteSync.TRANSIENT_FAILURE -> true;
+            case RemoteSync.NONE_MATCHED -> {
+                subscriptions.clearRemoteSubscription(item.id(), now);
+                yield false;
             }
-            subscriptions.clearRemoteSubscription(item.id(), now);
-            return false;
-        } catch (RestClientException _) {
-            int nextFailures = item.failures() + 1;
-            subscriptions.recordFailure(item.id(), EventSubSubscriptionRepository.STATE_PENDING,
-                    "Twitch EventSub status check failed.", nextFailures, backoff(now, nextFailures), now);
-            return true;
-        }
+        };
     }
 
     private void reconcileConflict(TwitchEventSubSettings settings, String secret, SubscriptionRecord item, Instant now) {
+        if (adoptOrPruneRemote(settings, item, now) != RemoteSync.NONE_MATCHED) {
+            return;
+        }
+        var recreated = helix.createEventSubSubscription(
+                settings, item.subscriptionType(), item.subscriptionVersion(),
+                item.condition(), settings.webhookUrl(), secret);
+        if (recreated instanceof SubscriptionCreateResult.Created(var remote)) {
+            boolean recorded = subscriptions.recordCreated(item.id(), remote.id(), settings.clientId(),
+                    settings.webhookUrl(), "enabled".equalsIgnoreCase(remote.status()), clock.instant());
+            if (!recorded) {
+                helix.deleteEventSubSubscription(settings, remote.id());
+            }
+            return;
+        }
+        int nextFailures = item.failures() + 1;
+        subscriptions.recordFailure(item.id(), EventSubSubscriptionRepository.STATE_PENDING,
+                "Unable to reconcile existing EventSub subscription.", nextFailures, backoff(now, nextFailures), now);
+    }
+
+    private RemoteSync adoptOrPruneRemote(TwitchEventSubSettings settings, SubscriptionRecord item, Instant now) {
         try {
+            // Query by user_id only (Twitch Helix rejects combining type and user_id) and filter type locally.
             List<RemoteEventSubSubscription> remotes = helix.listEventSubSubscriptions(
-                    settings, item.subscriptionType(), item.broadcasterUserId());
+                    settings, null, item.broadcasterUserId());
             for (var remote : remotes) {
                 if (!matchesCondition(item, remote)) {
                     continue;
@@ -212,29 +217,26 @@ public class EventSubReconciler {
                         && ("enabled".equalsIgnoreCase(remote.status())
                         || "webhook_callback_verification_pending".equalsIgnoreCase(remote.status()))) {
                     boolean enabled = "enabled".equalsIgnoreCase(remote.status());
-                    subscriptions.recordCreated(item.id(), remote.id(), settings.clientId(),
+                    boolean recorded = subscriptions.recordCreated(item.id(), remote.id(), settings.clientId(),
                             settings.webhookUrl(), enabled, now);
-                    return;
+                    if (!recorded) {
+                        helix.deleteEventSubSubscription(settings, remote.id());
+                    }
+                    return RemoteSync.ADOPTED;
                 }
                 helix.deleteEventSubSubscription(settings, remote.id());
             }
-            var recreated = helix.createEventSubSubscription(
-                    settings, item.subscriptionType(), item.subscriptionVersion(),
-                    item.condition(), settings.webhookUrl(), secret);
-            if (recreated instanceof SubscriptionCreateResult.Created(var remote)) {
-                subscriptions.recordCreated(item.id(), remote.id(), settings.clientId(),
-                        settings.webhookUrl(), "enabled".equalsIgnoreCase(remote.status()), clock.instant());
-                return;
-            }
+            return RemoteSync.NONE_MATCHED;
+        } catch (RestClientException failure) {
+            log.warn("EventSub remote subscription lookup failed for broadcasterId={}", item.broadcasterUserId(), failure);
             int nextFailures = item.failures() + 1;
             subscriptions.recordFailure(item.id(), EventSubSubscriptionRepository.STATE_PENDING,
-                    "Unable to reconcile existing EventSub subscription.", nextFailures, backoff(now, nextFailures), now);
-        } catch (RestClientException _) {
-            int nextFailures = item.failures() + 1;
-            subscriptions.recordFailure(item.id(), EventSubSubscriptionRepository.STATE_PENDING,
-                    "Unable to inspect existing EventSub subscriptions.", nextFailures, backoff(now, nextFailures), now);
+                    "Twitch EventSub status check failed.", nextFailures, backoff(now, nextFailures), now);
+            return RemoteSync.TRANSIENT_FAILURE;
         }
     }
+
+    private enum RemoteSync { ADOPTED, NONE_MATCHED, TRANSIENT_FAILURE }
 
     private static boolean matchesCondition(SubscriptionRecord local, RemoteEventSubSubscription remote) {
         return local.subscriptionType().equals(remote.type())
@@ -250,12 +252,12 @@ public class EventSubReconciler {
     }
 
     private static Instant backoff(Instant now, int failures) {
-        long seconds = Math.min(300L, 2L << Math.min(failures, 8));
+        long seconds = Math.min(MAX_BACKOFF_SECONDS, 2L << Math.min(failures, 8));
         return now.plusSeconds(seconds);
     }
 
     private static Instant rejectedBackoff(Instant now, int failures) {
-        long seconds = Math.min(900L, 30L << Math.min(failures, 5));
+        long seconds = Math.min(MAX_REJECTED_BACKOFF_SECONDS, 30L << Math.min(failures, 5));
         return now.plusSeconds(seconds);
     }
 }

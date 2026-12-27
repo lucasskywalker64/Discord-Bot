@@ -256,6 +256,18 @@ class TwitchFollowedChannelsHttpTest {
             assertEquals(403, expired.statusCode());
 
             // Valid raw-byte HMAC callback verification returns exact challenge and marks both subscriptions ENABLED.
+            String mismatchedCbBody = """
+                    {"challenge":"wrong-url","subscription":{"id":"sub-1","type":"stream.online","version":"1","condition":{"broadcaster_user_id":"9001"},"transport":{"method":"webhook","callback":"https://old.example.com/api/webhooks/twitch"}}}
+                    """;
+            assertEquals(403, postWebhook(ownerA.port, "msg-ver-mismatch", clock.instant(), "webhook_callback_verification",
+                    mismatchedCbBody.getBytes(StandardCharsets.UTF_8), secret).statusCode());
+
+            String undesiredCbBody = """
+                    {"challenge":"undesired","subscription":{"id":"sub-999","type":"stream.online","version":"1","condition":{"broadcaster_user_id":"999999"}}}
+                    """;
+            assertEquals(403, postWebhook(ownerA.port, "msg-ver-undesired", clock.instant(), "webhook_callback_verification",
+                    undesiredCbBody.getBytes(StandardCharsets.UTF_8), secret).statusCode());
+
             var verifyOnline = postWebhook(ownerA.port, "msg-ver-1", clock.instant(), "webhook_callback_verification",
                     verifyBody.getBytes(StandardCharsets.UTF_8), secret);
             assertEquals(200, verifyOnline.statusCode());
@@ -587,6 +599,47 @@ class TwitchFollowedChannelsHttpTest {
                     .filter(r -> "stream-stale".equals(r.streamId())).findFirst().orElseThrow();
             assertEquals(TwitchStreamAnnouncementRepository.STATE_EXPIRED, staleRec.state());
             assertEquals(1, announcementGateway.liveSendsForGuild(GUILD_A).size());
+
+            // Crash mid-send (send_attempt_started_at recorded, send_ambiguous = false) reconciles via history on restart!
+            Instant crashStart = clock.instant();
+            assertEquals(204, sendStreamOnline(port2, secret, "msg-crash-1", "stream-crash", "9001", "alpha_tv", "AlphaTV", "live", crashStart).statusCode());
+            var jdbc = app2.getBean(JdbcTemplate.class);
+            jdbc.update("""
+                    UPDATE twitch_stream_announcement
+                    SET stream_title = 'Boss Rush', send_attempt_started_at = ?, lease_until = NULL
+                    WHERE guild_id = ? AND stream_id = 'stream-crash'
+                    """, java.sql.Timestamp.from(crashStart), GUILD_A);
+            announcementGateway.reconcileResults.put(GUILD_A,
+                    new TwitchAnnouncementDiscordGateway.ReconcileResult.Found("crash-recovered-msg"));
+            worker2.processOnce();
+            var crashRec = repo2.findByGuild(GUILD_A).stream()
+                    .filter(r -> "stream-crash".equals(r.streamId())).findFirst().orElseThrow();
+            assertEquals(TwitchStreamAnnouncementRepository.STATE_LIVE, crashRec.state());
+            assertEquals("crash-recovered-msg", crashRec.discordMessageId());
+            assertEquals(1, announcementGateway.liveSendsForGuild(GUILD_A).size());
+
+            // Helix go-live stream metadata lag -> retries 3 times then falls back to EventSub channel details!
+            providers.twitchStreamsByUserId.remove("9002");
+            Instant lagStart = clock.instant();
+            assertEquals(204, sendStreamOnline(port2, secret, "msg-lag-1", "stream-lag", "9002", "beta_tv", "BetaTV", "live", lagStart).statusCode());
+            for (int attempt = 0; attempt < 3; attempt++) {
+                worker2.processOnce();
+                clock.advance(Duration.ofSeconds(20));
+            }
+            assertEquals(2, announcementGateway.liveSendsForGuild(GUILD_A).size());
+            assertEquals("BetaTV is live on Twitch!",
+                    announcementGateway.liveSendsForGuild(GUILD_A).getLast().payload().streamTitle());
+
+            // Runtime publicUrl change triggers EventSub reconciler to replace old-URL subscriptions with new-URL ones!
+            var reconciler2 = app2.getBean(EventSubReconciler.class);
+            var admin2 = new Browser(adminPort(webServer(app2)));
+            admin2.signInAdmin();
+            String newPublicUrl = "https://bot-rotated.example.com";
+            assertEquals(200, admin2.postJson("/admin/api/configuration/deployment",
+                    "{\"publicUrl\":\"" + newPublicUrl + "\"}").statusCode());
+            reconciler2.reconcileNow();
+            assertTrue(providers.remoteEventSubSubscriptions.values().stream()
+                    .anyMatch(s -> s.contains(newPublicUrl + "/api/webhooks/twitch")));
         }
     }
 
@@ -668,13 +721,9 @@ class TwitchFollowedChannelsHttpTest {
             generic.registerBean("testAnnouncementGateway", TwitchAnnouncementDiscordGateway.class,
                     () -> announcementGateway, bean -> bean.setPrimary(true));
             providers.register(generic);
-            // Prevent scheduled workers from racing with deterministic test assertions.
-            generic.registerBean("testTaskScheduler", ThreadPoolTaskScheduler.class, () -> {
-                var scheduler = new ThreadPoolTaskScheduler();
-                scheduler.setPoolSize(1);
-                scheduler.setDaemon(true);
-                return scheduler;
-            }, bean -> bean.setPrimary(true));
+            // Prevent @Scheduled background ticks from racing with deterministic test assertions.
+            generic.registerBean("testTaskScheduler", ThreadPoolTaskScheduler.class, NoOpTaskScheduler::new,
+                    bean -> bean.setPrimary(true));
         });
         return application.run(
                 "--server.port=0",
@@ -708,6 +757,16 @@ class TwitchFollowedChannelsHttpTest {
                     "clientId": "twitch-client",
                     "clientSecret": {"action": "REPLACE", "value": "twitch-secret"}
                   }
+                }
+                """).statusCode());
+        assertEquals(200, admin.postJson("/admin/api/setup/storage", """
+                {
+                  "enabled": false,
+                  "endpoint": "",
+                  "bucket": "",
+                  "region": "auto",
+                  "accessKey": {"action": "KEEP"},
+                  "secretKey": {"action": "KEEP"}
                 }
                 """).statusCode());
     }
@@ -974,6 +1033,12 @@ class TwitchFollowedChannelsHttpTest {
             assertEquals(204, resp.statusCode());
         }
 
+        void signInAdmin() throws Exception {
+            String csrf = adminCsrf();
+            var resp = postFormWithCsrf("/admin/api/login", Map.of("username", "admin", "password", PASSWORD), csrf);
+            assertEquals(204, resp.statusCode());
+        }
+
         void signInAs(String discordId) throws Exception {
             String csrf = dashboardCsrf();
             var signIn = postFormWithCsrf("/dashboard/api/sign-in", Map.of(), csrf);
@@ -1054,5 +1119,38 @@ class TwitchFollowedChannelsHttpTest {
         }
 
         @Override public void close() {}
+    }
+
+    private static final class NoOpTaskScheduler extends ThreadPoolTaskScheduler {
+        private static final java.util.concurrent.ScheduledFuture<?> NOOP_FUTURE =
+                new java.util.concurrent.ScheduledFuture<>() {
+                    @Override public long getDelay(java.util.concurrent.TimeUnit unit) { return Long.MAX_VALUE; }
+                    @Override public int compareTo(java.util.concurrent.Delayed other) { return 0; }
+                    @Override public boolean cancel(boolean mayInterruptIfRunning) { return false; }
+                    @Override public boolean isCancelled() { return false; }
+                    @Override public boolean isDone() { return false; }
+                    @Override public Object get() { return null; }
+                    @Override public Object get(long timeout, java.util.concurrent.TimeUnit unit) { return null; }
+                };
+
+        @Override
+        public java.util.concurrent.ScheduledFuture<?> scheduleWithFixedDelay(Runnable task, Duration delay) {
+            return NOOP_FUTURE;
+        }
+
+        @Override
+        public java.util.concurrent.ScheduledFuture<?> scheduleWithFixedDelay(Runnable task, Instant startTime, Duration delay) {
+            return NOOP_FUTURE;
+        }
+
+        @Override
+        public java.util.concurrent.ScheduledFuture<?> scheduleAtFixedRate(Runnable task, Duration period) {
+            return NOOP_FUTURE;
+        }
+
+        @Override
+        public java.util.concurrent.ScheduledFuture<?> scheduleAtFixedRate(Runnable task, Instant startTime, Duration period) {
+            return NOOP_FUTURE;
+        }
     }
 }

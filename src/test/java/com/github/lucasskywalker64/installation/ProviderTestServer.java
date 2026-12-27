@@ -516,7 +516,18 @@ public final class ProviderTestServer implements AutoCloseable {
             }
             switch (received.method()) {
                 case "GET" -> {
-                    String data = String.join(",", remoteEventSubSubscriptions.values());
+                    String query = received.query() == null ? "" : received.query();
+                    String type = formField(query, "type");
+                    String userId = formField(query, "user_id");
+                    if (!type.isEmpty() && !userId.isEmpty()) {
+                        send(request, "{\"status\":400,\"message\":\"cannot combine type and user_id filters\"}", 400);
+                        return;
+                    }
+                    String data = remoteEventSubSubscriptions.values().stream()
+                            .filter(s -> type.isEmpty() || s.contains("\"type\":\"" + type + "\""))
+                            .filter(s -> userId.isEmpty() || s.contains("\"broadcaster_user_id\":\"" + userId + "\""))
+                            .reduce((a, b) -> a + "," + b)
+                            .orElse("");
                     send(request, "{\"data\":[" + data + "],\"pagination\":{}}", 200);
                 }
                 case "POST" -> {

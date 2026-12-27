@@ -33,6 +33,9 @@ public class TwitchAnnouncementWorker {
     private static final int MAX_THUMBNAIL_RETRIES = 3;
     private static final int MAX_VOD_TRANSIENT_FAILURES = 6;
     private static final int MAX_SEND_TRANSIENT_FAILURES = 8;
+    private static final Duration AMBIGUOUS_RECONCILE_DELAY = Duration.ofSeconds(5);
+    private static final Duration MIN_VOD_RECHECK_DELAY = Duration.ofSeconds(30);
+    private static final long MAX_BACKOFF_SECONDS = 300L;
 
     private final TwitchStreamAnnouncementRepository repository;
     private final TwitchHelixClient helix;
@@ -98,7 +101,8 @@ public class TwitchAnnouncementWorker {
             return;
         }
 
-        if (record.sendAmbiguous()) {
+        // Reconcile both explicit ambiguous send failures AND interrupted sends after a crash/lease expiry.
+        if (record.sendAmbiguous() || record.sendAttemptStartedAt() != null) {
             Instant since = record.sendAttemptStartedAt() != null ? record.sendAttemptStartedAt() : record.streamStartedAt();
             String watchUrl = JdaTwitchAnnouncementGateway.watchStreamUrl(record.broadcasterLogin());
             String expectedTitle = effectiveLiveTitle(record);
@@ -115,11 +119,11 @@ public class TwitchAnnouncementWorker {
                 }
                 case ReconcileResult.NotFound _ -> repository.clearAmbiguousAndProceed(record.id(), clock.instant());
                 case ReconcileResult.BotAbsent _ -> {
-                    retryPendingSend(record, "Discord gateway is not connected to guild.");
+                    retryAmbiguousReconcile(record, "Discord gateway is not connected to guild.");
                     return;
                 }
                 case ReconcileResult.TransientFailure(var reason) -> {
-                    retryPendingSend(record, reason);
+                    retryAmbiguousReconcile(record, reason);
                     return;
                 }
             }
@@ -144,7 +148,7 @@ public class TwitchAnnouncementWorker {
         switch (discord.sendLiveAnnouncement(enriched.guildId(), enriched.channelId(), payload)) {
             case SendResult.Sent(var messageId) -> repository.markLiveSent(enriched.id(), messageId, clock.instant());
             case SendResult.AmbiguousFailure(var reason) ->
-                    repository.markSendAmbiguous(enriched.id(), reason, clock.instant().plusSeconds(5), clock.instant());
+                    repository.markSendAmbiguous(enriched.id(), reason, clock.instant().plus(AMBIGUOUS_RECONCILE_DELAY), clock.instant());
             case SendResult.TransientFailure(var reason) -> retryPendingSend(enriched, reason);
             case SendResult.BotAbsent _ -> {
                 if (configuredGuilds.missing(enriched.guildId())) {
@@ -178,8 +182,8 @@ public class TwitchAnnouncementWorker {
                             }
                             boxArtUrl = gameOpt.get().boxArtUrl();
                         }
-                    } catch (RestClientException _) {
-                        // Continue with stream metadata even if game box art fails.
+                    } catch (RestClientException failure) {
+                        log.warn("Twitch game lookup failed gameId={}", stream.gameId(), failure);
                     }
                 }
                 String title = stream.title().isBlank() ? fallbackTitle(record.broadcasterName()) : stream.title();
@@ -187,8 +191,8 @@ public class TwitchAnnouncementWorker {
                         stream.thumbnailUrl(), record.enrichmentAttempts() + 1, now);
                 return withEnrichment(record, title, gameName, boxArtUrl, profileUrl, stream.thumbnailUrl());
             }
-        } catch (RestClientException _) {
-            // Fall through to bounded enrichment retry / fallback.
+        } catch (RestClientException failure) {
+            log.warn("Twitch stream lookup failed broadcasterId={}", record.twitchUserId(), failure);
         }
 
         int nextAttempt = record.enrichmentAttempts() + 1;
@@ -255,7 +259,8 @@ public class TwitchAnnouncementWorker {
             matchedVod = latestOpt
                     .filter(vod -> record.streamId().equals(vod.streamId()))
                     .orElse(null);
-        } catch (RestClientException _) {
+        } catch (RestClientException failure) {
+            log.warn("Twitch VOD lookup failed broadcasterId={}", record.twitchUserId(), failure);
             retryVodTransient(record, "Twitch VOD lookup failed temporarily.");
             return;
         }
@@ -270,7 +275,7 @@ public class TwitchAnnouncementWorker {
             Instant base = record.offlineAt() != null ? record.offlineAt() : now;
             Instant nextAt = base.plus(TwitchNotificationConstants.VOD_RECHECK_OFFSETS.get(completedAttempts));
             if (!nextAt.isAfter(now)) {
-                nextAt = now.plusSeconds(30);
+                nextAt = now.plus(MIN_VOD_RECHECK_DELAY);
             }
             repository.scheduleNextVodCheck(record.id(), completedAttempts, nextAt,
                     "Matching archive VOD not yet available.", now);
@@ -316,6 +321,18 @@ public class TwitchAnnouncementWorker {
         }
     }
 
+    private void retryAmbiguousReconcile(AnnouncementRecord record, String reason) {
+        Instant now = clock.instant();
+        int nextFailures = record.failures() + 1;
+        Instant nextRetry = backoff(now, nextFailures);
+        if (nextFailures >= MAX_SEND_TRANSIENT_FAILURES
+                || nextRetry.isAfter(record.streamStartedAt().plus(TwitchNotificationConstants.STALE_LIVE_WINDOW))) {
+            repository.markTerminal(record.id(), TwitchStreamAnnouncementRepository.STATE_UNVERIFIED, reason, now);
+            return;
+        }
+        repository.markSendAmbiguous(record.id(), reason, nextRetry, now);
+    }
+
     private void retryPendingSend(AnnouncementRecord record, String reason) {
         Instant now = clock.instant();
         int nextFailures = record.failures() + 1;
@@ -343,7 +360,8 @@ public class TwitchAnnouncementWorker {
             return helix.lookupUserById(twitchUserId)
                     .map(TwitchHelixClient.TwitchUser::profileImageUrl)
                     .orElse(null);
-        } catch (RestClientException _) {
+        } catch (RestClientException failure) {
+            log.warn("Twitch profile image lookup failed broadcasterId={}", twitchUserId, failure);
             return null;
         }
     }
@@ -397,7 +415,7 @@ public class TwitchAnnouncementWorker {
     }
 
     private static Instant backoff(Instant now, int failures) {
-        long seconds = Math.min(300L, 2L << Math.min(failures, 8));
+        long seconds = Math.min(MAX_BACKOFF_SECONDS, 2L << Math.min(failures, 8));
         return now.plusSeconds(seconds);
     }
 }

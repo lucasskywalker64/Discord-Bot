@@ -32,6 +32,9 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
     private static final String TWITCH_BASE_URL = "https://twitch.tv/";
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final int HISTORY_SCAN_LIMIT = 20;
+    private static final int RECONCILE_SKEW_SECONDS = 5;
+    static final int MAX_EMBED_TITLE_LENGTH = 256;
+    private static final int MAX_EMBED_FIELD_LENGTH = 1024;
 
     private final DiscordLifecycle discord;
 
@@ -101,7 +104,7 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
         }
         try {
             String selfId = guild.getJDA().getSelfUser().getId();
-            Instant cutoff = since.minusSeconds(5);
+            Instant cutoff = since.minusSeconds(RECONCILE_SKEW_SECONDS);
             List<Message> recent = channel.getHistory().retrievePast(HISTORY_SCAN_LIMIT).complete();
             for (Message message : recent) {
                 if (!selfId.equals(message.getAuthor().getId())) {
@@ -126,7 +129,8 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
                 return new ReconcileResult.NotFound();
             }
             return new ReconcileResult.TransientFailure("Discord history lookup failed.");
-        } catch (RuntimeException _) {
+        } catch (RuntimeException failure) {
+            log.warn("Discord history lookup failed guildId={} channelId={}", guildId, channelId, failure);
             return new ReconcileResult.TransientFailure("Discord history lookup failed.");
         }
     }
@@ -149,7 +153,9 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
             return new EditResult.PermanentFailure("Missing Discord permission: " + failure.getPermission().getName());
         } catch (ErrorResponseException failure) {
             return classifyEditError(failure);
-        } catch (RuntimeException _) {
+        } catch (RuntimeException failure) {
+            log.warn("Discord thumbnail refresh failed guildId={} channelId={} messageId={}",
+                    guildId, channelId, messageId, failure);
             return new EditResult.TransientFailure("Discord thumbnail refresh failed.");
         }
     }
@@ -176,7 +182,9 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
             return new EditResult.PermanentFailure("Missing Discord permission: " + failure.getPermission().getName());
         } catch (ErrorResponseException failure) {
             return classifyEditError(failure);
-        } catch (RuntimeException _) {
+        } catch (RuntimeException failure) {
+            log.warn("Discord offline VOD edit failed guildId={} channelId={} messageId={}",
+                    guildId, channelId, messageId, failure);
             return new EditResult.TransientFailure("Discord offline VOD edit failed.");
         }
     }
@@ -205,25 +213,20 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
         if (!hasWatchButton) {
             return false;
         }
-        return message.getEmbeds().stream().anyMatch(embed -> {
-            if (embed.getTitle() != null && embed.getTitle().equals(expectedTitle)) {
-                return true;
-            }
-            return embed.getAuthor() != null
-                    && embed.getAuthor().getUrl() != null
-                    && embed.getAuthor().getUrl().equalsIgnoreCase(watchStreamUrl);
-        });
+        String normalizedExpectedTitle = truncate(expectedTitle, MAX_EMBED_TITLE_LENGTH);
+        return message.getEmbeds().stream().anyMatch(embed ->
+                embed.getTitle() != null && embed.getTitle().equals(normalizedExpectedTitle));
     }
 
     private static MessageEmbed buildLiveEmbed(String footerName, LivePayload payload) {
         String watchUrl = watchStreamUrl(payload.broadcasterLogin());
         EmbedBuilder builder = new EmbedBuilder()
                 .setAuthor(payload.broadcasterName(), watchUrl, payload.profileImageUrl())
-                .setTitle(truncate(payload.streamTitle(), 256))
+                .setTitle(truncate(payload.streamTitle(), MAX_EMBED_TITLE_LENGTH))
                 .setFooter(footerName)
                 .setTimestamp(payload.timestamp());
         if (payload.gameName() != null && !payload.gameName().isBlank()) {
-            builder.addField("Game", truncate(payload.gameName(), 1024), false);
+            builder.addField("Game", truncate(payload.gameName(), MAX_EMBED_FIELD_LENGTH), false);
         }
         if (payload.streamThumbnailUrl() != null && !payload.streamThumbnailUrl().isBlank()) {
             builder.setImage(withCacheBuster(payload.streamThumbnailUrl()));
@@ -238,14 +241,14 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
         String watchUrl = watchStreamUrl(payload.broadcasterLogin());
         EmbedBuilder builder = new EmbedBuilder()
                 .setAuthor(payload.broadcasterName(), watchUrl, payload.profileImageUrl())
-                .setTitle(truncate(payload.vodTitle(), 256))
+                .setTitle(truncate(payload.vodTitle(), MAX_EMBED_TITLE_LENGTH))
                 .setFooter("Last online")
                 .setTimestamp(payload.offlineAt());
         if (payload.gameName() != null && !payload.gameName().isBlank()) {
-            builder.addField("Game", truncate(payload.gameName(), 1024), true);
+            builder.addField("Game", truncate(payload.gameName(), MAX_EMBED_FIELD_LENGTH), true);
         }
         if (payload.duration() != null && !payload.duration().isBlank()) {
-            builder.addField("Duration", truncate(payload.duration(), 1024), true);
+            builder.addField("Duration", truncate(payload.duration(), MAX_EMBED_FIELD_LENGTH), true);
         }
         if (payload.vodThumbnailUrl() != null && !payload.vodThumbnailUrl().isBlank()) {
             builder.setImage(withCacheBuster(payload.vodThumbnailUrl()));

@@ -108,19 +108,27 @@ public class EventSubWebhookController {
 
     private ResponseEntity<String> handleVerification(JsonNode payload,
                                                       @Nullable String clientId,
-                                                      @Nullable String callbackUrl) {
+                                                      @Nullable String expectedCallbackUrl) {
         String challenge = textOrNull(payload.path("challenge"));
         if (challenge == null) {
             return ResponseEntity.badRequest().build();
         }
         var sub = parseSubscription(payload.path("subscription"));
-        if (sub != null) {
-            try {
-                transactions.executeWithoutResult(_ -> subscriptions.markVerified(
-                        sub.id(), sub.type(), sub.condition(), clientId, callbackUrl, clock.instant()));
-            } catch (RuntimeException failure) {
-                log.warn("Could not persist EventSub verification status for subscription {}", sub.id(), failure);
-            }
+        if (sub == null) {
+            return ResponseEntity.badRequest().build();
+        }
+        String payloadCallback = textOrNull(payload.path("subscription").path("transport").path("callback"));
+        if (payloadCallback != null && expectedCallbackUrl != null && !payloadCallback.equals(expectedCallbackUrl)) {
+            log.warn("Rejecting EventSub callback verification for mismatched callback url subscriptionId={}", sub.id());
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        String recordedCallback = payloadCallback != null ? payloadCallback : expectedCallbackUrl;
+        Boolean verifiedDesired = transactions.execute(_ -> subscriptions.markVerified(
+                sub.id(), sub.type(), sub.condition(), clientId, recordedCallback, clock.instant()));
+        if (!Boolean.TRUE.equals(verifiedDesired)) {
+            log.info("Rejecting EventSub callback verification for undesired subscription id={} type={}",
+                    sub.id(), sub.type());
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
         return ResponseEntity.ok()
                 .contentType(new MediaType(MediaType.TEXT_PLAIN, StandardCharsets.UTF_8))

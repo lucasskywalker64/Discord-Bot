@@ -326,6 +326,7 @@ public class TwitchStreamAnnouncementRepository {
                 SET failures = ?,
                     last_error = ?,
                     retry_at = ?,
+                    send_attempt_started_at = NULL,
                     lease_until = NULL,
                     updated_at = ?
                 WHERE id = ? AND state = 'PENDING_SEND'

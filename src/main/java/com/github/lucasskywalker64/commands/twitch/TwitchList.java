@@ -21,7 +21,9 @@ import java.util.concurrent.Executor;
 
 public class TwitchList implements SubcommandModule {
 
-    private static final int MAX_FIELD_VALUE = 1024;
+    // 25 fields * (~48 char name + 180 char value) + title stays strictly under Discord's 6000-char embed limit.
+    private static final int MAX_FIELD_VALUE = 180;
+    private static final int MAX_PREVIEW_LENGTH = 80;
 
     private final TwitchNotificationHandler handler;
     private final Executor executor;
@@ -62,7 +64,7 @@ public class TwitchList implements SubcommandModule {
                 }));
     }
 
-    private static MessageEmbed buildEmbed(SettingsView view) {
+    static MessageEmbed buildEmbed(SettingsView view) {
         var embed = new EmbedBuilder().setTitle("Followed Twitch channels (" + view.follows().size() + ")");
         for (FollowedChannelView follow : view.follows()) {
             String channelDisplay = follow.channelMissing()
@@ -91,6 +93,7 @@ public class TwitchList implements SubcommandModule {
 
     private static String previewMessage(String message) {
         String singleLine = message.replace("\n", "\\n");
-        return singleLine.length() <= 180 ? singleLine : singleLine.substring(0, 177) + "...";
+        return singleLine.length() <= MAX_PREVIEW_LENGTH
+                ? singleLine : singleLine.substring(0, MAX_PREVIEW_LENGTH - 3) + "...";
     }
 }

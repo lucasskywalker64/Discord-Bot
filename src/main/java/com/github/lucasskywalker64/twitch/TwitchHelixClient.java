@@ -4,6 +4,8 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService.TwitchEventSubSettings;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
@@ -27,6 +29,7 @@ import java.util.function.Function;
 @Component
 public class TwitchHelixClient {
 
+    private static final Logger log = LoggerFactory.getLogger(TwitchHelixClient.class);
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(5);
     private static final int MAX_SUBSCRIPTION_PAGES = 25;
 
@@ -77,7 +80,8 @@ public class TwitchHelixClient {
             }
             return new UserLookupResult.Unavailable("Twitch rejected the channel lookup (HTTP "
                     + error.getStatusCode().value() + ").");
-        } catch (RestClientException _) {
+        } catch (RestClientException failure) {
+            log.warn("Twitch user lookup failed for login={}", normalized, failure);
             return new UserLookupResult.Unavailable("Twitch is temporarily unavailable.");
         }
     }
@@ -199,9 +203,16 @@ public class TwitchHelixClient {
                 parseInstant(item.createdAt())));
     }
 
+    /**
+     * Lists EventSub subscriptions. Twitch Helix allows at most one filter query parameter
+     * ({@code type} or {@code user_id}); callers must not pass both non-null.
+     */
     public List<RemoteEventSubSubscription> listEventSubSubscriptions(TwitchEventSubSettings settings,
                                                                       @Nullable String type,
                                                                       @Nullable String userId) {
+        if (type != null && !type.isBlank() && userId != null && !userId.isBlank()) {
+            throw new IllegalArgumentException("Twitch Helix rejects combining type and user_id filters.");
+        }
         var collected = new ArrayList<RemoteEventSubSubscription>();
         String cursor = null;
         for (int page = 0; page < MAX_SUBSCRIPTION_PAGES; page++) {
@@ -281,7 +292,8 @@ public class TwitchHelixClient {
                 return new SubscriptionCreateResult.Rejected(status, extractErrorMessage(error));
             }
             return new SubscriptionCreateResult.TransientFailure(extractErrorMessage(error));
-        } catch (RestClientException _) {
+        } catch (RestClientException failure) {
+            log.warn("Twitch EventSub create request failed type={}", type, failure);
             return new SubscriptionCreateResult.TransientFailure("Twitch EventSub request failed.");
         }
     }
@@ -306,7 +318,8 @@ public class TwitchHelixClient {
             }
             return new SubscriptionDeleteResult.TransientFailure("Twitch EventSub delete failed (HTTP "
                     + error.getStatusCode().value() + ").");
-        } catch (RestClientException _) {
+        } catch (RestClientException failure) {
+            log.warn("Twitch EventSub delete request failed id={}", subscriptionId, failure);
             return new SubscriptionDeleteResult.TransientFailure("Twitch EventSub delete failed.");
         }
     }

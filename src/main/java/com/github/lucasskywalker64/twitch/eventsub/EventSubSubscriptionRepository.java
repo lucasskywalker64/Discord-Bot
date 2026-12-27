@@ -27,6 +27,8 @@ public class EventSubSubscriptionRepository {
     public static final String STATE_DELETING = "DELETING";
 
     private static final TypeReference<Map<String, String>> STRING_MAP = new TypeReference<>() {};
+    private static final int DUE_WORK_LIMIT = 100;
+    private static final Duration VERIFICATION_TIMEOUT = Duration.ofSeconds(30);
 
     private final JdbcTemplate db;
     private final JsonMapper json;
@@ -104,14 +106,14 @@ public class EventSubSubscriptionRepository {
                 """, Timestamp.from(now), subscriptionType, key);
     }
 
-    public void markVerified(String remoteSubscriptionId,
-                             String subscriptionType,
-                             Map<String, String> condition,
-                             @Nullable String clientId,
-                             @Nullable String callbackUrl,
-                             Instant now) {
+    public boolean markVerified(String remoteSubscriptionId,
+                                String subscriptionType,
+                                Map<String, String> condition,
+                                @Nullable String clientId,
+                                @Nullable String callbackUrl,
+                                Instant now) {
         String key = conditionKey(condition);
-        db.update("""
+        int updated = db.update("""
                 UPDATE twitch_eventsub_subscription
                 SET state = 'ENABLED',
                     remote_subscription_id = ?,
@@ -126,6 +128,7 @@ public class EventSubSubscriptionRepository {
                        OR (subscription_type = ? AND condition_key = ?))
                 """, remoteSubscriptionId, clientId, callbackUrl, Timestamp.from(now),
                 remoteSubscriptionId, subscriptionType, key);
+        return updated > 0;
     }
 
     public void markRevoked(String remoteSubscriptionId,
@@ -170,22 +173,8 @@ public class EventSubSubscriptionRepository {
                       ))
                   )
                 ORDER BY updated_at ASC
-                """, (rs, _) -> new SubscriptionRecord(
-                rs.getObject(1, UUID.class),
-                rs.getString(2),
-                rs.getString(3),
-                rs.getString(4),
-                parseCondition(rs.getString(5)),
-                rs.getString(6),
-                rs.getString(7),
-                rs.getString(8),
-                rs.getString(9),
-                rs.getString(10),
-                rs.getBoolean(11),
-                rs.getString(12),
-                rs.getInt(13),
-                rs.getTimestamp(14) == null ? null : rs.getTimestamp(14).toInstant()
-        ), ts, currentClientId, currentCallbackUrl);
+                LIMIT ?
+                """, this::mapRow, ts, currentClientId, currentCallbackUrl, DUE_WORK_LIMIT);
     }
 
     public List<SubscriptionRecord> findByBroadcasterIds(Collection<String> broadcasterIds) {
@@ -200,34 +189,19 @@ public class EventSubSubscriptionRepository {
                 FROM twitch_eventsub_subscription
                 WHERE broadcaster_user_id IN (%s)
                 """.formatted(placeholders),
-                (rs, _) -> new SubscriptionRecord(
-                        rs.getObject(1, UUID.class),
-                        rs.getString(2),
-                        rs.getString(3),
-                        rs.getString(4),
-                        parseCondition(rs.getString(5)),
-                        rs.getString(6),
-                        rs.getString(7),
-                        rs.getString(8),
-                        rs.getString(9),
-                        rs.getString(10),
-                        rs.getBoolean(11),
-                        rs.getString(12),
-                        rs.getInt(13),
-                        rs.getTimestamp(14) == null ? null : rs.getTimestamp(14).toInstant()
-                ),
+                this::mapRow,
                 broadcasterIds.toArray());
     }
 
-    public void recordCreated(UUID id,
-                              String remoteSubscriptionId,
-                              String clientId,
-                              String callbackUrl,
-                              boolean alreadyEnabled,
-                              Instant now) {
+    public boolean recordCreated(UUID id,
+                                 String remoteSubscriptionId,
+                                 String clientId,
+                                 String callbackUrl,
+                                 boolean alreadyEnabled,
+                                 Instant now) {
         String targetState = alreadyEnabled ? STATE_ENABLED : STATE_PENDING;
-        Timestamp verifyTimeout = alreadyEnabled ? null : Timestamp.from(now.plusSeconds(30));
-        db.update("""
+        Timestamp verifyTimeout = alreadyEnabled ? null : Timestamp.from(now.plus(VERIFICATION_TIMEOUT));
+        int updated = db.update("""
                 UPDATE twitch_eventsub_subscription
                 SET remote_subscription_id = ?,
                     twitch_client_id = ?,
@@ -250,6 +224,7 @@ public class EventSubSubscriptionRepository {
                 clientId, callbackUrl, targetState,
                 clientId, callbackUrl, verifyTimeout,
                 Timestamp.from(now), id);
+        return updated == 1;
     }
 
     public void clearRemoteSubscription(UUID id, Instant now) {
@@ -296,6 +271,25 @@ public class EventSubSubscriptionRepository {
         return sorted.entrySet().stream()
                 .map(entry -> entry.getKey() + "=" + entry.getValue())
                 .collect(Collectors.joining("&"));
+    }
+
+    private SubscriptionRecord mapRow(java.sql.ResultSet rs, int rowNum) throws java.sql.SQLException {
+        return new SubscriptionRecord(
+                rs.getObject(1, UUID.class),
+                rs.getString(2),
+                rs.getString(3),
+                rs.getString(4),
+                parseCondition(rs.getString(5)),
+                rs.getString(6),
+                rs.getString(7),
+                rs.getString(8),
+                rs.getString(9),
+                rs.getString(10),
+                rs.getBoolean(11),
+                rs.getString(12),
+                rs.getInt(13),
+                rs.getTimestamp(14) == null ? null : rs.getTimestamp(14).toInstant()
+        );
     }
 
     private Map<String, String> parseCondition(String raw) {
