@@ -99,12 +99,12 @@ docker run -d \
   ghcr.io/lucasskywalker64/discord-bot:latest
 ```
 
-As with Compose, configure Discord, Twitch, S3 storage, and guilds in the private browser console (`http://127.0.0.1:8081/admin/`), not through container environment variables.
+As with Compose, configure Discord, Twitch, S3 storage, and guilds in the private browser console (`http://127.0.0.1:8081/admin/`), not through container environment variables. Because the container listens on `0.0.0.0:8081` internally so `-p 127.0.0.1:8081:8081` works from the host, attach standalone containers only to dedicated, trusted Docker networks (not shared untrusted bridge networks with unrelated containers) and claim the first local administrator account promptly after startup.
 
 ## Ports, readiness, and reverse-proxy requirements
 
 - **Public listener (`8080`):** Serves the public dashboard (`/dashboard/`), OAuth callbacks, authorized ticket transcripts (`/transcripts/**`), and health probes. Requests to `/admin/**` on port `8080` always return `404`.
-- **Private administrator listener (`8081`):** Serves `/admin/**` only (bound to `127.0.0.1:8081` on the host by default). Requests to non-admin routes (including `/actuator/**`) on port `8081` return `404`. Never route public internet traffic to port `8081`.
+- **Private administrator listener (`8081`):** Serves `/admin/**` only (bound to `127.0.0.1:8081` on the host by default). Requests to non-admin routes (including `/actuator/**`) on port `8081` return `404`. Never route public internet traffic to port `8081`, and keep the container on an isolated/trusted Docker network because port `8081` listens on the container interface to support host-loopback publishing.
 - **Readiness vs provider connectivity:**
   - `GET /actuator/health/readiness` (port `8080`) reports application and live PostgreSQL readiness (`200 {"status":"UP"}` when both are ready, `503 {"status":"DOWN"}` when PostgreSQL is unavailable). Missing or failing Discord, Twitch, or S3 connections never mark readiness `DOWN`.
   - `GET /actuator/health/liveness` (port `8080`) reports JVM/application process liveness independently of database or provider connectivity.

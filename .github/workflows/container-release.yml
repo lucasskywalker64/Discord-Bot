@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     outputs:
       mode: ${{ steps.meta.outputs.mode }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -116,6 +117,38 @@ jobs:
               exit 1
             fi
             python3 scripts/release_metadata.py validate-pom "${TAG}" pom.xml >/dev/null
+            python3 scripts/release_metadata.py extract-changelog "${TAG}" CHANGELOG.md >/dev/null
+
+            STAGING_RUN_IDS="$(gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/container-release.yml/runs?event=push&head_sha=${COMMIT_SHA}&status=completed&per_page=100" \
+              --jq ".workflow_runs[] | select(.head_branch == \"${TAG}\" and .conclusion == \"success\") | .id")"
+            STAGING_VERIFIED=false
+            for RUN_ID in ${STAGING_RUN_IDS}; do
+              MATCHED_JOB="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+                --jq '.jobs[] | select(.name == "Verify candidate and create draft GitHub Release" and .conclusion == "success") | .id')"
+              if [ -n "${MATCHED_JOB}" ]; then
+                STAGING_VERIFIED=true
+                break
+              fi
+            done
+            if [ "${STAGING_VERIFIED}" != "true" ]; then
+              echo "No successful Stage 1 draft-staging run found for tag '${TAG}' at commit ${COMMIT_SHA}; push the tag and let draft staging pass before publishing the GitHub Release." >&2
+              exit 1
+            fi
+
+            STAGE_CHECK_DIR="$(mktemp -d)"
+            trap 'rm -rf "${STAGE_CHECK_DIR}"' EXIT
+            gh release download "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern "discord-bot-${TAG}-deploy.tar.gz" \
+              --pattern "SHA256SUMS.txt" \
+              --dir "${STAGE_CHECK_DIR}/published"
+            (cd "${STAGE_CHECK_DIR}/published" && sha256sum -c SHA256SUMS.txt)
+            ./scripts/build-release-bundle.sh "${TAG}" "${STAGE_CHECK_DIR}/expected" >/dev/null
+            if ! diff -u "${STAGE_CHECK_DIR}/expected/SHA256SUMS.txt" "${STAGE_CHECK_DIR}/published/SHA256SUMS.txt"; then
+              echo "Published Release deploy bundle checksums do not match deterministic bundle for ${TAG} (${COMMIT_SHA})." >&2
+              exit 1
+            fi
             MODE="stable-publish"
           else
             echo "Unhandled release validation combination: event=${EVENT_NAME} kind=${TAG_KIND}" >&2
@@ -578,7 +611,7 @@ jobs:
     timeout-minutes: 15
     concurrency:
       group: publish-channel-latest
-      cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
       packages: write
@@ -594,7 +627,7 @@ jobs:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
-          CHANNEL_OUT="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/tags" --jq '.[].name' \
+          CHANNEL_OUT="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft == false) | .tag_name' \
             | python3 scripts/release_metadata.py channel-tags "${RELEASE_TAG}")"
           PROMOTE_LATEST="$(printf '%s\n' "${CHANNEL_OUT}" | awk -F= '$1=="promote_latest"{print $2}')"
           echo "promote_latest=${PROMOTE_LATEST}" >> "${GITHUB_OUTPUT}"
@@ -651,7 +684,7 @@ jobs:
     timeout-minutes: 15
     concurrency:
       group: publish-channel-develop
-      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -667,7 +700,7 @@ jobs:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
-          CHANNEL_OUT="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/tags" --jq '.[].name' \
+          CHANNEL_OUT="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft == false) | .tag_name' \
             | python3 scripts/release_metadata.py channel-tags "${RELEASE_TAG}")"
           PROMOTE_DEVELOP="$(printf '%s\n' "${CHANNEL_OUT}" | awk -F= '$1=="promote_develop"{print $2}')"
           echo "promote_develop=${PROMOTE_DEVELOP}" >> "${GITHUB_OUTPUT}"
