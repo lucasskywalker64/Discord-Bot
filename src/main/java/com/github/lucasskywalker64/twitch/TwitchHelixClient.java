@@ -1,0 +1,475 @@
+package com.github.lucasskywalker64.twitch;
+
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.github.lucasskywalker64.installation.InstallationConfigurationService;
+import com.github.lucasskywalker64.installation.InstallationConfigurationService.TwitchEventSubSettings;
+import org.jspecify.annotations.Nullable;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
+
+import java.net.http.HttpClient;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Function;
+
+@Component
+public class TwitchHelixClient {
+
+    private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(5);
+    private static final int MAX_SUBSCRIPTION_PAGES = 25;
+
+    private final RestClient api;
+    private final InstallationConfigurationService installation;
+    private final TwitchAppTokenClient appTokens;
+
+    public TwitchHelixClient(@Value("${dashboard.twitch.helix-base:https://api.twitch.tv/helix}") String helixBase,
+                             InstallationConfigurationService installation,
+                             TwitchAppTokenClient appTokens) {
+        var transport = new JdkClientHttpRequestFactory(HttpClient.newBuilder()
+                .connectTimeout(HTTP_TIMEOUT).build());
+        transport.setReadTimeout(HTTP_TIMEOUT);
+        String base = helixBase.endsWith("/") ? helixBase.substring(0, helixBase.length() - 1) : helixBase;
+        this.api = RestClient.builder().baseUrl(base).requestFactory(transport).build();
+        this.installation = installation;
+        this.appTokens = appTokens;
+    }
+
+    public UserLookupResult lookupUserByLogin(String login) {
+        var settings = installation.twitchEventSubSettings();
+        if (!hasAppCredentials(settings)) {
+            return new UserLookupResult.Disabled();
+        }
+        String normalized = login.trim().toLowerCase(Locale.ROOT);
+        try {
+            var response = withAppToken(settings, token -> api.get()
+                    .uri(uriBuilder -> uriBuilder.path("/users").queryParam("login", normalized).build())
+                    .header("Authorization", "Bearer " + token)
+                    .header("Client-Id", settings.clientId())
+                    .retrieve()
+                    .body(UsersResponse.class));
+            if (response == null || response.data() == null || response.data().isEmpty()) {
+                return new UserLookupResult.NotFound();
+            }
+            var item = response.data().getFirst();
+            if (item == null || item.id() == null || item.id().isBlank()
+                    || item.login() == null || item.login().isBlank()) {
+                return new UserLookupResult.Unavailable("Twitch returned an incomplete user record.");
+            }
+            String displayName = item.displayName() != null && !item.displayName().isBlank()
+                    ? item.displayName() : item.login();
+            return new UserLookupResult.Found(new TwitchUser(
+                    item.id(), item.login().toLowerCase(Locale.ROOT), displayName, blankToNull(item.profileImageUrl())));
+        } catch (HttpClientErrorException error) {
+            if (error.getStatusCode().value() == 400) {
+                return new UserLookupResult.NotFound();
+            }
+            return new UserLookupResult.Unavailable("Twitch rejected the channel lookup (HTTP "
+                    + error.getStatusCode().value() + ").");
+        } catch (RestClientException _) {
+            return new UserLookupResult.Unavailable("Twitch is temporarily unavailable.");
+        }
+    }
+
+    public Optional<TwitchUser> lookupUserById(String userId) {
+        var settings = installation.twitchEventSubSettings();
+        if (!hasAppCredentials(settings)) {
+            return Optional.empty();
+        }
+        var response = withAppToken(settings, token -> api.get()
+                .uri(uriBuilder -> uriBuilder.path("/users").queryParam("id", userId).build())
+                .header("Authorization", "Bearer " + token)
+                .header("Client-Id", settings.clientId())
+                .retrieve()
+                .body(UsersResponse.class));
+        if (response == null || response.data() == null || response.data().isEmpty()) {
+            return Optional.empty();
+        }
+        var item = response.data().getFirst();
+        if (item == null || item.id() == null || item.id().isBlank()
+                || item.login() == null || item.login().isBlank()) {
+            return Optional.empty();
+        }
+        String displayName = item.displayName() != null && !item.displayName().isBlank()
+                ? item.displayName() : item.login();
+        return Optional.of(new TwitchUser(
+                item.id(), item.login().toLowerCase(Locale.ROOT), displayName, blankToNull(item.profileImageUrl())));
+    }
+
+    public Optional<HelixStream> lookupStreamByUserId(String userId) {
+        var settings = installation.twitchEventSubSettings();
+        if (!hasAppCredentials(settings)) {
+            return Optional.empty();
+        }
+        var response = withAppToken(settings, token -> api.get()
+                .uri(uriBuilder -> uriBuilder.path("/streams").queryParam("user_id", userId).build())
+                .header("Authorization", "Bearer " + token)
+                .header("Client-Id", settings.clientId())
+                .retrieve()
+                .body(StreamsResponse.class));
+        if (response == null || response.data() == null || response.data().isEmpty()) {
+            return Optional.empty();
+        }
+        var item = response.data().getFirst();
+        if (item == null || item.id() == null || item.id().isBlank()
+                || item.userId() == null || item.userId().isBlank()) {
+            return Optional.empty();
+        }
+        Instant startedAt = parseInstant(item.startedAt());
+        return Optional.of(new HelixStream(
+                item.id(),
+                item.userId(),
+                item.userLogin() == null ? "" : item.userLogin().toLowerCase(Locale.ROOT),
+                item.userName() == null ? "" : item.userName(),
+                blankToNull(item.gameId()),
+                blankToNull(item.gameName()),
+                item.type() == null ? "" : item.type(),
+                item.title() == null ? "" : item.title(),
+                blankToNull(item.thumbnailUrl()),
+                startedAt));
+    }
+
+    public Optional<HelixGame> lookupGameById(String gameId) {
+        if (gameId.isBlank()) {
+            return Optional.empty();
+        }
+        var settings = installation.twitchEventSubSettings();
+        if (!hasAppCredentials(settings)) {
+            return Optional.empty();
+        }
+        var response = withAppToken(settings, token -> api.get()
+                .uri(uriBuilder -> uriBuilder.path("/games").queryParam("id", gameId).build())
+                .header("Authorization", "Bearer " + token)
+                .header("Client-Id", settings.clientId())
+                .retrieve()
+                .body(GamesResponse.class));
+        if (response == null || response.data() == null || response.data().isEmpty()) {
+            return Optional.empty();
+        }
+        var item = response.data().getFirst();
+        if (item == null || item.id() == null || item.id().isBlank()
+                || item.name() == null || item.name().isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.of(new HelixGame(item.id(), item.name(), blankToNull(item.boxArtUrl())));
+    }
+
+    public Optional<HelixVideo> lookupLatestArchiveVideo(String userId) {
+        var settings = installation.twitchEventSubSettings();
+        if (!hasAppCredentials(settings)) {
+            return Optional.empty();
+        }
+        var response = withAppToken(settings, token -> api.get()
+                .uri(uriBuilder -> uriBuilder.path("/videos")
+                        .queryParam("user_id", userId)
+                        .queryParam("type", "archive")
+                        .queryParam("first", 1)
+                        .build())
+                .header("Authorization", "Bearer " + token)
+                .header("Client-Id", settings.clientId())
+                .retrieve()
+                .body(VideosResponse.class));
+        if (response == null || response.data() == null || response.data().isEmpty()) {
+            return Optional.empty();
+        }
+        var item = response.data().getFirst();
+        if (item == null || item.id() == null || item.id().isBlank()
+                || item.url() == null || item.url().isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.of(new HelixVideo(
+                item.id(),
+                blankToNull(item.streamId()),
+                item.userId() == null ? userId : item.userId(),
+                item.title() == null ? "" : item.title(),
+                item.url(),
+                blankToNull(item.thumbnailUrl()),
+                blankToNull(item.duration()),
+                parseInstant(item.createdAt())));
+    }
+
+    public List<RemoteEventSubSubscription> listEventSubSubscriptions(TwitchEventSubSettings settings,
+                                                                      @Nullable String type,
+                                                                      @Nullable String userId) {
+        var collected = new ArrayList<RemoteEventSubSubscription>();
+        String cursor = null;
+        for (int page = 0; page < MAX_SUBSCRIPTION_PAGES; page++) {
+            final String activeCursor = cursor;
+            var response = withAppToken(settings, token -> api.get()
+                    .uri(uriBuilder -> {
+                        var builder = uriBuilder.path("/eventsub/subscriptions");
+                        if (type != null && !type.isBlank()) {
+                            builder.queryParam("type", type);
+                        }
+                        if (userId != null && !userId.isBlank()) {
+                            builder.queryParam("user_id", userId);
+                        }
+                        if (activeCursor != null && !activeCursor.isBlank()) {
+                            builder.queryParam("after", activeCursor);
+                        }
+                        return builder.build();
+                    })
+                    .header("Authorization", "Bearer " + token)
+                    .header("Client-Id", settings.clientId())
+                    .retrieve()
+                    .body(EventSubListResponse.class));
+            if (response == null || response.data() == null) {
+                break;
+            }
+            for (var item : response.data()) {
+                var mapped = toRemoteSubscription(item);
+                if (mapped != null) {
+                    collected.add(mapped);
+                }
+            }
+            cursor = response.pagination() == null ? null : blankToNull(response.pagination().cursor());
+            if (cursor == null) {
+                break;
+            }
+        }
+        return List.copyOf(collected);
+    }
+
+    public SubscriptionCreateResult createEventSubSubscription(TwitchEventSubSettings settings,
+                                                               String type,
+                                                               String version,
+                                                               Map<String, String> condition,
+                                                               String callbackUrl,
+                                                               String secret) {
+        var payload = new CreateEventSubRequest(
+                type,
+                version,
+                new LinkedHashMap<>(condition),
+                new CreateEventSubTransport("webhook", callbackUrl, secret));
+        try {
+            var response = withAppToken(settings, token -> api.post()
+                    .uri("/eventsub/subscriptions")
+                    .header("Authorization", "Bearer " + token)
+                    .header("Client-Id", settings.clientId())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(payload)
+                    .retrieve()
+                    .body(EventSubListResponse.class));
+            if (response == null || response.data() == null || response.data().isEmpty()) {
+                return new SubscriptionCreateResult.TransientFailure("Twitch returned an empty subscription response.");
+            }
+            var created = toRemoteSubscription(response.data().getFirst());
+            if (created == null) {
+                return new SubscriptionCreateResult.TransientFailure("Twitch returned an invalid subscription record.");
+            }
+            return new SubscriptionCreateResult.Created(created);
+        } catch (HttpClientErrorException error) {
+            int status = error.getStatusCode().value();
+            if (status == 409) {
+                return new SubscriptionCreateResult.AlreadyExists();
+            }
+            if (status == 429) {
+                return new SubscriptionCreateResult.TransientFailure("Twitch EventSub rate limit reached.");
+            }
+            if (status == 400 || status == 403) {
+                return new SubscriptionCreateResult.Rejected(status, extractErrorMessage(error));
+            }
+            return new SubscriptionCreateResult.TransientFailure(extractErrorMessage(error));
+        } catch (RestClientException _) {
+            return new SubscriptionCreateResult.TransientFailure("Twitch EventSub request failed.");
+        }
+    }
+
+    public SubscriptionDeleteResult deleteEventSubSubscription(TwitchEventSubSettings settings, String subscriptionId) {
+        try {
+            withAppToken(settings, token -> {
+                api.delete()
+                        .uri(uriBuilder -> uriBuilder.path("/eventsub/subscriptions")
+                                .queryParam("id", subscriptionId)
+                                .build())
+                        .header("Authorization", "Bearer " + token)
+                        .header("Client-Id", settings.clientId())
+                        .retrieve()
+                        .toBodilessEntity();
+                return null;
+            });
+            return new SubscriptionDeleteResult.Deleted();
+        } catch (HttpClientErrorException error) {
+            if (error.getStatusCode().value() == 404) {
+                return new SubscriptionDeleteResult.NotFound();
+            }
+            return new SubscriptionDeleteResult.TransientFailure("Twitch EventSub delete failed (HTTP "
+                    + error.getStatusCode().value() + ").");
+        } catch (RestClientException _) {
+            return new SubscriptionDeleteResult.TransientFailure("Twitch EventSub delete failed.");
+        }
+    }
+
+    public static @Nullable String formatTemplateUrl(@Nullable String template, int width, int height) {
+        if (template == null || template.isBlank()) {
+            return null;
+        }
+        return template
+                .replace("%{width}", Integer.toString(width))
+                .replace("%{height}", Integer.toString(height))
+                .replace("{width}", Integer.toString(width))
+                .replace("{height}", Integer.toString(height));
+    }
+
+    private <T> @Nullable T withAppToken(TwitchEventSubSettings settings, Function<String, @Nullable T> call) {
+        String token = appTokens.getToken(settings);
+        try {
+            return call.apply(token);
+        } catch (HttpClientErrorException error) {
+            if (error.getStatusCode().value() == 401) {
+                appTokens.invalidate(settings.clientId(), settings.revision());
+                String refreshed = appTokens.getToken(settings);
+                return call.apply(refreshed);
+            }
+            throw error;
+        }
+    }
+
+    private static boolean hasAppCredentials(TwitchEventSubSettings settings) {
+        return settings.enabled()
+                && settings.clientId() != null && !settings.clientId().isBlank()
+                && settings.clientSecret() != null && !settings.clientSecret().isBlank();
+    }
+
+    private static @Nullable RemoteEventSubSubscription toRemoteSubscription(@Nullable EventSubItem item) {
+        if (item == null || item.id() == null || item.id().isBlank()
+                || item.type() == null || item.type().isBlank()) {
+            return null;
+        }
+        String callback = item.transport() == null ? null : blankToNull(item.transport().callback());
+        Map<String, String> condition = item.condition() == null ? Map.of() : Map.copyOf(item.condition());
+        return new RemoteEventSubSubscription(
+                item.id(),
+                item.type(),
+                item.version() == null ? "1" : item.version(),
+                item.status() == null ? "" : item.status(),
+                condition,
+                callback);
+    }
+
+    private static String extractErrorMessage(HttpClientErrorException error) {
+        try {
+            var body = error.getResponseBodyAs(HelixErrorResponse.class);
+            if (body != null && body.message() != null && !body.message().isBlank()) {
+                return body.message().strip();
+            }
+        } catch (RuntimeException _) {
+            // Fall back to status summary.
+        }
+        return "Twitch rejected the EventSub request (HTTP " + error.getStatusCode().value() + ").";
+    }
+
+    private static @Nullable String blankToNull(@Nullable String value) {
+        return value == null || value.isBlank() ? null : value;
+    }
+
+    private static @Nullable Instant parseInstant(@Nullable String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return Instant.parse(value);
+        } catch (DateTimeParseException _) {
+            return null;
+        }
+    }
+
+    public record TwitchUser(String id, String login, String displayName, @Nullable String profileImageUrl) {}
+
+    public record HelixStream(String id, String userId, String userLogin, String userName,
+                              @Nullable String gameId, @Nullable String gameName, String type, String title,
+                              @Nullable String thumbnailUrl, @Nullable Instant startedAt) {}
+
+    public record HelixGame(String id, String name, @Nullable String boxArtUrl) {}
+
+    public record HelixVideo(String id, @Nullable String streamId, String userId, String title, String url,
+                             @Nullable String thumbnailUrl, @Nullable String duration, @Nullable Instant createdAt) {}
+
+    public record RemoteEventSubSubscription(String id, String type, String version, String status,
+                                             Map<String, String> condition, @Nullable String callbackUrl) {}
+
+    public sealed interface UserLookupResult {
+        record Found(TwitchUser user) implements UserLookupResult {}
+        record NotFound() implements UserLookupResult {}
+        record Disabled() implements UserLookupResult {}
+        record Unavailable(String message) implements UserLookupResult {}
+    }
+
+    public sealed interface SubscriptionCreateResult {
+        record Created(RemoteEventSubSubscription subscription) implements SubscriptionCreateResult {}
+        record AlreadyExists() implements SubscriptionCreateResult {}
+        record Rejected(int status, String message) implements SubscriptionCreateResult {}
+        record TransientFailure(String message) implements SubscriptionCreateResult {}
+    }
+
+    public sealed interface SubscriptionDeleteResult {
+        record Deleted() implements SubscriptionDeleteResult {}
+        record NotFound() implements SubscriptionDeleteResult {}
+        record TransientFailure(String message) implements SubscriptionDeleteResult {}
+    }
+
+    private record UsersResponse(@JsonProperty("data") @Nullable List<UserItem> data) {}
+    private record UserItem(@JsonProperty("id") @Nullable String id,
+                            @JsonProperty("login") @Nullable String login,
+                            @JsonProperty("display_name") @Nullable String displayName,
+                            @JsonProperty("profile_image_url") @Nullable String profileImageUrl) {}
+
+    private record StreamsResponse(@JsonProperty("data") @Nullable List<StreamItem> data) {}
+    private record StreamItem(@JsonProperty("id") @Nullable String id,
+                              @JsonProperty("user_id") @Nullable String userId,
+                              @JsonProperty("user_login") @Nullable String userLogin,
+                              @JsonProperty("user_name") @Nullable String userName,
+                              @JsonProperty("game_id") @Nullable String gameId,
+                              @JsonProperty("game_name") @Nullable String gameName,
+                              @JsonProperty("type") @Nullable String type,
+                              @JsonProperty("title") @Nullable String title,
+                              @JsonProperty("thumbnail_url") @Nullable String thumbnailUrl,
+                              @JsonProperty("started_at") @Nullable String startedAt) {}
+
+    private record GamesResponse(@JsonProperty("data") @Nullable List<GameItem> data) {}
+    private record GameItem(@JsonProperty("id") @Nullable String id,
+                            @JsonProperty("name") @Nullable String name,
+                            @JsonProperty("box_art_url") @Nullable String boxArtUrl) {}
+
+    private record VideosResponse(@JsonProperty("data") @Nullable List<VideoItem> data) {}
+    private record VideoItem(@JsonProperty("id") @Nullable String id,
+                             @JsonProperty("stream_id") @Nullable String streamId,
+                             @JsonProperty("user_id") @Nullable String userId,
+                             @JsonProperty("title") @Nullable String title,
+                             @JsonProperty("url") @Nullable String url,
+                             @JsonProperty("thumbnail_url") @Nullable String thumbnailUrl,
+                             @JsonProperty("duration") @Nullable String duration,
+                             @JsonProperty("created_at") @Nullable String createdAt) {}
+
+    private record CreateEventSubRequest(@JsonProperty("type") String type,
+                                         @JsonProperty("version") String version,
+                                         @JsonProperty("condition") Map<String, String> condition,
+                                         @JsonProperty("transport") CreateEventSubTransport transport) {}
+    private record CreateEventSubTransport(@JsonProperty("method") String method,
+                                           @JsonProperty("callback") String callback,
+                                           @JsonProperty("secret") String secret) {}
+
+    private record EventSubListResponse(@JsonProperty("data") @Nullable List<EventSubItem> data,
+                                        @JsonProperty("pagination") @Nullable Pagination pagination) {}
+    private record Pagination(@JsonProperty("cursor") @Nullable String cursor) {}
+    private record EventSubItem(@JsonProperty("id") @Nullable String id,
+                                @JsonProperty("status") @Nullable String status,
+                                @JsonProperty("type") @Nullable String type,
+                                @JsonProperty("version") @Nullable String version,
+                                @JsonProperty("condition") @Nullable Map<String, String> condition,
+                                @JsonProperty("transport") @Nullable EventSubTransport transport) {}
+    private record EventSubTransport(@JsonProperty("method") @Nullable String method,
+                                     @JsonProperty("callback") @Nullable String callback) {}
+    private record HelixErrorResponse(@JsonProperty("message") @Nullable String message) {}
+}

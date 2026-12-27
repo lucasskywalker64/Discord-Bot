@@ -1,0 +1,51 @@
+package com.github.lucasskywalker64.guild.twitch;
+
+import org.jspecify.annotations.Nullable;
+
+import java.util.List;
+import java.util.Objects;
+
+public interface TwitchNotificationGuildDirectory {
+
+    LookupResult inspect(String guildId, @Nullable String expectedApplicationId);
+
+    record NotificationChannel(String id, String name, int position, boolean announcement) {
+        public NotificationChannel {
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(name, "name");
+        }
+    }
+
+    record PingRole(String id, String name, int position, boolean everyone) {
+        public PingRole {
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(name, "name");
+        }
+    }
+
+    interface GuildView {
+        String ownerId();
+
+        boolean isAdministrator(String discordId);
+
+        boolean hasNotificationChannel(String channelId);
+
+        boolean hasPingRole(String roleId);
+
+        List<NotificationChannel> channels();
+
+        List<PingRole> roles();
+    }
+
+    sealed interface LookupResult {
+        record Present(GuildView guild) implements LookupResult {
+            public Present {
+                Objects.requireNonNull(guild, "guild");
+            }
+        }
+
+        record Absent() implements LookupResult {}
+
+        record Unavailable() implements LookupResult {}
+    }
+}

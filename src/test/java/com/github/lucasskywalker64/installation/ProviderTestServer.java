@@ -46,6 +46,14 @@ public final class ProviderTestServer implements AutoCloseable {
     private final List<ChatReceived> twitchChatRequests = new CopyOnWriteArrayList<>();
     private final AtomicInteger chatMessageSequence = new AtomicInteger();
     public volatile Function<ChatReceived, ChatResponse> twitchChatHandler;
+    public final Map<String, String> twitchUsersByLogin = new ConcurrentHashMap<>();
+    public final Map<String, String> twitchUsersById = new ConcurrentHashMap<>();
+    public final Map<String, String> twitchStreamsByUserId = new ConcurrentHashMap<>();
+    public final Map<String, String> twitchGamesById = new ConcurrentHashMap<>();
+    public final Map<String, String> twitchArchiveVideosByUserId = new ConcurrentHashMap<>();
+    public final Map<String, String> remoteEventSubSubscriptions = new ConcurrentHashMap<>();
+    public final List<Received> twitchEventSubRequests = new CopyOnWriteArrayList<>();
+    private final AtomicInteger eventSubSequence = new AtomicInteger();
     private final List<Received> storageRequests = new CopyOnWriteArrayList<>();
     private final Map<String, String> storageObjects = new ConcurrentHashMap<>();
     private final Map<String, StorageError> storageErrors = new ConcurrentHashMap<>();
@@ -134,6 +142,11 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/twitch/oauth2/validate", this::twitchValidate);
         server.createContext("/twitch/oauth2/revoke", this::twitchRevoke);
         server.createContext("/twitch/helix/chat/messages", this::twitchChatMessages);
+        server.createContext("/twitch/helix/users", this::twitchHelixUsers);
+        server.createContext("/twitch/helix/streams", this::twitchHelixStreams);
+        server.createContext("/twitch/helix/games", this::twitchHelixGames);
+        server.createContext("/twitch/helix/videos", this::twitchHelixVideos);
+        server.createContext("/twitch/helix/eventsub/subscriptions", this::twitchHelixEventSub);
         registerStorageBucket("attachments");
         server.start();
     }
@@ -298,7 +311,7 @@ public final class ProviderTestServer implements AutoCloseable {
             }
             String grantType = formField(received.body(), "grant_type");
             if ("client_credentials".equals(grantType) || grantType.isEmpty()) {
-                send(request, "{\"access_token\":\"twitch-test\",\"token_type\":\"bearer\"}", 200);
+                send(request, "{\"access_token\":\"twitch-test\",\"expires_in\":3600,\"token_type\":\"bearer\"}", 200);
                 return;
             }
             if ("authorization_code".equals(grantType)) {
@@ -425,6 +438,110 @@ public final class ProviderTestServer implements AutoCloseable {
             }
             String messageId = "msg-" + chatMessageSequence.incrementAndGet();
             send(request, "{\"data\":[{\"message_id\":\"" + messageId + "\",\"is_sent\":true,\"drop_reason\":null}]}", 200);
+        }
+    }
+
+    private void twitchHelixUsers(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer override = statuses.get(received.path());
+            if (override != null && override != 200) {
+                send(request, "{\"status\":" + override + ",\"message\":\"override\"}", override);
+                return;
+            }
+            String query = received.query() == null ? "" : received.query();
+            String login = formField(query, "login");
+            String id = formField(query, "id");
+            String item = !login.isEmpty() ? twitchUsersByLogin.get(login.toLowerCase())
+                    : !id.isEmpty() ? twitchUsersById.get(id) : null;
+            send(request, item == null ? "{\"data\":[]}" : "{\"data\":[" + item + "]}", 200);
+        }
+    }
+
+    private void twitchHelixStreams(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer override = statuses.get(received.path());
+            if (override != null && override != 200) {
+                send(request, "{\"status\":" + override + ",\"message\":\"override\"}", override);
+                return;
+            }
+            String userId = formField(received.query() == null ? "" : received.query(), "user_id");
+            String item = twitchStreamsByUserId.get(userId);
+            send(request, item == null ? "{\"data\":[]}" : "{\"data\":[" + item + "]}", 200);
+        }
+    }
+
+    private void twitchHelixGames(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer override = statuses.get(received.path());
+            if (override != null && override != 200) {
+                send(request, "{\"status\":" + override + ",\"message\":\"override\"}", override);
+                return;
+            }
+            String id = formField(received.query() == null ? "" : received.query(), "id");
+            String item = twitchGamesById.get(id);
+            send(request, item == null ? "{\"data\":[]}" : "{\"data\":[" + item + "]}", 200);
+        }
+    }
+
+    private void twitchHelixVideos(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer override = statuses.get(received.path());
+            if (override != null && override != 200) {
+                send(request, "{\"status\":" + override + ",\"message\":\"override\"}", override);
+                return;
+            }
+            String userId = formField(received.query() == null ? "" : received.query(), "user_id");
+            String item = twitchArchiveVideosByUserId.get(userId);
+            send(request, item == null ? "{\"data\":[]}" : "{\"data\":[" + item + "]}", 200);
+        }
+    }
+
+    private void twitchHelixEventSub(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            twitchEventSubRequests.add(received);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer override = statuses.get(received.path());
+            if (override != null && override != 200 && override != 202 && override != 204) {
+                send(request, "{\"status\":" + override + ",\"message\":\"override\"}", override);
+                return;
+            }
+            switch (received.method()) {
+                case "GET" -> {
+                    String data = String.join(",", remoteEventSubSubscriptions.values());
+                    send(request, "{\"data\":[" + data + "],\"pagination\":{}}", 200);
+                }
+                case "POST" -> {
+                    var body = JSON.readTree(received.body());
+                    String subId = "sub-" + eventSubSequence.incrementAndGet();
+                    String type = body.path("type").asString("");
+                    String version = body.path("version").asString("1");
+                    String condition = JSON.writeValueAsString(body.path("condition"));
+                    String callback = body.path("transport").path("callback").asString("");
+                    String recordJson = "{\"id\":\"" + subId + "\",\"status\":\"webhook_callback_verification_pending\","
+                            + "\"type\":\"" + type + "\",\"version\":\"" + version + "\",\"condition\":" + condition
+                            + ",\"transport\":{\"method\":\"webhook\",\"callback\":\"" + callback + "\"}}";
+                    remoteEventSubSubscriptions.put(subId, recordJson);
+                    send(request, "{\"data\":[" + recordJson + "]}", 202);
+                }
+                case "DELETE" -> {
+                    String id = formField(received.query() == null ? "" : received.query(), "id");
+                    if (remoteEventSubSubscriptions.remove(id) != null) {
+                        send(request, "", 204);
+                    } else {
+                        send(request, "{\"status\":404,\"message\":\"not found\"}", 404);
+                    }
+                }
+                default -> send(request, "{}", 405);
+            }
         }
     }
 

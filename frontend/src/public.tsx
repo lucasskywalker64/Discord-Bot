@@ -5,6 +5,7 @@ import { GeneralSettingsPanel } from "./general";
 import { GuildPanel } from "./guilds";
 import { TicketsSettingsPanel } from "./tickets";
 import { TwitchPanel } from "./twitch";
+import { TwitchNotificationsPanel } from "./twitchNotifications";
 import "./dashboard.css";
 
 type Session = { authenticated: boolean; discordAvailable: boolean; recent: boolean; csrfToken: string };
@@ -178,10 +179,12 @@ function PublicDashboard() {
     ) : active === "tickets" ? (
       <TicketsSettingsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
         onBusyChange={setSectionBusy} />
-    ) : active === "twitch" ? (
+    ) : active === "twitch" ? <>
+      <TwitchNotificationsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
+        onBusyChange={setSectionBusy} />
       <TwitchPanel csrf={session.csrfToken} initialOutcome={twitchOutcome}
         onClearOutcome={clearTwitchOutcome} onBusyChange={setSectionBusy} />
-    ) : <>
+    </> : <>
       <Panel title="Discord login">
         <p className="muted">{account.discordUsername} ({account.discordId})</p>
         {session.discordAvailable && (session.recent
