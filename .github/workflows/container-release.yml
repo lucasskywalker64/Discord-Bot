@@ -131,6 +131,7 @@ jobs:
       - name: Check whether immutable tag already exists
         id: existing
         env:
+          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
           IMMUTABLE_REF: ${{ needs.validate.outputs.image_repo }}:${{ needs.validate.outputs.immutable_tag }}
         run: |
           set -euo pipefail
@@ -141,7 +142,12 @@ jobs:
               echo "Unexpected existing manifest digest for ${IMMUTABLE_REF}: ${DIGEST}" >&2
               exit 1
             fi
-            echo "Reusing already-published immutable image ${IMMUTABLE_REF} (${DIGEST}) without overwriting."
+            EXISTING_REV="$(docker buildx imagetools inspect --format '{{with .Image.Config.Labels}}{{index . "org.opencontainers.image.revision"}}{{end}}' "${IMAGE_REPO}@${DIGEST}")"
+            if [ "${EXISTING_REV}" != "${GITHUB_SHA}" ]; then
+              echo "Immutable tag ${IMMUTABLE_REF} (${DIGEST}) already exists for revision '${EXISTING_REV}', not '${GITHUB_SHA}'; refusing to reuse or overwrite." >&2
+              exit 1
+            fi
+            echo "Reusing already-published immutable image ${IMMUTABLE_REF} (${DIGEST}) for revision ${EXISTING_REV} without overwriting."
             echo "exists=true" >> "${GITHUB_OUTPUT}"
             echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
           else

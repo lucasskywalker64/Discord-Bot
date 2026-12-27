@@ -472,13 +472,16 @@ docker run -d \
     postgres:17-alpine >/dev/null
 
 for ((i = 1; i <= 60; i++)); do
-    if docker exec "$DOCKER_RUN_PG" pg_isready -U existing_bot_user -d existing_bot_db >/dev/null 2>&1; then
+    if docker exec "$DOCKER_RUN_PG" pg_isready -h 127.0.0.1 -U existing_bot_user -d existing_bot_db >/dev/null 2>&1 \
+        && docker exec -e "PGPASSWORD=${EXISTING_PG_PW}" "$DOCKER_RUN_PG" psql -h 127.0.0.1 -U existing_bot_user -d existing_bot_db -c 'SELECT 1' >/dev/null 2>&1; then
         break
     fi
     sleep 0.5
 done
-docker exec "$DOCKER_RUN_PG" pg_isready -U existing_bot_user -d existing_bot_db >/dev/null 2>&1 \
-    || fail "Pre-existing PostgreSQL container did not become ready"
+if ! docker exec -e "PGPASSWORD=${EXISTING_PG_PW}" "$DOCKER_RUN_PG" psql -h 127.0.0.1 -U existing_bot_user -d existing_bot_db -c 'SELECT 1' >/dev/null 2>&1; then
+    docker logs "$DOCKER_RUN_PG" >&2 || true
+    fail "Pre-existing PostgreSQL container did not become ready"
+fi
 
 RUN_PUB_PORT="$(pick_free_port)"
 RUN_ADM_PORT="$(pick_free_port)"
