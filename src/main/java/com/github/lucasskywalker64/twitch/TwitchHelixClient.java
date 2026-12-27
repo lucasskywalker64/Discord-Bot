@@ -297,12 +297,23 @@ public class TwitchHelixClient {
                 return new SubscriptionCreateResult.AlreadyExists();
             }
             if (status == 429) {
-                return new SubscriptionCreateResult.TransientFailure("Twitch EventSub rate limit reached.");
+                return new SubscriptionCreateResult.TransientFailure(
+                        "Twitch EventSub rate limit reached. Retrying automatically.");
             }
-            if (status == 400 || status == 403) {
-                return new SubscriptionCreateResult.Rejected(status, extractErrorMessage(error));
+            String detail = extractErrorMessage(error);
+            log.warn("Twitch EventSub create rejected type={} status={} detail={}", type, status, detail);
+            if (status == 400) {
+                return new SubscriptionCreateResult.Rejected(status,
+                        "Twitch rejected the EventSub subscription request. "
+                                + "Check the installation's Twitch and public URL settings.");
             }
-            return new SubscriptionCreateResult.TransientFailure(extractErrorMessage(error));
+            if (status == 403) {
+                return new SubscriptionCreateResult.Rejected(status,
+                        "Twitch rejected the EventSub subscription (authorization denied). "
+                                + "Check the installation's Twitch credentials.");
+            }
+            return new SubscriptionCreateResult.TransientFailure(
+                    "Twitch EventSub sync failed temporarily (HTTP " + status + "). Retrying automatically.");
         } catch (RestClientException failure) {
             log.warn("Twitch EventSub create request failed type={}", type, failure);
             return new SubscriptionCreateResult.TransientFailure("Twitch EventSub request failed.");

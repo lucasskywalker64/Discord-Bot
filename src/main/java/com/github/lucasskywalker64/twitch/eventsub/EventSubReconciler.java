@@ -7,13 +7,16 @@ import com.github.lucasskywalker64.twitch.TwitchHelixClient.RemoteEventSubSubscr
 import com.github.lucasskywalker64.twitch.TwitchHelixClient.SubscriptionCreateResult;
 import com.github.lucasskywalker64.twitch.TwitchHelixClient.SubscriptionDeleteResult;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubSubscriptionRepository.SubscriptionRecord;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.web.client.RestClientException;
 
+import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -23,25 +26,34 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Service
 public class EventSubReconciler {
 
+    public static final String INVALID_CALLBACK_MESSAGE =
+            "Twitch EventSub webhooks require an HTTPS public base URL on port 443. "
+                    + "Update the installation's public URL to enable live notifications.";
+
     private static final Logger log = LoggerFactory.getLogger(EventSubReconciler.class);
     private static final long MAX_BACKOFF_SECONDS = 300L;
     private static final long MAX_REJECTED_BACKOFF_SECONDS = 900L;
+    private static final long CONFIG_BLOCKED_RETRY_SECONDS = 24L * 60 * 60;
 
     private final EventSubSubscriptionRepository subscriptions;
     private final InstallationConfigurationService installation;
     private final TwitchHelixClient helix;
     private final Clock clock;
+    private final boolean requireHttpsCallback;
     private final AtomicBoolean running = new AtomicBoolean();
     private volatile long lastConfigRevision = -1L;
 
     public EventSubReconciler(EventSubSubscriptionRepository subscriptions,
                               InstallationConfigurationService installation,
                               TwitchHelixClient helix,
-                              Clock clock) {
+                              Clock clock,
+                              @Value("${dashboard.twitch.eventsub.require-https-callback:true}")
+                              boolean requireHttpsCallback) {
         this.subscriptions = subscriptions;
         this.installation = installation;
         this.helix = helix;
         this.clock = clock;
+        this.requireHttpsCallback = requireHttpsCallback;
     }
 
     @TransactionalEventListener
@@ -131,6 +143,12 @@ public class EventSubReconciler {
             }
             subscriptions.clearRemoteSubscription(item.id(), now);
             item = withClearedRemote(item);
+        }
+
+        if (requireHttpsCallback && !isValidTwitchWebhookCallback(settings.webhookUrl())) {
+            subscriptions.recordFailure(item.id(), true, EventSubSubscriptionRepository.STATE_FAILED,
+                    INVALID_CALLBACK_MESSAGE, 0, now.plusSeconds(CONFIG_BLOCKED_RETRY_SECONDS), now);
+            return;
         }
 
         if (item.remoteSubscriptionId() != null
@@ -254,6 +272,22 @@ public class EventSubReconciler {
     private static Instant backoff(Instant now, int failures) {
         long seconds = Math.min(MAX_BACKOFF_SECONDS, 2L << Math.min(failures, 8));
         return now.plusSeconds(seconds);
+    }
+
+    static boolean isValidTwitchWebhookCallback(@Nullable String callbackUrl) {
+        if (callbackUrl == null || callbackUrl.isBlank()) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(callbackUrl);
+            String host = uri.getHost();
+            int port = uri.getPort();
+            return "https".equalsIgnoreCase(uri.getScheme())
+                    && host != null && !host.isBlank()
+                    && (port == -1 || port == 443);
+        } catch (IllegalArgumentException _) {
+            return false;
+        }
     }
 
     private static Instant rejectedBackoff(Instant now, int failures) {

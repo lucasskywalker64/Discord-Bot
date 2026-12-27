@@ -947,7 +947,70 @@ class TwitchFollowedChannelsHttpTest {
         return client.send(req, HttpResponse.BodyHandlers.ofString());
     }
 
+    @Test
+    void reconcilerRejectsNonHttpsOrNonStandardPortLocallyAndSanitizesTwitchErrors() throws Exception {
+        var gateway = mockGateway();
+        try (var app = startApplication(gateway.factory(), true);
+             var admin = new Browser(adminPort(webServer(app)));
+             var ownerA = new Browser(webServer(app).getPort())) {
+            saveInstallation(admin, ownerA.port);
+            app.getBean(ConfiguredGuilds.class).membership(GUILD_A, true);
+            ownerA.signInAs(OWNER_A);
+            String enrollmentA = enrollGuild(ownerA, GUILD_A);
+
+            assertEquals(200, ownerA.postJson("/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/notifications",
+                    "{\"enrollment\":\"" + enrollmentA + "\",\"username\":\"alpha_tv\",\"channelId\":\"" + TEXT_A + "\",\"message\":\"Alpha live\"}").statusCode());
+
+            var reconciler = app.getBean(EventSubReconciler.class);
+            reconciler.reconcileNow();
+            assertTrue(providers.twitchEventSubRequests.isEmpty());
+
+            var failedLocal = JSON.readTree(ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/notifications").body());
+            assertEquals("FAILED", failedLocal.path("follows").get(0).path("syncStatus").asString());
+            assertEquals(EventSubReconciler.INVALID_CALLBACK_MESSAGE,
+                    failedLocal.path("follows").get(0).path("syncError").asString());
+
+            // Subsequent ticks stay backed off with zero calls to Twitch until publicUrl changes.
+            reconciler.reconcileNow();
+            assertTrue(providers.twitchEventSubRequests.isEmpty());
+
+            // HTTPS on a non-standard port is also blocked locally without calling Twitch.
+            assertEquals(200, admin.postJson("/admin/api/configuration/deployment",
+                    "{\"publicUrl\":\"https://bot.example.com:8443\"}").statusCode());
+            reconciler.reconcileNow();
+            assertTrue(providers.twitchEventSubRequests.isEmpty());
+            var failedPort = JSON.readTree(ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/notifications").body());
+            assertEquals("FAILED", failedPort.path("follows").get(0).path("syncStatus").asString());
+            assertEquals(EventSubReconciler.INVALID_CALLBACK_MESSAGE,
+                    failedPort.path("follows").get(0).path("syncError").asString());
+
+            // Valid HTTPS on port 443 resets backoff automatically; raw 400 error body from Twitch is sanitized.
+            providers.status("/twitch/helix/eventsub/subscriptions", 400);
+            assertEquals(200, admin.postJson("/admin/api/configuration/deployment",
+                    "{\"publicUrl\":\"https://bot.example.com\"}").statusCode());
+            reconciler.reconcileNow();
+            assertFalse(providers.twitchEventSubRequests.isEmpty());
+
+            var failedRemote = JSON.readTree(ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/notifications").body());
+            assertEquals("FAILED", failedRemote.path("follows").get(0).path("syncStatus").asString());
+            String remoteError = failedRemote.path("follows").get(0).path("syncError").asString();
+            assertFalse(remoteError.contains("override"));
+            assertTrue(remoteError.contains("Twitch rejected the EventSub subscription request"));
+
+            // Once Twitch accepts the request, subscriptions reconcile cleanly after backoff.
+            providers.status("/twitch/helix/eventsub/subscriptions", 200);
+            clock.advance(Duration.ofMinutes(20));
+            reconciler.reconcileNow();
+            assertEquals(2, providers.remoteEventSubSubscriptions.size());
+        }
+    }
+
     private ConfigurableApplicationContext startApplication(DiscordGatewayFactory factory) {
+        return startApplication(factory, false);
+    }
+
+    private ConfigurableApplicationContext startApplication(DiscordGatewayFactory factory,
+                                                            boolean requireHttpsCallback) {
         var application = new SpringApplication(DiscordBotApplication.class);
         application.addInitializers(context -> {
             var generic = (GenericApplicationContext) context;
@@ -972,6 +1035,7 @@ class TwitchFollowedChannelsHttpTest {
                 "--dashboard.twitch.api-base=" + providers.endpoint() + "/twitch",
                 "--dashboard.twitch.authorize-base=" + providers.endpoint() + "/twitch",
                 "--dashboard.twitch.helix-base=" + providers.endpoint() + "/twitch/helix",
+                "--dashboard.twitch.eventsub.require-https-callback=" + requireHttpsCallback,
                 "--spring.task.scheduling.enabled=false");
     }
 
