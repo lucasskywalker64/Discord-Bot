@@ -333,30 +333,13 @@ public class TwitchStreamAnnouncementRepository {
                 """, failures, truncate(error), Timestamp.from(retryAt), Timestamp.from(now), id);
     }
 
-    public boolean clearAmbiguousAndProceed(UUID id, Instant now) {
-        return db.update("""
-                UPDATE twitch_stream_announcement
-                SET send_ambiguous = FALSE,
-                    send_attempt_started_at = ?,
-                    updated_at = ?
-                WHERE id = ?
-                  AND state = 'PENDING_SEND'
-                  AND NOT superseded
-                  AND offline_at IS NULL
-                  AND EXISTS(
-                      SELECT 1 FROM twitch_notification_source s
-                      WHERE s.guild_id = twitch_stream_announcement.guild_id
-                        AND s.twitch_user_id = twitch_stream_announcement.twitch_user_id
-                  )
-                """, Timestamp.from(now), Timestamp.from(now), id) == 1;
-    }
-
     public void recordPendingSendRetry(UUID id, String error, int nextFailures, Instant retryAt, Instant now) {
         db.update("""
                 UPDATE twitch_stream_announcement
                 SET failures = ?,
                     last_error = ?,
                     retry_at = ?,
+                    send_ambiguous = FALSE,
                     send_attempt_started_at = NULL,
                     lease_until = NULL,
                     updated_at = ?

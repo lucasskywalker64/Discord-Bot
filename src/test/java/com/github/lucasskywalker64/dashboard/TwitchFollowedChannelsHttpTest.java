@@ -803,6 +803,56 @@ class TwitchFollowedChannelsHttpTest {
                     .filter(r -> "stream-amb-cap".equals(r.streamId())).findFirst().orElseThrow();
             assertEquals(TwitchStreamAnnouncementRepository.STATE_UNVERIFIED, capped.state());
 
+            // 7b. Repeated AmbiguousFailure + ReconcileResult.NotFound preserves prior failures, backs off, and caps at EXPIRED.
+            clock.advance(Duration.ofMinutes(1));
+            Instant loopStart = clock.instant();
+            providers.twitchStreamsByUserId.put("9002", """
+                    {"id":"stream-amb-loop","user_id":"9002","user_login":"beta_tv","user_name":"BetaTV",
+                     "game_id":"g1","game_name":"Elden Ring","type":"live","title":"Ambiguous Loop Stream",
+                     "thumbnail_url":"https://cdn.example/beta-{width}x{height}.jpg","started_at":"%s"}
+                    """.formatted(loopStart));
+            announcementGateway.reconcileResults.put(GUILD_A, new TwitchAnnouncementDiscordGateway.ReconcileResult.NotFound());
+            // Start with 1 TransientFailure (failures -> 1), then repeated AmbiguousFailure + NotFound should increment 2..8 -> EXPIRED.
+            announcementGateway.failNextSendForGuild(GUILD_A,
+                    new TwitchAnnouncementDiscordGateway.SendResult.TransientFailure("Initial 503"));
+            for (int i = 0; i < 8; i++) {
+                announcementGateway.failNextSendForGuild(GUILD_A,
+                        new TwitchAnnouncementDiscordGateway.SendResult.AmbiguousFailure("Repeated timeout"));
+            }
+            assertEquals(204, sendStreamOnline(ownerA.port, secret, "msg-amb-loop-on", "stream-amb-loop",
+                    "9002", "beta_tv", "BetaTV", "live", loopStart).statusCode());
+            worker.processOnce(); // TransientFailure -> failures = 1
+            var afterInitialTransient = announceRepo.findByGuild(GUILD_A).stream()
+                    .filter(r -> "stream-amb-loop".equals(r.streamId())).findFirst().orElseThrow();
+            assertEquals(1, afterInitialTransient.failures());
+
+            // Next attempt hits AmbiguousFailure -> failures must stay 1 (not reset to 0!).
+            clock.advance(Duration.ofSeconds(10));
+            worker.processOnce();
+            var afterFirstAmbiguous = announceRepo.findByGuild(GUILD_A).stream()
+                    .filter(r -> "stream-amb-loop".equals(r.streamId())).findFirst().orElseThrow();
+            assertTrue(afterFirstAmbiguous.sendAmbiguous());
+            assertEquals(1, afterFirstAmbiguous.failures());
+
+            // Subsequent NotFound reconciles increment failures with backoff and cap at EXPIRED well before 30m.
+            for (int step = 0; step < 10; step++) {
+                clock.advance(Duration.ofSeconds(6));
+                worker.processOnce(); // NotFound -> retryPendingSend increments failures with backoff
+                var afterReconcile = announceRepo.findByGuild(GUILD_A).stream()
+                        .filter(r -> "stream-amb-loop".equals(r.streamId())).findFirst().orElseThrow();
+                if (TwitchStreamAnnouncementRepository.STATE_EXPIRED.equals(afterReconcile.state())) {
+                    break;
+                }
+                assertFalse(afterReconcile.sendAmbiguous());
+                assertEquals(step + 2, afterReconcile.failures());
+                clock.advance(Duration.ofSeconds((2L << afterReconcile.failures()) + 1));
+                worker.processOnce(); // Next send -> AmbiguousFailure preserves failures
+            }
+            var expiredLoop = announceRepo.findByGuild(GUILD_A).stream()
+                    .filter(r -> "stream-amb-loop".equals(r.streamId())).findFirst().orElseThrow();
+            assertEquals(TwitchStreamAnnouncementRepository.STATE_EXPIRED, expiredLoop.state());
+            assertTrue(clock.instant().isBefore(loopStart.plus(Duration.ofMinutes(15))));
+
             // 8. Enrichment cancels a delayed pending stream when Helix reports a strictly newer live stream.
             clock.advance(Duration.ofMinutes(1));
             Instant staleStreamStart = clock.instant();

@@ -221,6 +221,7 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
 
     static boolean matchesFingerprint(Message message, String watchStreamUrl, String expectedTitle) {
         boolean hasWatchButton = message.getComponents().stream()
+                .filter(tree -> tree.getType() == net.dv8tion.jda.api.components.Component.Type.ACTION_ROW)
                 .flatMap(tree -> tree.asActionRow().getButtons().stream())
                 .anyMatch(btn -> btn.getUrl() != null && btn.getUrl().equalsIgnoreCase(watchStreamUrl));
         if (!hasWatchButton) {

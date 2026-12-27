@@ -128,9 +128,11 @@ public class TwitchAnnouncementWorker {
                                 "Stream went offline before live announcement was sent.", clock.instant());
                         return;
                     }
-                    if (!repository.clearAmbiguousAndProceed(record.id(), clock.instant())) {
-                        return;
-                    }
+                    String reason = record.lastError() != null && !record.lastError().isBlank()
+                            ? record.lastError()
+                            : "Previous send attempt was not found in Discord channel history.";
+                    retryPendingSend(record, reason);
+                    return;
                 }
                 case ReconcileResult.BotAbsent _ -> {
                     retryAmbiguousReconcile(record, "Discord gateway is not connected to guild.");
@@ -166,7 +168,7 @@ public class TwitchAnnouncementWorker {
         switch (discord.sendLiveAnnouncement(enriched.guildId(), enriched.channelId(), payload)) {
             case SendResult.Sent(var messageId) -> repository.markLiveSent(enriched.id(), messageId, clock.instant());
             case SendResult.AmbiguousFailure(var reason) ->
-                    repository.markSendAmbiguous(enriched.id(), reason, 0,
+                    repository.markSendAmbiguous(enriched.id(), reason, enriched.failures(),
                             clock.instant().plus(AMBIGUOUS_RECONCILE_DELAY), clock.instant());
             case SendResult.TransientFailure(var reason) -> retryPendingSend(enriched, reason);
             case SendResult.BotAbsent _ -> {

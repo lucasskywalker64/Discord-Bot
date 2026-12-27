@@ -6,6 +6,7 @@ import com.github.lucasskywalker64.twitch.announcement.TwitchAnnouncementDiscord
 import com.github.lucasskywalker64.twitch.announcement.TwitchAnnouncementDiscordGateway.ReconcileResult;
 import com.github.lucasskywalker64.twitch.announcement.TwitchAnnouncementDiscordGateway.SendResult;
 import net.dv8tion.jda.api.JDA;
+import net.dv8tion.jda.api.components.Component;
 import net.dv8tion.jda.api.components.MessageTopLevelComponentUnion;
 import net.dv8tion.jda.api.components.actionrow.ActionRow;
 import net.dv8tion.jda.api.components.buttons.Button;
@@ -154,10 +155,22 @@ class JdaTwitchAnnouncementGatewayTest {
 
         Instant since = Instant.parse("2026-12-27T12:00:00Z");
         Message chatter = mockMessage("other-msg", "other-user", since.plusSeconds(10), null, null);
+        Message nonActionRowBotMsg = mock(Message.class);
+        var botAuthor = mock(User.class);
+        var nonActionRow = mock(MessageTopLevelComponentUnion.class);
+        when(nonActionRowBotMsg.getId()).thenReturn("v2-msg");
+        when(nonActionRowBotMsg.getAuthor()).thenReturn(botAuthor);
+        when(botAuthor.getId()).thenReturn("bot-1");
+        when(nonActionRowBotMsg.getTimeCreated()).thenReturn(OffsetDateTime.ofInstant(since.plusSeconds(5), ZoneOffset.UTC));
+        when(nonActionRow.getType()).thenReturn(Component.Type.CONTAINER);
+        when(nonActionRow.asActionRow()).thenThrow(new IllegalStateException("Not an ActionRow"));
+        when(nonActionRowBotMsg.getComponents()).thenReturn(List.of(nonActionRow));
+        when(nonActionRowBotMsg.getEmbeds()).thenReturn(List.of());
+
         Message match = mockMessage("matched-msg", "bot-1", since.plusSeconds(2),
                 "https://twitch.tv/alpha_tv", "Boss Rush");
         List<Message> fullChatterPage = Collections.nCopies(50, chatter);
-        List<Message> secondPage = List.of(chatter, match);
+        List<Message> secondPage = List.of(chatter, nonActionRowBotMsg, match);
 
         when(retrieveAction.complete()).thenReturn(fullChatterPage, secondPage);
 
@@ -181,6 +194,7 @@ class JdaTwitchAnnouncementGatewayTest {
         when(message.getTimeCreated()).thenReturn(OffsetDateTime.ofInstant(createdAt, ZoneOffset.UTC));
         if (watchUrl != null) {
             var component = mock(MessageTopLevelComponentUnion.class);
+            when(component.getType()).thenReturn(Component.Type.ACTION_ROW);
             when(component.asActionRow()).thenReturn(ActionRow.of(Button.link(watchUrl, "Watch Stream")));
             when(message.getComponents()).thenReturn(List.of(component));
         } else {
