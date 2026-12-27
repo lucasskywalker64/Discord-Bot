@@ -75,20 +75,31 @@ public class DiscordListener extends ListenerAdapter {
 
     public record MembershipChanged(Membership membership, boolean installed) {}
 
+    public record GuildAvailable(Guild guild) {}
+
+    public record GuildUnavailable(String guildId) {}
+
     private void unavailable(String guild) {
         configuredGuilds.unavailable(guild);
         registrations.discardStale();
+        events.publishEvent(new GuildUnavailable(guild));
     }
 
     private void available(Guild guild, long session) {
         membership(guild.getId(), true);
         registrations.register(guild, session);
+        if (configuredGuilds.contains(guild.getId())) {
+            events.publishEvent(new GuildAvailable(guild));
+        }
     }
 
     private void membership(String guild, boolean installed) {
         var previous = configuredGuilds.membership(guild, installed);
         if (previous != null && previous == installed) return;
-        if (!installed) registrations.discardStale();
+        if (!installed) {
+            registrations.discardStale();
+            events.publishEvent(new GuildUnavailable(guild));
+        }
         var enrollment = configuredGuilds.snapshot().get(guild);
         if (enrollment != null && (!installed || previous != null)) {
             events.publishEvent(new MembershipChanged(enrollment, installed));

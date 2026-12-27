@@ -1,15 +1,19 @@
 package com.github.lucasskywalker64.discord;
 
 import com.github.lucasskywalker64.commands.CommandRegistry;
+import com.github.lucasskywalker64.commands.GuildCommandCatalog;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.exceptions.ErrorResponseException;
+import net.dv8tion.jda.api.interactions.commands.Command;
 import net.dv8tion.jda.api.interactions.commands.build.CommandData;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
@@ -17,7 +21,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-public class GuildCommandRegistration {
+public class GuildCommandRegistration implements GuildCommandCatalog {
 
     private static final Logger log = LoggerFactory.getLogger(GuildCommandRegistration.class);
     private static final int MAX_ATTEMPTS = 3;
@@ -27,6 +31,7 @@ public class GuildCommandRegistration {
     private final ScheduledExecutorService scheduler;
     private final Map<String, Registration> pending = new HashMap<>();
     private final Map<String, UUID> registered = new HashMap<>();
+    private final Map<String, Map<String, String>> commandIds = new HashMap<>();
     private boolean running;
     private long generation;
 
@@ -52,7 +57,21 @@ public class GuildCommandRegistration {
         });
         pending.clear();
         registered.clear();
+        commandIds.clear();
         configuredGuilds.resetMembership();
+    }
+
+    @Override
+    public List<CommandData> definitions() {
+        return commands.definitions();
+    }
+
+    @Override
+    public synchronized Map<String, String> commandIds(String guildId) {
+        if (!ready(guildId)) {
+            return Map.of();
+        }
+        return commandIds.getOrDefault(guildId, Map.of());
     }
 
     public synchronized boolean ready(String id) {
@@ -71,6 +90,7 @@ public class GuildCommandRegistration {
 
     synchronized void discardStale() {
         registered.entrySet().removeIf(e -> !e.getValue().equals(configuredGuilds.enrollment(e.getKey())));
+        commandIds.keySet().retainAll(registered.keySet());
         pending.values().removeIf(registration -> {
             if (registration.current()) return false;
             if (registration.retry != null) registration.retry.cancel(false);
@@ -84,6 +104,7 @@ public class GuildCommandRegistration {
         var enrollment = configuredGuilds.enrollment(guild.getId());
         if (enrollment == null) return false;
         registered.remove(guild.getId());
+        commandIds.remove(guild.getId());
         var registration = new Registration(guild, enrollment);
         pending.put(guild.getId(), registration);
         attempt(registration);
@@ -102,15 +123,26 @@ public class GuildCommandRegistration {
         registration.attempt++;
         try {
             registration.guild.updateCommands().addCommands(commands.definitions().toArray(CommandData[]::new))
-                    .queue(_ -> complete(registration), failure -> failed(registration, failure));
+                    .queue(registeredCommands -> complete(registration, registeredCommands),
+                            failure -> failed(registration, failure));
         } catch (RuntimeException failure) {
             failed(registration, failure);
         }
     }
 
-    private synchronized void complete(Registration registration) {
+    private synchronized void complete(Registration registration, @Nullable List<Command> registeredCommands) {
         if (pending.remove(registration.guild.getId(), registration) && registration.current()) {
             registered.put(registration.guild.getId(), registration.enrollment);
+            Map<String, String> ids = new HashMap<>();
+            if (registeredCommands != null) {
+                for (Command command : registeredCommands) {
+                    if (command != null && command.getName() != null && !command.getName().isBlank()
+                            && command.getId() != null && !command.getId().isBlank()) {
+                        ids.put(command.getName(), command.getId());
+                    }
+                }
+            }
+            commandIds.put(registration.guild.getId(), Map.copyOf(ids));
         }
     }
 

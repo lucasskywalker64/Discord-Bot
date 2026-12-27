@@ -7,6 +7,8 @@ import com.github.lucasskywalker64.guild.GuildOperationOutcome;
 import com.github.lucasskywalker64.guild.general.GeneralSettingsHandler;
 import com.github.lucasskywalker64.guild.general.GeneralSettingsView;
 import com.github.lucasskywalker64.guild.general.GetGeneralSettingsQuery;
+import com.github.lucasskywalker64.guild.general.MemberCountGatewayLookup;
+import com.github.lucasskywalker64.guild.general.MemberCountStatus;
 import com.github.lucasskywalker64.guild.general.SetMemberCountChannelCommand;
 import org.jspecify.annotations.Nullable;
 import org.springframework.http.HttpStatus;
@@ -21,6 +23,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -30,10 +33,13 @@ class GuildGeneralSettingsController {
 
     private final GeneralSettingsHandler handler;
     private final GuildDirectory directory;
+    private final MemberCountGatewayLookup gatewayLookup;
 
-    GuildGeneralSettingsController(GeneralSettingsHandler handler, GuildDirectory directory) {
+    GuildGeneralSettingsController(GeneralSettingsHandler handler, GuildDirectory directory,
+                                   MemberCountGatewayLookup gatewayLookup) {
         this.handler = handler;
         this.directory = directory;
+        this.gatewayLookup = gatewayLookup;
     }
 
     @GetMapping
@@ -51,7 +57,8 @@ class GuildGeneralSettingsController {
         return respond(handler.setMemberCountChannel(
                 new SetMemberCountChannelCommand(actor(principal), guildId, request.enrollment(),
                         request.memberCountChannelId()),
-                directory));
+                directory,
+                gatewayLookup.gatewayFor(guildId)));
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
@@ -74,7 +81,8 @@ class GuildGeneralSettingsController {
                     view.memberCountChannelMissing(),
                     view.voiceChannels().stream()
                             .map(channel -> new VoiceChannelResponse(channel.id(), channel.name()))
-                            .toList()));
+                            .toList(),
+                    MemberCountStatusResponse.from(view.memberCountStatus())));
             case GuildOperationOutcome.ValidationFailed(var code, var message) ->
                     ResponseEntity.status(HttpStatus.BAD_REQUEST).body(new ErrorBody(code, message));
             case GuildOperationOutcome.Unauthenticated(var code, var message) ->
@@ -91,7 +99,19 @@ class GuildGeneralSettingsController {
     record UpdateRequest(@Nullable UUID enrollment, @Nullable String memberCountChannelId) {}
 
     record SettingsResponse(String guildId, UUID enrollment, @Nullable String memberCountChannelId,
-                            boolean memberCountChannelMissing, List<VoiceChannelResponse> voiceChannels) {}
+                            boolean memberCountChannelMissing, List<VoiceChannelResponse> voiceChannels,
+                            MemberCountStatusResponse memberCountStatus) {}
+
+    record MemberCountStatusResponse(String state, @Nullable Instant lastSyncedAt,
+                                     @Nullable Integer lastMemberCount, @Nullable String failureReason) {
+        static MemberCountStatusResponse from(MemberCountStatus status) {
+            return new MemberCountStatusResponse(
+                    status.state().name(),
+                    status.lastSyncedAt(),
+                    status.lastMemberCount(),
+                    status.failureReason());
+        }
+    }
 
     record VoiceChannelResponse(String id, String name) {}
 

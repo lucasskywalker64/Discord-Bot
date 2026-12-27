@@ -30,14 +30,17 @@ public class GeneralSettingsHandler {
 
     private final GuildConfigurationRepository configurations;
     private final ConfiguredGuilds configuredGuilds;
+    private final MemberCountService memberCountService;
     private final TransactionTemplate readTransactions;
     private final TransactionTemplate writeTransactions;
     private final Clock clock;
 
     public GeneralSettingsHandler(GuildConfigurationRepository configurations, ConfiguredGuilds configuredGuilds,
+                                  MemberCountService memberCountService,
                                   PlatformTransactionManager transactionManager, Clock clock) {
         this.configurations = configurations;
         this.configuredGuilds = configuredGuilds;
+        this.memberCountService = Objects.requireNonNull(memberCountService, "memberCountService");
         this.readTransactions = new TransactionTemplate(transactionManager);
         this.readTransactions.setReadOnly(true);
         this.readTransactions.setTimeout(TRANSACTION_TIMEOUT_SECONDS);
@@ -49,19 +52,28 @@ public class GeneralSettingsHandler {
     public GuildOperationOutcome<GeneralSettingsView> get(GetGeneralSettingsQuery query, GuildDirectory directory) {
         Objects.requireNonNull(query, "query");
         Objects.requireNonNull(directory, "directory");
-        return execute(query.actor(), query.guildId(), new Operation.Read(), directory);
+        return execute(query.actor(), query.guildId(), new Operation.Read(), directory, null);
     }
 
     public GuildOperationOutcome<GeneralSettingsView> setMemberCountChannel(SetMemberCountChannelCommand command,
                                                                             GuildDirectory directory) {
+        return setMemberCountChannel(command, directory, null);
+    }
+
+    public GuildOperationOutcome<GeneralSettingsView> setMemberCountChannel(
+            SetMemberCountChannelCommand command,
+            GuildDirectory directory,
+            @Nullable MemberCountVoiceChannelGateway renameGateway) {
         Objects.requireNonNull(command, "command");
         Objects.requireNonNull(directory, "directory");
         return execute(command.actor(), command.guildId(),
-                new Operation.Write(command.expectedEnrollment(), command.channelId()), directory);
+                new Operation.Write(command.expectedEnrollment(), command.channelId()), directory, renameGateway);
     }
 
-    private GuildOperationOutcome<GeneralSettingsView> execute(GuildActor actor, String guildId, Operation operation,
-                                                               GuildDirectory directory) {
+    private GuildOperationOutcome<GeneralSettingsView> execute(
+            GuildActor actor, String guildId, Operation operation,
+            GuildDirectory directory,
+            @Nullable MemberCountVoiceChannelGateway renameGateway) {
         String expectedApplicationId = null;
         if (actor instanceof GuildActor.Dashboard dashboard) {
             var precheck = runBounded(readTransactions,
@@ -107,10 +119,29 @@ public class GeneralSettingsHandler {
                     "Choose an existing voice channel in this guild.");
         }
 
-        return runBounded(writeTransactions, () -> switch (actor) {
+        PersistedOutcome persisted = runBounded(writeTransactions, () -> switch (actor) {
             case GuildActor.Discord discord -> executeDiscord(discord, guildId, operation, guildView);
             case GuildActor.Dashboard dashboard -> executeDashboard(dashboard, guildId, operation, guildView);
-        }, GeneralSettingsHandler::storageUnavailable);
+        }, () -> new PersistedOutcome.Failed(storageUnavailable()));
+
+        return switch (persisted) {
+            case PersistedOutcome.Failed(var outcome) -> outcome;
+            case PersistedOutcome.Committed(var enrollment, var stored, var previousStored, var missing) -> {
+                MemberCountStatus status;
+                if (operation instanceof Operation.Write) {
+                    if (stored == null) {
+                        memberCountService.clearGuild(guildId);
+                        status = MemberCountStatus.unset();
+                    } else {
+                        status = memberCountService.syncOnSave(guildId, enrollment, stored, renameGateway);
+                    }
+                } else {
+                    status = memberCountService.status(guildId, stored, missing);
+                }
+                yield new GuildOperationOutcome.Success<>(new GeneralSettingsView(
+                        guildId, enrollment, stored, missing, guildView.voiceChannels(), status, previousStored));
+            }
+        };
     }
 
     private ClaimCheck precheckDashboard(GuildActor.Dashboard dashboard, String guildId, Operation operation) {
@@ -121,38 +152,38 @@ public class GeneralSettingsHandler {
         return validateClaim(configurations.findClaim(dashboard.accountId(), guildId), operation);
     }
 
-    private GuildOperationOutcome<GeneralSettingsView> executeDiscord(GuildActor.Discord actor, String guildId,
-                                                                      Operation operation,
-                                                                      GuildDirectory.GuildView guildView) {
+    private PersistedOutcome executeDiscord(GuildActor.Discord actor, String guildId,
+                                            Operation operation,
+                                            GuildDirectory.GuildView guildView) {
         var found = configurations.lockOwner(actor.discordId())
                 .flatMap(account -> configurations.owned(guildId, account, actor.enrollment()));
         if (!configuredGuilds.contains(guildId)) {
-            return new GuildOperationOutcome.Conflict<>(
+            return new PersistedOutcome.Failed(new GuildOperationOutcome.Conflict<>(
                     GuildOperationOutcome.Conflict.Reason.GUILD_NOT_ACTIVE,
                     "guild_not_configured",
-                    "Use this command in a configured guild.");
+                    "Use this command in a configured guild."));
         }
         if (found.isEmpty()) {
-            return notOwner();
+            return new PersistedOutcome.Failed(notOwner());
         }
         return finish(guildId, actor.enrollment(), found.orElseThrow(), operation, guildView);
     }
 
-    private GuildOperationOutcome<GeneralSettingsView> executeDashboard(GuildActor.Dashboard actor, String guildId,
-                                                                        Operation operation,
-                                                                        GuildDirectory.GuildView guildView) {
+    private PersistedOutcome executeDashboard(GuildActor.Dashboard actor, String guildId,
+                                              Operation operation,
+                                              GuildDirectory.GuildView guildView) {
         if (configurations.lockDashboardAccount(actor.accountId(), actor.loginVersion(), actor.sessionId(),
                 clock.instant()).isEmpty()) {
-            return staleSession();
+            return new PersistedOutcome.Failed(staleSession());
         }
         var checked = validateClaim(configurations.lockClaim(actor.accountId(), guildId), operation);
         if (checked instanceof ClaimCheck.Rejected(var outcome)) {
-            return outcome;
+            return new PersistedOutcome.Failed(outcome);
         }
         UUID activeEnrollment = ((ClaimCheck.Valid) checked).claim().enrollment();
         var found = configurations.owned(guildId, actor.accountId(), activeEnrollment);
         if (found.isEmpty()) {
-            return guildNotActive();
+            return new PersistedOutcome.Failed(guildNotActive());
         }
         return finish(guildId, activeEnrollment, found.orElseThrow(), operation, guildView);
     }
@@ -173,19 +204,19 @@ public class GeneralSettingsHandler {
         return new ClaimCheck.Valid(info);
     }
 
-    private GuildOperationOutcome<GeneralSettingsView> finish(String guildId, UUID enrollment,
-                                                              GuildConfiguration configuration, Operation operation,
-                                                              GuildDirectory.GuildView guildView) {
+    private PersistedOutcome finish(String guildId, UUID enrollment,
+                                    GuildConfiguration configuration, Operation operation,
+                                    GuildDirectory.GuildView guildView) {
+        String previousStored = configuration.getMemberCountVoiceChannelId();
         String stored;
         if (operation instanceof Operation.Write(_, var channelId)) {
             configurations.saveAndFlush(new GuildConfiguration(guildId, channelId));
             stored = channelId;
         } else {
-            stored = configuration.getMemberCountVoiceChannelId();
+            stored = previousStored;
         }
         boolean missing = stored != null && !guildView.hasVoiceChannel(stored);
-        return new GuildOperationOutcome.Success<>(new GeneralSettingsView(
-                guildId, enrollment, stored, missing, guildView.voiceChannels()));
+        return new PersistedOutcome.Committed(enrollment, stored, previousStored, missing);
     }
 
     private <T> T runBounded(TransactionTemplate template, Supplier<T> action, Supplier<T> onFailure) {
@@ -248,5 +279,12 @@ public class GeneralSettingsHandler {
         record Valid(GuildConfigurationRepository.ClaimInfo claim) implements ClaimCheck {}
 
         record Rejected(GuildOperationOutcome<GeneralSettingsView> outcome) implements ClaimCheck {}
+    }
+
+    private sealed interface PersistedOutcome {
+        record Committed(UUID enrollment, @Nullable String stored, @Nullable String previousStored, boolean missing)
+                implements PersistedOutcome {}
+
+        record Failed(GuildOperationOutcome<GeneralSettingsView> outcome) implements PersistedOutcome {}
     }
 }

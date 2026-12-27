@@ -2,8 +2,10 @@ package com.github.lucasskywalker64.discord;
 
 import com.github.lucasskywalker64.commands.CommandRegistry;
 import com.github.lucasskywalker64.commands.SubcommandModule;
-import com.github.lucasskywalker64.commands.general.GeneralPing;
+import com.github.lucasskywalker64.commands.general.GeneralHelp;
 import com.github.lucasskywalker64.commands.general.GeneralMemberCountAdd;
+import com.github.lucasskywalker64.commands.general.GeneralMemberCountRemove;
+import com.github.lucasskywalker64.commands.general.GeneralPing;
 import com.github.lucasskywalker64.commands.ticket.TicketAdminPanel;
 import com.github.lucasskywalker64.commands.ticket.TicketAdminSetup;
 import com.github.lucasskywalker64.commands.ticket.TicketAdminUpdate;
@@ -21,6 +23,7 @@ import com.github.lucasskywalker64.guild.ticket.TicketService;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import net.dv8tion.jda.api.JDABuilder;
 import net.dv8tion.jda.api.requests.GatewayIntent;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
@@ -49,6 +52,11 @@ public class DiscordConfiguration {
         return new GeneralPing();
     }
 
+    @Bean
+    GeneralHelp generalHelp(ObjectProvider<GuildCommandRegistration> registrations) {
+        return new GeneralHelp(registrations::getObject);
+    }
+
     @Bean(destroyMethod = "close")
     SimpleAsyncTaskExecutor guildSettingsExecutor() {
         var executor = new SimpleAsyncTaskExecutor("guild-settings-");
@@ -59,8 +67,14 @@ public class DiscordConfiguration {
 
     @Bean
     GeneralMemberCountAdd generalMemberCountAdd(GeneralSettingsHandler handler,
-                                               SimpleAsyncTaskExecutor guildSettingsExecutor) {
+                                                SimpleAsyncTaskExecutor guildSettingsExecutor) {
         return new GeneralMemberCountAdd(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    GeneralMemberCountRemove generalMemberCountRemove(GeneralSettingsHandler handler,
+                                                      SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new GeneralMemberCountRemove(handler, guildSettingsExecutor);
     }
 
     @Bean
@@ -156,8 +170,8 @@ public class DiscordConfiguration {
     @Bean
     DiscordLifecycle discordLifecycle(DiscordGatewayFactory factory, DiscordListener listener,
                                       GuildCommandRegistration registrations, InstallationConfigurationService settings,
-                                      ExecutorService discordLifecycleExecutor) {
-        return new DiscordLifecycle(factory, listener, registrations, settings, discordLifecycleExecutor);
+                                      ExecutorService discordLifecycleExecutor, ApplicationEventPublisher events) {
+        return new DiscordLifecycle(factory, listener, registrations, settings, discordLifecycleExecutor, events);
     }
 
     @Bean(destroyMethod = "shutdownNow")
