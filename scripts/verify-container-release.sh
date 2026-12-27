@@ -352,7 +352,7 @@ while time.time() < deadline:
         if sent_first and not sent_second and "Confirm new password:" in text:
             os.write(master, b"reset-admin-passphrase-456\n")
             sent_second = True
-    if proc.poll() is not None:
+    if not r and proc.poll() is not None:
         break
 
 os.close(master)

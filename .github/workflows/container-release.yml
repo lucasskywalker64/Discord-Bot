@@ -107,12 +107,15 @@ jobs:
     name: Build and publish immutable image
     needs: [validate, maven-verify]
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-immutable-${{ needs.validate.outputs.immutable_tag }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
     outputs:
-      image_digest: ${{ steps.build.outputs.digest }}
-      image_ref: ${{ needs.validate.outputs.image_repo }}@${{ steps.build.outputs.digest }}
+      image_digest: ${{ steps.resolve.outputs.image_digest }}
+      image_ref: ${{ needs.validate.outputs.image_repo }}@${{ steps.resolve.outputs.image_digest }}
       immutable_ref: ${{ needs.validate.outputs.image_repo }}:${{ needs.validate.outputs.immutable_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,8 +128,35 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check whether immutable tag already exists
+        id: existing
+        env:
+          IMMUTABLE_REF: ${{ needs.validate.outputs.image_repo }}:${{ needs.validate.outputs.immutable_tag }}
+        run: |
+          set -euo pipefail
+          ERR_FILE="$(mktemp)"
+          trap 'rm -f "${ERR_FILE}"' EXIT
+          if DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMMUTABLE_REF}" 2>"${ERR_FILE}")"; then
+            if ! [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Unexpected existing manifest digest for ${IMMUTABLE_REF}: ${DIGEST}" >&2
+              exit 1
+            fi
+            echo "Reusing already-published immutable image ${IMMUTABLE_REF} (${DIGEST}) without overwriting."
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+            echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
+          else
+            ERR_TEXT="$(cat "${ERR_FILE}")"
+            if printf '%s' "${ERR_TEXT}" | grep -Eqi '(not found|manifest unknown|name unknown|denied|403 Forbidden|404 Not Found)'; then
+              echo "Immutable tag ${IMMUTABLE_REF} does not exist yet; proceeding to build and push."
+              echo "exists=false" >> "${GITHUB_OUTPUT}"
+            else
+              echo "Failed to inspect existing immutable tag ${IMMUTABLE_REF}: ${ERR_TEXT}" >&2
+              exit 1
+            fi
+          fi
       - name: Build and push linux/amd64 immutable image
         id: build
+        if: steps.existing.outputs.exists != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -142,6 +172,24 @@ jobs:
             OCI_CREATED=${{ needs.validate.outputs.created_at }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Record immutable image digest
+        id: resolve
+        env:
+          EXISTING_EXISTS: ${{ steps.existing.outputs.exists }}
+          EXISTING_DIGEST: ${{ steps.existing.outputs.digest }}
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ "${EXISTING_EXISTS}" = "true" ]; then
+            DIGEST="${EXISTING_DIGEST}"
+          else
+            DIGEST="${BUILT_DIGEST}"
+          fi
+          if ! [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid resolved manifest digest: ${DIGEST}" >&2
+            exit 1
+          fi
+          echo "image_digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
       - name: Build static deploy bundle
         run: ./scripts/build-release-bundle.sh "${{ needs.validate.outputs.release_version }}" dist
       - name: Upload deploy bundle artifact
@@ -240,23 +288,22 @@ jobs:
           IMAGE_REF: ${{ needs.publish-immutable.outputs.image_ref }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create --tag "${IMAGE_REPO}:develop" "${IMAGE_REF}"
+          docker buildx imagetools create --prefer-index=false --tag "${IMAGE_REPO}:develop" "${IMAGE_REF}"
           docker logout ghcr.io >/dev/null 2>&1 || true
           rm -rf "${HOME}/.docker/config.json"
           docker pull "${IMAGE_REPO}:develop"
           docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE_REPO}:develop" | grep -Fq "${IMAGE_REPO}@${IMAGE_DIGEST}"
 
-  promote-main:
-    name: Promote :latest and publish GitHub Release
+  publish-release:
+    name: Publish per-version GitHub Release and deploy bundle
     needs: [validate, publish-immutable, verify-published]
     if: needs.validate.outputs.channel == 'main'
     runs-on: ubuntu-latest
     concurrency:
-      group: publish-channel-main
+      group: publish-release-${{ needs.validate.outputs.release_version }}
       cancel-in-progress: false
     permissions:
       contents: write
-      packages: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -266,6 +313,56 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Publish versioned GitHub Release and bundle assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_version }}
+          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ needs.publish-immutable.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="dist/discord-bot-${RELEASE_TAG}-deploy.tar.gz"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+          cat > "${NOTES_FILE}" <<EOF
+          ## Container image
+
+          - **Version:** \`${RELEASE_TAG}\`
+          - **Commit:** \`${GITHUB_SHA}\`
+          - **Platform:** \`linux/amd64\`
+          - **Version tag:** \`${IMAGE_REPO}:${RELEASE_TAG}\`
+          - **Digest:** \`${IMAGE_REPO}@${IMAGE_DIGEST}\`
+
+          ## Deployment bundle
+
+          Download \`discord-bot-${RELEASE_TAG}-deploy.tar.gz\`, verify it with \`SHA256SUMS.txt\`, and follow the included \`README.md\` to deploy with Docker Compose, Dockge, or \`docker run\`.
+          EOF
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" "${ARCHIVE}" dist/SHA256SUMS.txt --clobber
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${RELEASE_TAG}" \
+              --latest=false \
+              --notes-file "${NOTES_FILE}" \
+              "${ARCHIVE}" dist/SHA256SUMS.txt
+          fi
+
+  promote-main:
+    name: Promote :latest moving tag
+    needs: [validate, publish-immutable, verify-published, publish-release]
+    if: needs.validate.outputs.channel == 'main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-channel-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    steps:
       - name: Determine whether tag should move :latest
         id: semver
         env:
@@ -315,46 +412,16 @@ jobs:
           IMAGE_REF: ${{ needs.publish-immutable.outputs.image_ref }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create --tag "${IMAGE_REPO}:latest" "${IMAGE_REF}"
+          docker buildx imagetools create --prefer-index=false --tag "${IMAGE_REPO}:latest" "${IMAGE_REF}"
           docker logout ghcr.io >/dev/null 2>&1 || true
           rm -rf "${HOME}/.docker/config.json"
           docker pull "${IMAGE_REPO}:latest"
           docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE_REPO}:latest" | grep -Fq "${IMAGE_REPO}@${IMAGE_DIGEST}"
-      - name: Publish GitHub Release
+      - name: Align GitHub Release Latest marker with :latest promotion
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_version }}
-          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
-          IMAGE_DIGEST: ${{ needs.publish-immutable.outputs.image_digest }}
           PROMOTE_LATEST: ${{ steps.semver.outputs.promote_latest }}
         run: |
           set -euo pipefail
-          ARCHIVE="dist/discord-bot-${RELEASE_TAG}-deploy.tar.gz"
-          NOTES_FILE="$(mktemp)"
-          cat > "${NOTES_FILE}" <<EOF
-          ## Container image
-
-          - **Version:** \`${RELEASE_TAG}\`
-          - **Commit:** \`${GITHUB_SHA}\`
-          - **Platform:** \`linux/amd64\`
-          - **Version tag:** \`${IMAGE_REPO}:${RELEASE_TAG}\`
-          - **Digest:** \`${IMAGE_REPO}@${IMAGE_DIGEST}\`
-          - **\`:latest\` updated:** \`${PROMOTE_LATEST}\`
-
-          ## Deployment bundle
-
-          Download \`discord-bot-${RELEASE_TAG}-deploy.tar.gz\`, verify it with \`SHA256SUMS.txt\`, and follow the included \`README.md\` to deploy with Docker Compose, Dockge, or \`docker run\`.
-          EOF
-
-          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file "${NOTES_FILE}"
-            gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" "${ARCHIVE}" dist/SHA256SUMS.txt --clobber
-          else
-            gh release create "${RELEASE_TAG}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --target "${GITHUB_SHA}" \
-              --title "${RELEASE_TAG}" \
-              --notes-file "${NOTES_FILE}" \
-              "${ARCHIVE}" dist/SHA256SUMS.txt
-          fi
-          rm -f "${NOTES_FILE}"
+          gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --latest="${PROMOTE_LATEST}"
