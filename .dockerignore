@@ -1,0 +1,12 @@
+.git
+.github
+.idea
+.vscode
+.ai
+.tmp
+deploy
+docs
+target
+frontend/node_modules
+*.env
+!.env.example

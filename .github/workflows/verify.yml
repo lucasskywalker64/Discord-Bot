@@ -60,7 +60,7 @@ jobs:
           else:
               verify = False
               for path in files:
-                  if path == '.github/workflows/verify.yml':
+                  if path in ('.github/workflows/verify.yml', '.github/workflows/container-release.yml'):
                       verify = True
                       break
                   matched_ignored = (
@@ -91,14 +91,56 @@ jobs:
           cache: maven
       - run: ./mvnw -B -ntp verify
 
+  container-verify:
+    name: Container verify
+    needs: [changes, verify]
+    if: needs.changes.outputs.verify == 'true' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build linux/amd64 candidate image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: discord-bot:candidate-${{ github.sha }}
+          build-args: |
+            OCI_SOURCE=${{ github.server_url }}/${{ github.repository }}
+            OCI_REVISION=${{ github.sha }}
+            OCI_VERSION=candidate-${{ github.sha }}
+            OCI_CREATED=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+      - name: Build static deploy bundle
+        run: ./scripts/build-release-bundle.sh "candidate-${GITHUB_SHA}" dist
+      - name: Verify Compose stack and docker run contract
+        run: ./scripts/verify-container-release.sh "discord-bot:candidate-${GITHUB_SHA}" "dist/discord-bot-candidate-${GITHUB_SHA}-deploy.tar.gz"
+      - name: Upload candidate deploy bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deploy-bundle-candidate-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+
   ci-passed:
     name: ci-passed
-    needs: [changes, verify]
+    needs: [changes, verify, container-verify]
     if: always()
     runs-on: ubuntu-latest
     env:
       CHANGES_RESULT: ${{ needs.changes.result }}
+      VERIFY_REQUIRED: ${{ needs.changes.outputs.verify }}
       VERIFY_RESULT: ${{ needs.verify.result }}
+      CONTAINER_VERIFY_RESULT: ${{ needs.container-verify.result }}
+      EVENT_NAME: ${{ github.event_name }}
+      REF_NAME: ${{ github.ref }}
     steps:
       - name: Verify required CI jobs succeeded or were legitimately skipped
         shell: bash
@@ -108,7 +150,23 @@ jobs:
             echo "changes job did not succeed: $CHANGES_RESULT" >&2
             exit 1
           fi
-          if [ "$VERIFY_RESULT" != "success" ] && [ "$VERIFY_RESULT" != "skipped" ]; then
-            echo "verify job did not pass: $VERIFY_RESULT" >&2
-            exit 1
+          if [ "$VERIFY_REQUIRED" = "true" ]; then
+            if [ "$VERIFY_RESULT" != "success" ]; then
+              echo "verify job did not pass: $VERIFY_RESULT" >&2
+              exit 1
+            fi
+            if [ "$EVENT_NAME" = "pull_request" ] || [ "$REF_NAME" = "refs/heads/main" ]; then
+              if [ "$CONTAINER_VERIFY_RESULT" != "success" ]; then
+                echo "container-verify job did not pass: $CONTAINER_VERIFY_RESULT" >&2
+                exit 1
+              fi
+            elif [ "$CONTAINER_VERIFY_RESULT" != "success" ] && [ "$CONTAINER_VERIFY_RESULT" != "skipped" ]; then
+              echo "container-verify job did not pass: $CONTAINER_VERIFY_RESULT" >&2
+              exit 1
+            fi
+          else
+            if [ "$VERIFY_RESULT" != "skipped" ] || [ "$CONTAINER_VERIFY_RESULT" != "skipped" ]; then
+              echo "unexpected job state when verify=false: verify=$VERIFY_RESULT container-verify=$CONTAINER_VERIFY_RESULT" >&2
+              exit 1
+            fi
           fi
