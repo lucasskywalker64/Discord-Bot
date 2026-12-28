@@ -40,4 +40,29 @@ class TwitchListEmbedTest {
         assertEquals(25, embed.getFields().size());
         assertTrue(embed.getLength() <= 6000, () -> "Embed length exceeded 6000: " + embed.getLength());
     }
+
+    @Test
+    void preservesRealNewlinesAndFullLongMessagesWhenWithinEmbedBudget() {
+        String multiLineMessage = "wow look at this stream <a:catyep:1058073651011928174>\n\n"
+                + "wow this is on a different line! " + "x".repeat(250);
+        var follow = new FollowedChannelView(
+                "71092938",
+                "xqc",
+                "1115760987409227846",
+                false,
+                multiLineMessage,
+                null,
+                false,
+                1,
+                SubscriptionSyncStatus.ACTIVE,
+                null);
+        var view = new SettingsView("1051167269146861668", UUID.randomUUID(), true,
+                List.of(follow), List.of(), List.of(), List.of());
+
+        var embed = TwitchList.buildEmbed(view);
+        assertEquals(1, embed.getFields().size());
+        String value = embed.getFields().getFirst().getValue();
+        assertTrue(value.contains("Message:\n" + multiLineMessage), () -> "Unexpected field value: " + value);
+        assertTrue(!value.contains("\\n"), () -> "Escaped newline leaked into field value: " + value);
+    }
 }
