@@ -1,0 +1,734 @@
+name: Container Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  release:
+    types:
+      - published
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate release metadata
+    if: github.event_name == 'push' || (!github.event.release.prerelease && !github.event.release.draft)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      mode: ${{ steps.meta.outputs.mode }}
+      tag: ${{ steps.meta.outputs.tag }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      image_repo: ${{ steps.meta.outputs.image_repo }}
+      created_at: ${{ steps.meta.outputs.created_at }}
+    steps:
+      - name: Guard public repository and resolve tagged commit
+        id: ref
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "${REPO_PRIVATE}" = "true" ]; then
+            echo "Refusing to run public container release workflow on a private repository." >&2
+            exit 1
+          fi
+
+          if [ "${EVENT_NAME}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            COMMIT_SHA="${GITHUB_SHA}"
+          elif [ "${EVENT_NAME}" = "release" ]; then
+            TAG="${RELEASE_TAG_NAME}"
+            REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}")"
+            OBJ_TYPE="$(printf '%s' "${REF_JSON}" | jq -r '.object.type')"
+            OBJ_SHA="$(printf '%s' "${REF_JSON}" | jq -r '.object.sha')"
+            if [ "${OBJ_TYPE}" = "tag" ]; then
+              COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${OBJ_SHA}" --jq '.object.sha')"
+            elif [ "${OBJ_TYPE}" = "commit" ]; then
+              COMMIT_SHA="${OBJ_SHA}"
+            else
+              echo "Unsupported git tag object type '${OBJ_TYPE}' for '${TAG}'." >&2
+              exit 1
+            fi
+          else
+            echo "Unsupported event: ${EVENT_NAME}" >&2
+            exit 1
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "commit_sha=${COMMIT_SHA}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.ref.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Validate tag, branch ancestry, pom.xml, and CHANGELOG.md
+        id: meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ steps.ref.outputs.tag }}
+          COMMIT_SHA: ${{ steps.ref.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          IMAGE_REPO="ghcr.io/$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          CREATED_AT="$(git show -s --format=%cI "${COMMIT_SHA}")"
+
+          TAG_INFO="$(python3 scripts/release_metadata.py parse-tag "${TAG}")"
+          TAG_KIND="$(printf '%s\n' "${TAG_INFO}" | awk -F= '$1=="kind"{print $2}')"
+
+          if [ "${EVENT_NAME}" = "push" ] && [ "${TAG_KIND}" = "prerelease" ]; then
+            COMPARE_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${COMMIT_SHA}...develop" --jq .status)"
+            if [ "${COMPARE_STATUS}" != "identical" ] && [ "${COMPARE_STATUS}" != "ahead" ]; then
+              echo "Prerelease tag '${TAG}' (${COMMIT_SHA}) must point to a commit on develop (compare status: ${COMPARE_STATUS})." >&2
+              exit 1
+            fi
+            python3 scripts/release_metadata.py validate-pom "${TAG}" pom.xml >/dev/null
+            MODE="prerelease-publish"
+          elif [ "${EVENT_NAME}" = "push" ] && [ "${TAG_KIND}" = "stable" ]; then
+            COMPARE_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${COMMIT_SHA}...main" --jq .status)"
+            if [ "${COMPARE_STATUS}" != "identical" ] && [ "${COMPARE_STATUS}" != "ahead" ]; then
+              echo "Stable release tag '${TAG}' (${COMMIT_SHA}) must point to a commit on main (compare status: ${COMPARE_STATUS})." >&2
+              exit 1
+            fi
+            python3 scripts/release_metadata.py validate-pom "${TAG}" pom.xml >/dev/null
+            python3 scripts/release_metadata.py extract-changelog "${TAG}" CHANGELOG.md >/dev/null
+            MODE="stable-draft"
+          elif [ "${EVENT_NAME}" = "release" ]; then
+            if [ "${TAG_KIND}" != "stable" ]; then
+              echo "Published GitHub Release tag '${TAG}' must be strict semver vX.Y.Z." >&2
+              exit 1
+            fi
+            COMPARE_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${COMMIT_SHA}...main" --jq .status)"
+            if [ "${COMPARE_STATUS}" != "identical" ] && [ "${COMPARE_STATUS}" != "ahead" ]; then
+              echo "Published release tag '${TAG}' (${COMMIT_SHA}) must point to a commit on main (compare status: ${COMPARE_STATUS})." >&2
+              exit 1
+            fi
+            python3 scripts/release_metadata.py validate-pom "${TAG}" pom.xml >/dev/null
+            python3 scripts/release_metadata.py extract-changelog "${TAG}" CHANGELOG.md >/dev/null
+
+            STAGING_RUN_IDS="$(gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/container-release.yml/runs?event=push&head_sha=${COMMIT_SHA}&status=completed&per_page=100" \
+              --jq ".workflow_runs[] | select(.head_branch == \"${TAG}\" and .conclusion == \"success\") | .id")"
+            STAGING_VERIFIED=false
+            for RUN_ID in ${STAGING_RUN_IDS}; do
+              MATCHED_JOB="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+                --jq '.jobs[] | select(.name == "Verify candidate and create draft GitHub Release" and .conclusion == "success") | .id')"
+              if [ -n "${MATCHED_JOB}" ]; then
+                STAGING_VERIFIED=true
+                break
+              fi
+            done
+            if [ "${STAGING_VERIFIED}" != "true" ]; then
+              echo "No successful Stage 1 draft-staging run found for tag '${TAG}' at commit ${COMMIT_SHA}; push the tag and let draft staging pass before publishing the GitHub Release." >&2
+              exit 1
+            fi
+
+            STAGE_CHECK_DIR="$(mktemp -d)"
+            trap 'rm -rf "${STAGE_CHECK_DIR}"' EXIT
+            gh release download "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern "discord-bot-${TAG}-deploy.tar.gz" \
+              --pattern "SHA256SUMS.txt" \
+              --dir "${STAGE_CHECK_DIR}/published"
+            (cd "${STAGE_CHECK_DIR}/published" && sha256sum -c SHA256SUMS.txt)
+            ./scripts/build-release-bundle.sh "${TAG}" "${STAGE_CHECK_DIR}/expected" >/dev/null
+            if ! diff -u "${STAGE_CHECK_DIR}/expected/SHA256SUMS.txt" "${STAGE_CHECK_DIR}/published/SHA256SUMS.txt"; then
+              echo "Published Release deploy bundle checksums do not match deterministic bundle for ${TAG} (${COMMIT_SHA})." >&2
+              exit 1
+            fi
+            MODE="stable-publish"
+          else
+            echo "Unhandled release validation combination: event=${EVENT_NAME} kind=${TAG_KIND}" >&2
+            exit 1
+          fi
+
+          {
+            echo "mode=${MODE}"
+            echo "tag=${TAG}"
+            echo "commit_sha=${COMMIT_SHA}"
+            echo "image_repo=${IMAGE_REPO}"
+            echo "created_at=${CREATED_AT}"
+          } >> "${GITHUB_OUTPUT}"
+
+  maven-verify:
+    name: Build and verify application once
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+          persist-credentials: false
+      - name: Run release metadata unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: '25.0.5+8'
+          cache: maven
+      - run: ./mvnw -B -ntp verify
+      - name: Stage verified application JAR
+        run: |
+          set -euo pipefail
+          mkdir -p prebuilt-jar
+          set -- target/DiscordBot-*.jar
+          if [ "$#" -ne 1 ]; then
+            echo "Expected exactly one target/DiscordBot-*.jar, found $#" >&2
+            exit 1
+          fi
+          cp "$1" prebuilt-jar/discord-bot.jar
+      - name: Upload verified JAR artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-jar-${{ needs.validate.outputs.tag }}-${{ needs.validate.outputs.commit_sha }}
+          path: prebuilt-jar/discord-bot.jar
+          retention-days: 1
+          if-no-files-found: error
+      - name: Build static deploy bundle
+        if: needs.validate.outputs.mode != 'stable-publish'
+        run: ./scripts/build-release-bundle.sh "${{ needs.validate.outputs.tag }}" dist
+      - name: Upload deploy bundle artifact
+        if: needs.validate.outputs.mode != 'stable-publish'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deploy-bundle-${{ needs.validate.outputs.tag }}-${{ needs.validate.outputs.commit_sha }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  stage-stable-draft:
+    name: Verify candidate and create draft GitHub Release
+    needs: [validate, maven-verify]
+    if: needs.validate.outputs.mode == 'stable-draft'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: publish-release-${{ needs.validate.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+          persist-credentials: false
+      - name: Download verified JAR artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-jar-${{ needs.validate.outputs.tag }}-${{ needs.validate.outputs.commit_sha }}
+          path: prebuilt-jar
+      - name: Download deploy bundle artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deploy-bundle-${{ needs.validate.outputs.tag }}-${{ needs.validate.outputs.commit_sha }}
+          path: dist
+      - name: Verify bundle checksums
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build local linux/amd64 candidate image (no GHCR push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ci-runtime
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: discord-bot:draft-${{ needs.validate.outputs.tag }}
+          build-args: |
+            OCI_SOURCE=${{ github.server_url }}/${{ github.repository }}
+            OCI_REVISION=${{ needs.validate.outputs.commit_sha }}
+            OCI_VERSION=${{ needs.validate.outputs.tag }}
+            OCI_CREATED=${{ needs.validate.outputs.created_at }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Run full Compose and docker run verification against local candidate
+        run: |
+          ./scripts/verify-container-release.sh \
+            "discord-bot:draft-${{ needs.validate.outputs.tag }}" \
+            "dist/discord-bot-${{ needs.validate.outputs.tag }}-deploy.tar.gz"
+      - name: Create or update draft GitHub Release with changelog and bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          COMMIT_SHA: ${{ needs.validate.outputs.commit_sha }}
+          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="dist/discord-bot-${RELEASE_TAG}-deploy.tar.gz"
+          CHANGELOG_FILE="$(mktemp)"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${CHANGELOG_FILE}" "${NOTES_FILE}"' EXIT
+
+          python3 scripts/release_metadata.py extract-changelog "${RELEASE_TAG}" CHANGELOG.md > "${CHANGELOG_FILE}"
+          python3 scripts/release_metadata.py render-notes \
+            --tag "${RELEASE_TAG}" \
+            --commit-sha "${COMMIT_SHA}" \
+            --image-repo "${IMAGE_REPO}" \
+            --body-file "${CHANGELOG_FILE}" \
+            --output "${NOTES_FILE}"
+
+          RELEASE_STATE="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq ".[] | select(.tag_name == \"${RELEASE_TAG}\") | if .draft then \"draft\" else \"published\" end")"
+          RELEASE_STATE="${RELEASE_STATE%%$'\n'*}"
+          if [ "${RELEASE_STATE}" = "published" ]; then
+            echo "Release '${RELEASE_TAG}' is already published; refusing to overwrite from draft staging." >&2
+            exit 1
+          elif [ "${RELEASE_STATE}" = "draft" ]; then
+            gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" "${ARCHIVE}" dist/SHA256SUMS.txt --clobber
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --draft \
+              --verify-tag \
+              --latest=false \
+              --title "${RELEASE_TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              "${ARCHIVE}" dist/SHA256SUMS.txt
+          fi
+
+  publish-immutable:
+    name: Build and publish multi-arch immutable image
+    needs: [validate, maven-verify]
+    if: needs.validate.outputs.mode == 'prerelease-publish' || needs.validate.outputs.mode == 'stable-publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: publish-immutable-${{ needs.validate.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_digest: ${{ steps.resolve.outputs.image_digest }}
+      image_ref: ${{ needs.validate.outputs.image_repo }}@${{ steps.resolve.outputs.image_digest }}
+      immutable_ref: ${{ needs.validate.outputs.image_repo }}:${{ needs.validate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+          persist-credentials: false
+      - name: Download verified JAR artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-jar-${{ needs.validate.outputs.tag }}-${{ needs.validate.outputs.commit_sha }}
+          path: prebuilt-jar
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check whether immutable multi-arch tag already exists
+        id: existing
+        env:
+          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
+          IMMUTABLE_REF: ${{ needs.validate.outputs.image_repo }}:${{ needs.validate.outputs.tag }}
+          COMMIT_SHA: ${{ needs.validate.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          ERR_FILE="$(mktemp)"
+          trap 'rm -f "${ERR_FILE}"' EXIT
+          if DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMMUTABLE_REF}" 2>"${ERR_FILE}")"; then
+            if ! [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Unexpected existing manifest digest for ${IMMUTABLE_REF}: ${DIGEST}" >&2
+              exit 1
+            fi
+            PLATFORMS_OUT="$(docker buildx imagetools inspect --raw "${IMAGE_REPO}@${DIGEST}" | python3 scripts/release_metadata.py parse-oci-index)"
+            while IFS='=' read -r PLAT PLAT_DIGEST; do
+              [ -n "${PLAT}" ] || continue
+              EXISTING_REV="$(docker buildx imagetools inspect --format '{{with .Image.Config.Labels}}{{index . "org.opencontainers.image.revision"}}{{end}}' "${IMAGE_REPO}@${PLAT_DIGEST}")"
+              if [ "${EXISTING_REV}" != "${COMMIT_SHA}" ]; then
+                echo "Immutable tag ${IMMUTABLE_REF} (${DIGEST}) platform ${PLAT} (${PLAT_DIGEST}) has revision '${EXISTING_REV}', not '${COMMIT_SHA}'; refusing to reuse or overwrite." >&2
+                exit 1
+              fi
+            done <<< "${PLATFORMS_OUT}"
+            echo "Reusing already-published multi-arch immutable image ${IMMUTABLE_REF} (${DIGEST}) for revision ${COMMIT_SHA} without overwriting."
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+            echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
+          else
+            ERR_TEXT="$(cat "${ERR_FILE}")"
+            if printf '%s' "${ERR_TEXT}" | grep -Eqi '(not found|manifest unknown|name unknown|denied|403 Forbidden|404 Not Found)'; then
+              echo "Immutable tag ${IMMUTABLE_REF} does not exist yet; proceeding to build and push."
+              echo "exists=false" >> "${GITHUB_OUTPUT}"
+            else
+              echo "Failed to inspect existing immutable tag ${IMMUTABLE_REF}: ${ERR_TEXT}" >&2
+              exit 1
+            fi
+          fi
+      - name: Build and push linux/amd64,linux/arm64 immutable image from verified JAR
+        id: build
+        if: steps.existing.outputs.exists != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ci-runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ needs.validate.outputs.image_repo }}:${{ needs.validate.outputs.tag }}
+          build-args: |
+            OCI_SOURCE=${{ github.server_url }}/${{ github.repository }}
+            OCI_REVISION=${{ needs.validate.outputs.commit_sha }}
+            OCI_VERSION=${{ needs.validate.outputs.tag }}
+            OCI_CREATED=${{ needs.validate.outputs.created_at }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Record immutable image index digest
+        id: resolve
+        env:
+          EXISTING_EXISTS: ${{ steps.existing.outputs.exists }}
+          EXISTING_DIGEST: ${{ steps.existing.outputs.digest }}
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ "${EXISTING_EXISTS}" = "true" ]; then
+            DIGEST="${EXISTING_DIGEST}"
+          else
+            DIGEST="${BUILT_DIGEST}"
+          fi
+          if ! [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid resolved manifest digest: ${DIGEST}" >&2
+            exit 1
+          fi
+          echo "image_digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
+
+  verify-published:
+    name: Verify anonymous multi-arch pull and deployment stack
+    needs: [validate, publish-immutable]
+    if: needs.validate.outputs.mode == 'prerelease-publish' || needs.validate.outputs.mode == 'stable-publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+          persist-credentials: false
+      - name: Download prerelease deploy bundle artifact
+        if: needs.validate.outputs.mode == 'prerelease-publish'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deploy-bundle-${{ needs.validate.outputs.tag }}-${{ needs.validate.outputs.commit_sha }}
+          path: dist
+      - name: Download published stable release bundle assets
+        if: needs.validate.outputs.mode == 'stable-publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "discord-bot-${RELEASE_TAG}-deploy.tar.gz" \
+            --pattern "SHA256SUMS.txt" \
+            --dir dist
+      - name: Verify bundle checksums
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Anonymous GHCR multi-arch index and pull check
+        env:
+          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ needs.publish-immutable.outputs.image_digest }}
+          IMAGE_REF: ${{ needs.publish-immutable.outputs.image_ref }}
+          IMMUTABLE_REF: ${{ needs.publish-immutable.outputs.immutable_ref }}
+          COMMIT_SHA: ${{ needs.validate.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          rm -rf "${HOME}/.docker/config.json"
+
+          if ! PULLED_INDEX_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMMUTABLE_REF}")"; then
+            echo "Anonymous registry inspect failed for ${IMMUTABLE_REF}. Ensure the GHCR package visibility is set to Public." >&2
+            exit 1
+          fi
+          if [ "${PULLED_INDEX_DIGEST}" != "${IMAGE_DIGEST}" ]; then
+            echo "Immutable tag ${IMMUTABLE_REF} resolved to ${PULLED_INDEX_DIGEST}, expected ${IMAGE_DIGEST}." >&2
+            exit 1
+          fi
+
+          PLATFORMS_OUT="$(docker buildx imagetools inspect --raw "${IMAGE_REF}" | python3 scripts/release_metadata.py parse-oci-index)"
+          while IFS='=' read -r PLAT PLAT_DIGEST; do
+            [ -n "${PLAT}" ] || continue
+            PLAT_REV="$(docker buildx imagetools inspect --format '{{with .Image.Config.Labels}}{{index . "org.opencontainers.image.revision"}}{{end}}' "${IMAGE_REPO}@${PLAT_DIGEST}")"
+            if [ "${PLAT_REV}" != "${COMMIT_SHA}" ]; then
+              echo "Platform ${PLAT} (${PLAT_DIGEST}) has revision '${PLAT_REV}', expected '${COMMIT_SHA}'." >&2
+              exit 1
+            fi
+            echo "Verified anonymous multi-arch manifest: ${PLAT} (${PLAT_DIGEST}) rev=${PLAT_REV}"
+          done <<< "${PLATFORMS_OUT}"
+
+          if ! docker pull "${IMMUTABLE_REF}"; then
+            echo "Anonymous pull failed for ${IMMUTABLE_REF}. Ensure the GHCR package visibility is set to Public." >&2
+            exit 1
+          fi
+          docker pull "${IMAGE_REF}"
+
+          if ! docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMMUTABLE_REF}" | grep -Fq "${IMAGE_REPO}@${IMAGE_DIGEST}"; then
+            echo "Pulled immutable tag ${IMMUTABLE_REF} does not match expected index digest ${IMAGE_DIGEST}" >&2
+            exit 1
+          fi
+      - name: Run full Compose and docker run verification against anonymous-pulled image
+        run: |
+          ./scripts/verify-container-release.sh \
+            "${{ needs.publish-immutable.outputs.image_ref }}" \
+            "dist/discord-bot-${{ needs.validate.outputs.tag }}-deploy.tar.gz"
+
+  publish-prerelease:
+    name: Publish GitHub Prerelease and deploy bundle
+    needs: [validate, publish-immutable, verify-published]
+    if: needs.validate.outputs.mode == 'prerelease-publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: publish-release-${{ needs.validate.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deploy-bundle-${{ needs.validate.outputs.tag }}-${{ needs.validate.outputs.commit_sha }}
+          path: dist
+      - name: Verify bundle checksums
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Publish versioned GitHub Prerelease with generated notes and digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          COMMIT_SHA: ${{ needs.validate.outputs.commit_sha }}
+          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ needs.publish-immutable.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="dist/discord-bot-${RELEASE_TAG}-deploy.tar.gz"
+          GEN_FILE="$(mktemp)"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${GEN_FILE}" "${NOTES_FILE}"' EXIT
+
+          gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="${RELEASE_TAG}" \
+            -f target_commitish="${COMMIT_SHA}" \
+            --jq '.body' > "${GEN_FILE}"
+
+          python3 scripts/release_metadata.py render-notes \
+            --tag "${RELEASE_TAG}" \
+            --commit-sha "${COMMIT_SHA}" \
+            --image-repo "${IMAGE_REPO}" \
+            --image-digest "${IMAGE_DIGEST}" \
+            --body-file "${GEN_FILE}" \
+            --output "${NOTES_FILE}"
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" "${ARCHIVE}" dist/SHA256SUMS.txt --clobber
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --prerelease --latest=false --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --prerelease \
+              --latest=false \
+              --title "${RELEASE_TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              "${ARCHIVE}" dist/SHA256SUMS.txt
+          fi
+
+  update-stable-release:
+    name: Record verified multi-arch digest in GitHub Release
+    needs: [validate, publish-immutable, verify-published]
+    if: needs.validate.outputs.mode == 'stable-publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: publish-release-${{ needs.validate.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+          persist-credentials: false
+      - name: Update published GitHub Release notes with verified digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          COMMIT_SHA: ${{ needs.validate.outputs.commit_sha }}
+          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ needs.publish-immutable.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+          EXISTING_FILE="$(mktemp)"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${EXISTING_FILE}" "${NOTES_FILE}"' EXIT
+
+          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json body --jq '.body' > "${EXISTING_FILE}"
+          python3 scripts/release_metadata.py render-notes \
+            --tag "${RELEASE_TAG}" \
+            --commit-sha "${COMMIT_SHA}" \
+            --image-repo "${IMAGE_REPO}" \
+            --image-digest "${IMAGE_DIGEST}" \
+            --body-file "${EXISTING_FILE}" \
+            --output "${NOTES_FILE}"
+
+          gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file "${NOTES_FILE}"
+
+  promote-latest:
+    name: Promote :latest channel and align GitHub Release Latest
+    needs: [validate, publish-immutable, verify-published, update-stable-release]
+    if: needs.validate.outputs.mode == 'stable-publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: publish-channel-latest
+      queue: max
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+          persist-credentials: false
+      - name: Evaluate semver channel promotion for :latest
+        id: semver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          CHANNEL_OUT="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft == false) | .tag_name' \
+            | python3 scripts/release_metadata.py channel-tags "${RELEASE_TAG}")"
+          PROMOTE_LATEST="$(printf '%s\n' "${CHANNEL_OUT}" | awk -F= '$1=="promote_latest"{print $2}')"
+          echo "promote_latest=${PROMOTE_LATEST}" >> "${GITHUB_OUTPUT}"
+          echo "Promote :latest for ${RELEASE_TAG}: ${PROMOTE_LATEST}"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.semver.outputs.promote_latest == 'true'
+      - name: Log in to GHCR
+        if: steps.semver.outputs.promote_latest == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote verified multi-arch index to :latest
+        if: steps.semver.outputs.promote_latest == 'true'
+        env:
+          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ needs.publish-immutable.outputs.image_digest }}
+          IMAGE_REF: ${{ needs.publish-immutable.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "${IMAGE_REPO}:latest" "${IMAGE_REF}"
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          rm -rf "${HOME}/.docker/config.json"
+          PROMOTED_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_REPO}:latest")"
+          if [ "${PROMOTED_DIGEST}" != "${IMAGE_DIGEST}" ]; then
+            echo "Promoted :latest resolved to ${PROMOTED_DIGEST}, expected ${IMAGE_DIGEST}." >&2
+            exit 1
+          fi
+          docker pull "${IMAGE_REPO}:latest"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE_REPO}:latest" | grep -Fq "${IMAGE_REPO}@${IMAGE_DIGEST}"
+      - name: Align GitHub Release Latest marker with :latest promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          PROMOTE_LATEST: ${{ steps.semver.outputs.promote_latest }}
+        run: |
+          set -euo pipefail
+          gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --latest="${PROMOTE_LATEST}"
+
+  promote-develop:
+    name: Promote :develop channel
+    needs: [validate, publish-immutable, verify-published, publish-prerelease, update-stable-release]
+    if: >-
+      always()
+      && needs.validate.result == 'success'
+      && needs.publish-immutable.result == 'success'
+      && needs.verify-published.result == 'success'
+      && (
+        (needs.validate.outputs.mode == 'prerelease-publish' && needs.publish-prerelease.result == 'success')
+        || (needs.validate.outputs.mode == 'stable-publish' && needs.update-stable-release.result == 'success')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: publish-channel-develop
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+          persist-credentials: false
+      - name: Evaluate semver channel promotion for :develop
+        id: semver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          CHANNEL_OUT="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft == false) | .tag_name' \
+            | python3 scripts/release_metadata.py channel-tags "${RELEASE_TAG}")"
+          PROMOTE_DEVELOP="$(printf '%s\n' "${CHANNEL_OUT}" | awk -F= '$1=="promote_develop"{print $2}')"
+          echo "promote_develop=${PROMOTE_DEVELOP}" >> "${GITHUB_OUTPUT}"
+          echo "Promote :develop for ${RELEASE_TAG}: ${PROMOTE_DEVELOP}"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.semver.outputs.promote_develop == 'true'
+      - name: Log in to GHCR
+        if: steps.semver.outputs.promote_develop == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote verified multi-arch index to :develop
+        if: steps.semver.outputs.promote_develop == 'true'
+        env:
+          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ needs.publish-immutable.outputs.image_digest }}
+          IMAGE_REF: ${{ needs.publish-immutable.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "${IMAGE_REPO}:develop" "${IMAGE_REF}"
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          rm -rf "${HOME}/.docker/config.json"
+          PROMOTED_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_REPO}:develop")"
+          if [ "${PROMOTED_DIGEST}" != "${IMAGE_DIGEST}" ]; then
+            echo "Promoted :develop resolved to ${PROMOTED_DIGEST}, expected ${IMAGE_DIGEST}." >&2
+            exit 1
+          fi
+          docker pull "${IMAGE_REPO}:develop"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE_REPO}:develop" | grep -Fq "${IMAGE_REPO}@${IMAGE_DIGEST}"

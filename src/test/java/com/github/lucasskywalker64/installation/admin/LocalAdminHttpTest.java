@@ -1235,6 +1235,20 @@ class LocalAdminHttpTest {
             assertEquals(401, first.send("login", Map.of("username", "local-admin",
                     "password", change.get("newPassword")), first.csrf()).get().statusCode());
             first.login(Map.of("username", "local-admin", "password", "recovered test passphrase"));
+            var passwordFile = java.nio.file.Files.createTempFile("discord-bot-db-pw-", ".secret");
+            try {
+                java.nio.file.Files.writeString(passwordFile, postgres.getPassword() + "\n", StandardCharsets.UTF_8);
+                LocalAdminRecovery.reset("file-recovered test passphrase", new String[]{
+                        "--spring.datasource.url=" + postgres.getJdbcUrl(),
+                        "--spring.datasource.username=" + postgres.getUsername(),
+                        "--spring.datasource.password-file=" + passwordFile,
+                        "--spring.main.banner-mode=off",
+                        "--logging.level.root=OFF"});
+            } finally {
+                java.nio.file.Files.deleteIfExists(passwordFile);
+            }
+            assertEquals(401, first.get("configuration").statusCode());
+            first.login(Map.of("username", "local-admin", "password", "file-recovered test passphrase"));
             var saved = JSON.readTree(first.get("configuration").body());
             assertEquals("STORAGE", saved.get("setupStep").asString());
             assertTrue(saved.get("discord").get("botTokenConfigured").asBoolean());

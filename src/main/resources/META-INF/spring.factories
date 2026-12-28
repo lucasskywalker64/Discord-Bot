@@ -1,0 +1,2 @@
+org.springframework.boot.EnvironmentPostProcessor=\
+com.github.lucasskywalker64.installation.DatasourcePasswordFileEnvironmentPostProcessor
