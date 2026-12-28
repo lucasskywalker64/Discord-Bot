@@ -15,11 +15,16 @@ import com.github.lucasskywalker64.commands.ticket.TicketInteractionHandler;
 import com.github.lucasskywalker64.commands.ticket.TicketList;
 import com.github.lucasskywalker64.commands.ticket.TicketModAddMembers;
 import com.github.lucasskywalker64.commands.ticket.TicketModRemoveMembers;
+import com.github.lucasskywalker64.commands.twitch.TwitchAdd;
+import com.github.lucasskywalker64.commands.twitch.TwitchEdit;
+import com.github.lucasskywalker64.commands.twitch.TwitchList;
+import com.github.lucasskywalker64.commands.twitch.TwitchRemove;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.general.GeneralSettingsHandler;
 import com.github.lucasskywalker64.guild.ticket.TicketConfigurationHandler;
 import com.github.lucasskywalker64.guild.ticket.TicketService;
+import com.github.lucasskywalker64.guild.twitch.TwitchNotificationHandler;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import net.dv8tion.jda.api.JDABuilder;
 import net.dv8tion.jda.api.requests.GatewayIntent;
@@ -129,6 +134,26 @@ public class DiscordConfiguration {
     }
 
     @Bean
+    TwitchAdd twitchAdd(TwitchNotificationHandler handler, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TwitchAdd(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    TwitchEdit twitchEdit(TwitchNotificationHandler handler, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TwitchEdit(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    TwitchList twitchList(TwitchNotificationHandler handler, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TwitchList(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    TwitchRemove twitchRemove(TwitchNotificationHandler handler, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TwitchRemove(handler, guildSettingsExecutor);
+    }
+
+    @Bean
     CommandRegistry commandRegistry(List<SubcommandModule> modules) {
         return new CommandRegistry(modules);
     }
@@ -142,7 +167,7 @@ public class DiscordConfiguration {
     @Bean
     ThreadPoolTaskScheduler taskScheduler() {
         var scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(3);
+        scheduler.setPoolSize(5);
         scheduler.setThreadNamePrefix("guild-progress-");
         return scheduler;
     }

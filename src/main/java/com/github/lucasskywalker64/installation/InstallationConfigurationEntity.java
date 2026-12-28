@@ -39,6 +39,8 @@ class InstallationConfigurationEntity {
     String twitchClientId;
     @Column(columnDefinition = "text")
     String twitchClientSecret;
+    @Column(name = "twitch_eventsub_secret", columnDefinition = "text")
+    String twitchEventSubSecret;
     long twitchOauthRevision;
     Instant twitchOauthVerifiedAt;
     boolean storageEnabled;

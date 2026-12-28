@@ -95,10 +95,8 @@ serves.
 _Avoid_: Broadcaster as a separate domain concept; Twitch APIs use that name
 for the streamer.
 
-**Twitch notification source**
-
-A Twitch channel a guild follows for announcements. A guild can follow multiple
-sources independently of its connected streamer.
+**Twitch notification source**:
+A Twitch channel a **Guild** follows for live and offline announcements. A **Guild** can follow multiple sources independently of its connected **Streamer**.
 
 **Chat account**:
 The Twitch account used to send chat messages for a streamer's integration.

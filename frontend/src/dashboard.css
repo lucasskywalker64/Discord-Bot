@@ -85,10 +85,17 @@ h2 { font-size: 1.08rem; line-height: 1.4; }
 .theme-control select {
   color-scheme: dark;
   color: inherit;
-  background: #202744;
+  appearance: none;
+  background-color: #202744;
+  background-image:
+    linear-gradient(45deg, transparent 40%, #bdc6df 40%, #bdc6df 60%, transparent 60%),
+    linear-gradient(135deg, transparent 40%, #bdc6df 40%, #bdc6df 60%, transparent 60%);
+  background-position: right 0.92rem center, right 0.62rem center;
+  background-size: 0.34rem 0.34rem;
+  background-repeat: no-repeat;
   border: 1px solid #57627f;
   border-radius: 0.4rem;
-  padding: 0.35rem 0.45rem;
+  padding: 0.35rem 1.85rem 0.35rem 0.55rem;
 }
 .main { min-width: 0; overflow: auto; --main-padding: 2.5rem; }
 .main-content { max-width: 92rem; padding: var(--main-padding) clamp(1.1rem, 3vw, 3rem); }
@@ -137,6 +144,16 @@ fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
   border: 1px solid var(--input-border);
   border-radius: 0.4rem;
   font-weight: 400;
+}
+.field select {
+  appearance: none;
+  padding-right: 2.5rem;
+  background-image:
+    linear-gradient(45deg, transparent 40%, var(--muted) 40%, var(--muted) 60%, transparent 60%),
+    linear-gradient(135deg, transparent 40%, var(--muted) 40%, var(--muted) 60%, transparent 60%);
+  background-position: right 1.18rem center, right 0.84rem center;
+  background-size: 0.38rem 0.38rem;
+  background-repeat: no-repeat;
 }
 .field textarea { resize: vertical; }
 .field input[aria-invalid], .field select[aria-invalid], .field textarea[aria-invalid] { border-color: var(--error); }
@@ -216,12 +233,155 @@ fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
 }
 
 
+.guild-list { margin-top: 1rem; }
 .guild-row, .guild-block {
   border-top: 1px solid var(--line);
   padding-block: 0.9rem;
   overflow-wrap: anywhere;
 }
 .guild-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.guild-block > .guild-row:first-child { border-top: 0; padding-block: 0 0.45rem; }
 .guild-row small { display: block; color: var(--muted); margin-top: 0.25rem; }
 .guild-block > p { margin-block: 0.45rem; }
 .guild-block > button { margin: 0.35rem 0.5rem 0 0; }
+.panel hr { border: 0; border-top: 1px solid var(--line); margin: 1rem 0; }
+
+.discord-message-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.discord-emoji {
+  display: inline-block;
+  width: 1.35em;
+  height: 1.35em;
+  vertical-align: -0.28em;
+  object-fit: contain;
+}
+.discord-message-input-wrap {
+  position: relative;
+}
+.discord-message-textarea-wrap {
+  position: relative;
+}
+.discord-message-textarea-wrap textarea {
+  display: block;
+}
+.discord-message-textarea-wrap textarea.has-emoji-button {
+  padding-right: 2.9rem;
+}
+.emoji-picker-icon-btn {
+  position: absolute;
+  right: 0.9rem;
+  bottom: 0.45rem;
+  display: grid;
+  place-items: center;
+  width: 1.85rem;
+  height: 1.85rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0.35rem;
+  background: transparent;
+  color: var(--muted);
+}
+.emoji-picker-icon-btn:hover,
+.emoji-picker-icon-btn.active {
+  color: var(--accent);
+  background: var(--surface-hover);
+}
+.discord-message-hint {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 400;
+}
+.emoji-autocomplete {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 0.2rem);
+  z-index: 20;
+  display: grid;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.18);
+  overflow: hidden;
+}
+.emoji-autocomplete-item {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  width: 100%;
+  padding: 0.45rem 0.65rem;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-size: 0.86rem;
+  font-weight: 400;
+}
+.emoji-autocomplete-item:hover,
+.emoji-autocomplete-item.active {
+  background: var(--surface-hover);
+}
+.emoji-picker-popover {
+  margin-top: 0.45rem;
+  padding: 0.65rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  display: grid;
+  gap: 0.55rem;
+}
+.emoji-picker-search {
+  min-height: 2.15rem !important;
+  font-size: 0.85rem;
+}
+.emoji-picker-empty {
+  margin: 0.25rem 0;
+  font-size: 0.84rem;
+}
+.emoji-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+  gap: 0.35rem;
+  max-height: 12.5rem;
+  overflow-y: auto;
+}
+.emoji-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  padding: 0.35rem 0.45rem;
+  border: 1px solid transparent;
+  border-radius: 0.35rem;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-size: 0.82rem;
+  font-weight: 400;
+}
+.emoji-picker-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.emoji-picker-item:hover {
+  background: var(--surface-hover);
+  border-color: var(--line);
+}
+.discord-message-preview {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.4rem;
+  background: var(--neutral-bg);
+  font-weight: 400;
+}
+.discord-message-preview-label {
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 640;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}

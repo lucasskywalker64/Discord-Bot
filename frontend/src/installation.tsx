@@ -76,6 +76,9 @@ export function TwitchFields({ value, errors }: { value: Configuration["twitch"]
       template="<public-origin>/dashboard/oauth/twitch/callback"
       hint="The /dashboard/oauth/twitch/callback path is required. The full URL must exactly match the redirect URL registered in Twitch."
       error={errors["twitch.callbackUrl"]} />
+    <CallbackField name="twitch.webhookUrl" label="EventSub webhook URL" value={value.webhookUrl}
+      template="<public-origin>/api/webhooks/twitch"
+      hint="Twitch EventSub webhooks deliver to this public URL using an automatically managed signing secret. Ensure your reverse proxy forwards POST requests here." />
   </>;
 }
 

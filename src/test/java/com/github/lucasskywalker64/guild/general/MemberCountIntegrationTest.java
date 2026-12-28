@@ -507,9 +507,11 @@ class MemberCountIntegrationTest {
         var guildA = new FakeGuild(GUILD_A, OWNER_A, 10);
         var guildB = new FakeGuild(GUILD_B, OWNER_B, 20);
         guildA.stubCommandRegistrationIds(Map.of("general", "910000000000000001", "ticket", "910000000000000002",
-                "ticket-admin", "910000000000000003", "ticket-mod", "910000000000000004"));
+                "ticket-admin", "910000000000000003", "ticket-mod", "910000000000000004",
+                "twitch", "910000000000000005"));
         guildB.stubCommandRegistrationIds(Map.of("general", "920000000000000001", "ticket", "920000000000000002",
-                "ticket-admin", "920000000000000003", "ticket-mod", "920000000000000004"));
+                "ticket-admin", "920000000000000003", "ticket-mod", "920000000000000004",
+                "twitch", "920000000000000005"));
 
         try (var app = startHeadlessApp(Map.of(GUILD_A, guildA, GUILD_B, guildB), true)) {
             app.listener().onEvent(new GuildReadyEvent(app.jda(), 1, guildA.guild()));
@@ -524,8 +526,10 @@ class MemberCountIntegrationTest {
             assertTrue(textA.contains("</general help:910000000000000001>"), textA);
             assertTrue(textA.contains("</general removemembercount:910000000000000001>"), textA);
             assertTrue(textA.contains("</ticket create:910000000000000002>"), textA);
+            assertTrue(textA.contains("</twitch add:910000000000000005>"), textA);
             assertTrue(textB.contains("</general help:920000000000000001>"), textB);
             assertTrue(textB.contains("</ticket create:920000000000000002>"), textB);
+            assertTrue(textB.contains("</twitch add:920000000000000005>"), textB);
             verify(guildA.guild(), never()).retrieveCommands();
             verify(guildB.guild(), never()).retrieveCommands();
         }

@@ -6,7 +6,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.net.URI;
+import java.security.SecureRandom;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -27,6 +29,9 @@ import com.github.lucasskywalker64.installation.InstallationConfiguration.Update
 @Service
 @Transactional(timeout = 5)
 public class InstallationConfigurationService {
+
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final int EVENTSUB_SECRET_BYTES = 32;
 
     private final InstallationConfigurationRepository configurations;
     private final ApplicationEventPublisher events;
@@ -105,6 +110,9 @@ public class InstallationConfigurationService {
         saved.twitchEnabled = update.enabled();
         saved.twitchClientId = update.clientId();
         saved.twitchClientSecret = clientSecret;
+        if (update.enabled() && !present(saved.twitchEventSubSecret)) {
+            saved.twitchEventSubSecret = generateEventSubSecret();
+        }
         events.publishEvent(new Changed(saved.discordBotRevision));
         return new UpdateResult(snapshot(saved), Map.of());
     }
@@ -187,6 +195,22 @@ public class InstallationConfigurationService {
     }
 
     @Transactional(readOnly = true, timeout = 5)
+    public TwitchEventSubSettings twitchEventSubSettings() {
+        var saved = configurations.findById(1).orElseThrow();
+        return new TwitchEventSubSettings(saved.twitchEnabled, saved.twitchClientId, saved.twitchClientSecret,
+                OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.TWITCH_EVENTSUB_PATH),
+                saved.twitchEventSubSecret, saved.twitchOauthRevision);
+    }
+
+    public String ensureTwitchEventSubSecret() {
+        var saved = configurations.lock();
+        if (!present(saved.twitchEventSubSecret)) {
+            saved.twitchEventSubSecret = generateEventSubSecret();
+        }
+        return saved.twitchEventSubSecret;
+    }
+
+    @Transactional(readOnly = true, timeout = 5)
     public StorageSettings storageSettings() {
         var saved = configurations.findById(1).orElseThrow();
         return new StorageSettings(
@@ -221,6 +245,19 @@ public class InstallationConfigurationService {
         @Override
         public String toString() {
             return "TwitchOAuthSettings[enabled=" + enabled + ", revision=" + revision + "]";
+        }
+    }
+
+    public record TwitchEventSubSettings(boolean enabled, String clientId, @JsonIgnore String clientSecret,
+                                         String webhookUrl, @JsonIgnore String webhookSecret, long revision) {
+        public boolean isReady() {
+            return enabled && present(clientId) && present(clientSecret) && present(webhookUrl);
+        }
+
+        @Override
+        public String toString() {
+            return "TwitchEventSubSettings[enabled=" + enabled + ", webhookUrl=" + webhookUrl
+                    + ", secretConfigured=" + present(webhookSecret) + ", revision=" + revision + "]";
         }
     }
 
@@ -269,6 +306,7 @@ public class InstallationConfigurationService {
                 saved.discordOauthRevision, saved.discordOauthVerifiedAt, status),
                 new TwitchView(saved.twitchEnabled, saved.twitchClientId, present(saved.twitchClientSecret),
                         OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.TWITCH_PATH),
+                        OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.TWITCH_EVENTSUB_PATH),
                         saved.twitchOauthRevision, saved.twitchOauthVerifiedAt, configuredStatus(saved.twitchEnabled)),
                 new StorageView(saved.storageEnabled, saved.storageEndpoint, saved.storageBucket, saved.storageRegion,
                         present(saved.storageAccessKey), present(saved.storageSecretKey), saved.storageEnabled
@@ -369,6 +407,12 @@ public class InstallationConfigurationService {
 
     private static boolean present(String value) {
         return value != null && !value.isBlank();
+    }
+
+    private static String generateEventSubSecret() {
+        byte[] bytes = new byte[EVENTSUB_SECRET_BYTES];
+        RANDOM.nextBytes(bytes);
+        return HexFormat.of().formatHex(bytes);
     }
 
     public record Changed(long discordBotRevision) {
