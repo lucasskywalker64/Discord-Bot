@@ -85,10 +85,17 @@ h2 { font-size: 1.08rem; line-height: 1.4; }
 .theme-control select {
   color-scheme: dark;
   color: inherit;
-  background: #202744;
+  appearance: none;
+  background-color: #202744;
+  background-image:
+    linear-gradient(45deg, transparent 40%, #bdc6df 40%, #bdc6df 60%, transparent 60%),
+    linear-gradient(135deg, transparent 40%, #bdc6df 40%, #bdc6df 60%, transparent 60%);
+  background-position: right 0.92rem center, right 0.62rem center;
+  background-size: 0.34rem 0.34rem;
+  background-repeat: no-repeat;
   border: 1px solid #57627f;
   border-radius: 0.4rem;
-  padding: 0.35rem 0.45rem;
+  padding: 0.35rem 1.85rem 0.35rem 0.55rem;
 }
 .main { min-width: 0; overflow: auto; --main-padding: 2.5rem; }
 .main-content { max-width: 92rem; padding: var(--main-padding) clamp(1.1rem, 3vw, 3rem); }
@@ -137,6 +144,16 @@ fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
   border: 1px solid var(--input-border);
   border-radius: 0.4rem;
   font-weight: 400;
+}
+.field select {
+  appearance: none;
+  padding-right: 2.5rem;
+  background-image:
+    linear-gradient(45deg, transparent 40%, var(--muted) 40%, var(--muted) 60%, transparent 60%),
+    linear-gradient(135deg, transparent 40%, var(--muted) 40%, var(--muted) 60%, transparent 60%);
+  background-position: right 1.18rem center, right 0.84rem center;
+  background-size: 0.38rem 0.38rem;
+  background-repeat: no-repeat;
 }
 .field textarea { resize: vertical; }
 .field input[aria-invalid], .field select[aria-invalid], .field textarea[aria-invalid] { border-color: var(--error); }
@@ -216,15 +233,18 @@ fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
 }
 
 
+.guild-list { margin-top: 1rem; }
 .guild-row, .guild-block {
   border-top: 1px solid var(--line);
   padding-block: 0.9rem;
   overflow-wrap: anywhere;
 }
 .guild-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.guild-block > .guild-row:first-child { border-top: 0; padding-block: 0 0.45rem; }
 .guild-row small { display: block; color: var(--muted); margin-top: 0.25rem; }
 .guild-block > p { margin-block: 0.45rem; }
 .guild-block > button { margin: 0.35rem 0.5rem 0 0; }
+.panel hr { border: 0; border-top: 1px solid var(--line); margin: 1rem 0; }
 
 .discord-message-text {
   white-space: pre-wrap;
