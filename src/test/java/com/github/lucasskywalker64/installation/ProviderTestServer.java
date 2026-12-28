@@ -34,6 +34,7 @@ public final class ProviderTestServer implements AutoCloseable {
     public volatile Runnable onTwitchRefresh = () -> {};
     public final Map<String, String> guildOwners = new ConcurrentHashMap<>();
     public final Map<String, String> guildChannels = new ConcurrentHashMap<>();
+    public final Map<String, String> guildThreads = new ConcurrentHashMap<>();
     public final Map<String, String> guildRoles = new ConcurrentHashMap<>();
     public final Map<String, String> guildEmojis = new ConcurrentHashMap<>();
     private final List<Received> discordMutations = new CopyOnWriteArrayList<>();
@@ -75,6 +76,12 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/discord/guilds/", request -> {
             if (!bot(request)) return;
             String rest = request.getRequestURI().getPath().substring("/discord/guilds/".length());
+            if (rest.endsWith("/threads/active")) {
+                String id = rest.substring(0, rest.length() - "/threads/active".length());
+                if (!guildOwners.containsKey(id)) sendAbsentGuild(request, id);
+                else respond(request, guildThreads.getOrDefault(id, "{\"threads\":[]}"));
+                return;
+            }
             if (rest.endsWith("/channels")) {
                 String id = rest.substring(0, rest.length() - "/channels".length());
                 if (!guildOwners.containsKey(id)) {

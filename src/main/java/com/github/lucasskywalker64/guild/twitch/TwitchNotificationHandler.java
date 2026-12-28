@@ -4,6 +4,7 @@ import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.GuildActor;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome;
+import com.github.lucasskywalker64.guild.NotificationGuildDirectory;
 import com.github.lucasskywalker64.guild.twitch.TwitchNotificationOperations.AddCommand;
 import com.github.lucasskywalker64.guild.twitch.TwitchNotificationOperations.EditCommand;
 import com.github.lucasskywalker64.guild.twitch.TwitchNotificationOperations.FollowedChannelView;
@@ -75,7 +76,7 @@ public class TwitchNotificationHandler {
         this.clock = clock;
     }
 
-    public GuildOperationOutcome<SettingsView> list(ListQuery query, TwitchNotificationGuildDirectory directory) {
+    public GuildOperationOutcome<SettingsView> list(ListQuery query, NotificationGuildDirectory directory) {
         Objects.requireNonNull(query, "query");
         Objects.requireNonNull(directory, "directory");
 
@@ -101,7 +102,7 @@ public class TwitchNotificationHandler {
         }, TwitchNotificationHandler::storageUnavailable);
     }
 
-    public GuildOperationOutcome<SettingsView> add(AddCommand command, TwitchNotificationGuildDirectory directory) {
+    public GuildOperationOutcome<SettingsView> add(AddCommand command, NotificationGuildDirectory directory) {
         Objects.requireNonNull(command, "command");
         Objects.requireNonNull(directory, "directory");
 
@@ -194,7 +195,7 @@ public class TwitchNotificationHandler {
         }, TwitchNotificationHandler::storageUnavailable);
     }
 
-    public GuildOperationOutcome<SettingsView> edit(EditCommand command, TwitchNotificationGuildDirectory directory) {
+    public GuildOperationOutcome<SettingsView> edit(EditCommand command, NotificationGuildDirectory directory) {
         Objects.requireNonNull(command, "command");
         Objects.requireNonNull(directory, "directory");
 
@@ -270,7 +271,7 @@ public class TwitchNotificationHandler {
         }, TwitchNotificationHandler::storageUnavailable);
     }
 
-    public GuildOperationOutcome<SettingsView> remove(RemoveCommand command, TwitchNotificationGuildDirectory directory) {
+    public GuildOperationOutcome<SettingsView> remove(RemoveCommand command, NotificationGuildDirectory directory) {
         Objects.requireNonNull(command, "command");
         Objects.requireNonNull(directory, "directory");
 
@@ -319,7 +320,7 @@ public class TwitchNotificationHandler {
                 List::of);
     }
 
-    private SettingsView buildView(String guildId, UUID enrollment, TwitchNotificationGuildDirectory.GuildView guildView) {
+    private SettingsView buildView(String guildId, UUID enrollment, NotificationGuildDirectory.GuildView guildView) {
         boolean twitchEnabled = installation.twitchEventSubSettings().isReady();
         var sources = notifications.findByGuild(guildId);
         List<String> broadcasterIds = sources.stream().map(TwitchNotificationRepository.SourceRecord::twitchUserId).toList();
@@ -403,23 +404,23 @@ public class TwitchNotificationHandler {
 
     private Inspection inspectAndAuthorize(GuildActor actor, String guildId,
                                            @Nullable String expectedApplicationId,
-                                           TwitchNotificationGuildDirectory directory) {
-        TwitchNotificationGuildDirectory.LookupResult lookup;
+                                           NotificationGuildDirectory directory) {
+        NotificationGuildDirectory.LookupResult lookup;
         try {
             lookup = directory.inspect(guildId, expectedApplicationId);
         } catch (DataAccessException | TransactionException | PersistenceException failure) {
             log.warn("Twitch notification storage read failed during Discord lookup", failure);
             return new Inspection.Rejected(storageUnavailable());
         }
-        TwitchNotificationGuildDirectory.GuildView guildView;
+        NotificationGuildDirectory.GuildView guildView;
         switch (lookup) {
-            case TwitchNotificationGuildDirectory.LookupResult.Absent _ -> {
+            case NotificationGuildDirectory.LookupResult.Absent _ -> {
                 return new Inspection.Rejected(botAbsent());
             }
-            case TwitchNotificationGuildDirectory.LookupResult.Unavailable _ -> {
+            case NotificationGuildDirectory.LookupResult.Unavailable _ -> {
                 return new Inspection.Rejected(discordUnavailable());
             }
-            case TwitchNotificationGuildDirectory.LookupResult.Present(var present) -> guildView = present;
+            case NotificationGuildDirectory.LookupResult.Present(var present) -> guildView = present;
         }
         return switch (actor) {
             case GuildActor.Dashboard dashboard -> {
@@ -448,7 +449,7 @@ public class TwitchNotificationHandler {
                 }
                 UUID targetEnrollment = expectedEnrollment != null ? expectedEnrollment : discord.enrollment();
                 boolean active = lockForWrite
-                        ? notifications.lockActiveGuildEnrollment(guildId, targetEnrollment)
+                        ? configurations.lockActiveEnrollment(guildId, targetEnrollment).isPresent()
                         : targetEnrollment.equals(configuredGuilds.enrollment(guildId));
                 if (!active) {
                     yield new TxAuth.Rejected(guildNotConfigured());
@@ -642,7 +643,7 @@ public class TwitchNotificationHandler {
     }
 
     private sealed interface Inspection {
-        record Valid(TwitchNotificationGuildDirectory.GuildView guild) implements Inspection {}
+        record Valid(NotificationGuildDirectory.GuildView guild) implements Inspection {}
         record Rejected(GuildOperationOutcome<SettingsView> outcome) implements Inspection {}
     }
 

@@ -72,7 +72,8 @@ class DiscordBotApplicationTest {
             assertThrows(DuplicateKeyException.class, () -> jdbc.update(
                     "INSERT INTO guild_configuration (guild_id) VALUES (?)", "100000000000000001"));
             migrations = appliedMigrations(jdbc);
-            assertEquals(22, migrations.size());
+            assertEquals(23, migrations.size());
+            assertEquals("V23__youtube_notifications.sql", migrations.getLast().get("script"));
         }
 
         try (var application = startApplication()) {

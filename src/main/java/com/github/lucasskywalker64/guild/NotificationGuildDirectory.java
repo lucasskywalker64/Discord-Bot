@@ -1,13 +1,17 @@
-package com.github.lucasskywalker64.guild.twitch;
+package com.github.lucasskywalker64.guild;
 
 import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 import java.util.Objects;
 
-public interface TwitchNotificationGuildDirectory {
+public interface NotificationGuildDirectory {
 
-    LookupResult inspect(String guildId, @Nullable String expectedApplicationId);
+    LookupResult inspect(String guildId, @Nullable String expectedApplicationId, boolean includePublicThreads);
+
+    default LookupResult inspect(String guildId, @Nullable String expectedApplicationId) {
+        return inspect(guildId, expectedApplicationId, false);
+    }
 
     record NotificationChannel(String id, String name, int position, boolean announcement) {
         public NotificationChannel {

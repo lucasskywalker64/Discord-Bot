@@ -3,7 +3,7 @@ package com.github.lucasskywalker64.dashboard;
 import com.github.lucasskywalker64.dashboard.DashboardAccounts.Principal;
 import com.github.lucasskywalker64.guild.GuildActor;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome;
-import com.github.lucasskywalker64.guild.twitch.TwitchNotificationGuildDirectory;
+import com.github.lucasskywalker64.guild.NotificationGuildDirectory;
 import com.github.lucasskywalker64.guild.twitch.TwitchNotificationHandler;
 import com.github.lucasskywalker64.guild.twitch.TwitchNotificationOperations.AddCommand;
 import com.github.lucasskywalker64.guild.twitch.TwitchNotificationOperations.EditCommand;
@@ -35,10 +35,10 @@ import java.util.UUID;
 class GuildTwitchNotificationsController {
 
     private final TwitchNotificationHandler handler;
-    private final TwitchNotificationGuildDirectory directory;
+    private final NotificationGuildDirectory directory;
 
     GuildTwitchNotificationsController(TwitchNotificationHandler handler,
-                                       TwitchNotificationGuildDirectory directory) {
+                                       NotificationGuildDirectory directory) {
         this.handler = handler;
         this.directory = directory;
     }

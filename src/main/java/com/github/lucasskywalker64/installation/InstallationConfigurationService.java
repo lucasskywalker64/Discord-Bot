@@ -25,6 +25,7 @@ import com.github.lucasskywalker64.installation.InstallationConfiguration.Storag
 import com.github.lucasskywalker64.installation.InstallationConfiguration.TwitchUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.TwitchView;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.UpdateResult;
+import com.github.lucasskywalker64.installation.InstallationConfiguration.YouTubeView;
 
 @Service
 @Transactional(timeout = 5)
@@ -81,8 +82,10 @@ public class InstallationConfigurationService {
         if (origin == null && present(publicUrl)) {
             errors.put("publicUrl", "Enter an HTTPS origin without a path, query, fragment or credentials. "
                     + "HTTP is allowed on loopback for local testing.");
-        } else if (origin == null && (saved.discordOauthEnabled || saved.twitchEnabled)) {
-            errors.put("publicUrl", "Disable Discord sign-in and Twitch before clearing the public base URL.");
+        } else if (origin == null && (saved.discordOauthEnabled || saved.twitchEnabled || present(saved.youtubeApiKey))) {
+            errors.put("publicUrl", present(saved.youtubeApiKey)
+                    ? "Clear the YouTube API key and disable any active Discord sign-in or Twitch settings first."
+                    : "Disable Discord sign-in and Twitch before clearing the public base URL.");
         } else if (!Objects.equals(saved.publicUrl, origin)) {
             saved.publicUrl = origin;
             saved.discordOauthRevision++;
@@ -91,6 +94,20 @@ public class InstallationConfigurationService {
             saved.twitchOauthVerifiedAt = null;
             events.publishEvent(new Changed(saved.discordBotRevision));
         }
+        return new UpdateResult(snapshot(saved), errors);
+    }
+
+    public UpdateResult updateYouTube(SecretUpdate update) {
+        var saved = configurations.lock();
+        var errors = new LinkedHashMap<String, String>();
+        String key = secret("youtube.apiKey", update, saved.youtubeApiKey, errors);
+        if (present(key)) {
+            requirePublicUrl("youtube.apiKey", saved.publicUrl, errors);
+            if (!key.matches("[A-Za-z0-9_-]{1,256}")) {
+                errors.put("youtube.apiKey", "Enter a valid YouTube Data API key.");
+            }
+        }
+        if (errors.isEmpty()) saved.youtubeApiKey = key;
         return new UpdateResult(snapshot(saved), errors);
     }
 
@@ -202,6 +219,24 @@ public class InstallationConfigurationService {
                 saved.twitchEventSubSecret, saved.twitchOauthRevision);
     }
 
+    @Transactional(readOnly = true, timeout = 5)
+    public YouTubeSettings youTubeSettings() {
+        var saved = configurations.findById(1).orElseThrow();
+        return new YouTubeSettings(saved.youtubeApiKey,
+                OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.YOUTUBE_WEBSUB_PATH));
+    }
+
+    public record YouTubeSettings(@JsonIgnore String apiKey, String webhookUrl) {
+        public boolean ready() {
+            return present(apiKey) && present(webhookUrl);
+        }
+
+        @Override
+        public String toString() {
+            return "YouTubeSettings[configured=" + ready() + "]";
+        }
+    }
+
     public String ensureTwitchEventSubSecret() {
         var saved = configurations.lock();
         if (!present(saved.twitchEventSubSecret)) {
@@ -308,6 +343,8 @@ public class InstallationConfigurationService {
                         OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.TWITCH_PATH),
                         OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.TWITCH_EVENTSUB_PATH),
                         saved.twitchOauthRevision, saved.twitchOauthVerifiedAt, configuredStatus(saved.twitchEnabled)),
+                new YouTubeView(present(saved.youtubeApiKey),
+                        OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.YOUTUBE_WEBSUB_PATH)),
                 new StorageView(saved.storageEnabled, saved.storageEndpoint, saved.storageBucket, saved.storageRegion,
                         present(saved.storageAccessKey), present(saved.storageSecretKey), saved.storageEnabled
                                 ? new Status(State.CONFIGURED, "Storage settings are saved.", null)

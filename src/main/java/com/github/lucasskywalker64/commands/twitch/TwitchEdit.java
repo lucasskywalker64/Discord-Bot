@@ -1,5 +1,6 @@
 package com.github.lucasskywalker64.commands.twitch;
 
+import com.github.lucasskywalker64.commands.JdaNotificationGuildDirectory;
 import com.github.lucasskywalker64.commands.CommandContext;
 import com.github.lucasskywalker64.commands.CommandDefinition;
 import com.github.lucasskywalker64.commands.SubcommandModule;
@@ -73,7 +74,7 @@ public class TwitchEdit implements SubcommandModule {
         String roleId = roleOpt == null ? null : TwitchAdd.sameGuildRoleId(guild.getId(), roleOpt.getAsRole());
 
         var actor = new GuildActor.Discord(context.actorId(), context.enrollment());
-        var directory = new JdaTwitchNotificationGuildDirectory(guild, event.getMember());
+        var directory = new JdaNotificationGuildDirectory(guild, event.getMember());
         var command = new EditCommand(
                 actor, context.guildId(), context.enrollment(), username, null,
                 channelId, message, roleSpecified, roleId);

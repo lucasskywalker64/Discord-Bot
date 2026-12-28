@@ -1,10 +1,12 @@
-package com.github.lucasskywalker64.commands.twitch;
+package com.github.lucasskywalker64.commands;
 
-import com.github.lucasskywalker64.guild.twitch.TwitchNotificationGuildDirectory;
+import com.github.lucasskywalker64.guild.NotificationGuildDirectory;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Role;
+import net.dv8tion.jda.api.entities.channel.ChannelType;
+import net.dv8tion.jda.api.entities.channel.concrete.ThreadChannel;
 import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
@@ -12,25 +14,25 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 
-public final class JdaTwitchNotificationGuildDirectory implements TwitchNotificationGuildDirectory {
+public final class JdaNotificationGuildDirectory implements NotificationGuildDirectory {
 
     private final Guild guild;
     private final @Nullable Member invokingMember;
 
-    public JdaTwitchNotificationGuildDirectory(Guild guild, @Nullable Member invokingMember) {
+    public JdaNotificationGuildDirectory(Guild guild, @Nullable Member invokingMember) {
         this.guild = Objects.requireNonNull(guild, "guild");
         this.invokingMember = invokingMember;
     }
 
     @Override
-    public LookupResult inspect(String guildId, @Nullable String expectedApplicationId) {
+    public LookupResult inspect(String guildId, @Nullable String expectedApplicationId, boolean includePublicThreads) {
         if (!guild.getId().equals(guildId)) {
             return new LookupResult.Absent();
         }
-        return new LookupResult.Present(new JdaGuildView(guild, invokingMember));
+        return new LookupResult.Present(new JdaGuildView(guild, invokingMember, includePublicThreads));
     }
 
-    private record JdaGuildView(Guild guild, @Nullable Member invokingMember) implements GuildView {
+    private record JdaGuildView(Guild guild, @Nullable Member invokingMember, boolean includePublicThreads) implements GuildView {
         @Override
         public String ownerId() {
             return Long.toUnsignedString(guild.getOwnerIdLong());
@@ -47,8 +49,9 @@ public final class JdaTwitchNotificationGuildDirectory implements TwitchNotifica
 
         @Override
         public boolean hasNotificationChannel(String channelId) {
-            return guild.getTextChannelById(channelId) != null
-                    || guild.getNewsChannelById(channelId) != null;
+            if (guild.getTextChannelById(channelId) != null || guild.getNewsChannelById(channelId) != null) return true;
+            var thread = includePublicThreads ? guild.getThreadChannelById(channelId) : null;
+            return isActivePublicThread(thread);
         }
 
         @Override
@@ -69,10 +72,21 @@ public final class JdaTwitchNotificationGuildDirectory implements TwitchNotifica
             for (var news : guild.getNewsChannels()) {
                 list.add(new NotificationChannel(news.getId(), news.getName(), news.getPositionRaw(), true));
             }
+            if (includePublicThreads) {
+                for (var thread : guild.getThreadChannels()) {
+                    if (isActivePublicThread(thread)) {
+                        list.add(new NotificationChannel(thread.getId(), thread.getName(), Integer.MAX_VALUE, false));
+                    }
+                }
+            }
             list.sort(Comparator.comparingInt(NotificationChannel::position)
                     .thenComparing(NotificationChannel::name, String.CASE_INSENSITIVE_ORDER)
                     .thenComparing(NotificationChannel::id));
             return List.copyOf(list);
+        }
+
+        private static boolean isActivePublicThread(@Nullable ThreadChannel thread) {
+            return thread != null && thread.getType() == ChannelType.GUILD_PUBLIC_THREAD && !thread.isArchived();
         }
 
         @Override

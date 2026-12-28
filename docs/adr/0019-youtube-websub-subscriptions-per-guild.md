@@ -1,0 +1,3 @@
+# YouTube WebSub subscriptions belong to a guild and source
+
+For [#59](https://github.com/lucasskywalker64/Discord-Bot/issues/59), each **YouTube notification source** has a separate Google WebSub subscription and callback identity for the **Guild** that follows it. Sharing one subscription among all guilds following a channel would save hub requests, but couple their verification, lease, and cleanup. Separate subscriptions let one guild add or remove a follow independently and preserve the legacy guild-and-channel association that [#75](https://github.com/lucasskywalker64/Discord-Bot/issues/75) will import.
