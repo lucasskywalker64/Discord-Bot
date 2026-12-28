@@ -237,20 +237,36 @@ fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
   vertical-align: -0.28em;
   object-fit: contain;
 }
-.discord-message-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-}
-.emoji-picker-toggle {
-  min-height: 1.95rem;
-  padding: 0.2rem 0.6rem;
-  font-size: 0.8rem;
-}
 .discord-message-input-wrap {
   position: relative;
+}
+.discord-message-textarea-wrap {
+  position: relative;
+}
+.discord-message-textarea-wrap textarea {
+  display: block;
+}
+.discord-message-textarea-wrap textarea.has-emoji-button {
+  padding-right: 2.9rem;
+}
+.emoji-picker-icon-btn {
+  position: absolute;
+  right: 0.9rem;
+  bottom: 0.45rem;
+  display: grid;
+  place-items: center;
+  width: 1.85rem;
+  height: 1.85rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0.35rem;
+  background: transparent;
+  color: var(--muted);
+}
+.emoji-picker-icon-btn:hover,
+.emoji-picker-icon-btn.active {
+  color: var(--accent);
+  background: var(--surface-hover);
 }
 .discord-message-hint {
   color: var(--muted);

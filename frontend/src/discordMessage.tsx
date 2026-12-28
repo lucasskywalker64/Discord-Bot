@@ -218,52 +218,62 @@ export function DiscordMessageInput({
 
   return (
     <div className="field discord-message-field" ref={containerRef}>
-      <div className="discord-message-header">
-        <label htmlFor={id}>{label}</label>
-        {emojis.length > 0 && (
-          <button
-            type="button"
-            className="secondary emoji-picker-toggle"
-            disabled={disabled}
-            aria-expanded={pickerOpen}
-            onClick={() => {
-              setPickerOpen(open => !open);
-              setPickerQuery("");
-              setShortcode(null);
-            }}
-          >
-            Add server emoji
-          </button>
-        )}
-      </div>
+      <label htmlFor={id}>{label}</label>
 
       <div className="discord-message-input-wrap">
-        <textarea
-          ref={textareaRef}
-          id={id}
-          name={name}
-          rows={rows}
-          maxLength={maxLength}
-          required={required}
-          disabled={disabled}
-          placeholder={placeholder}
-          value={value}
-          aria-autocomplete={emojis.length > 0 ? "list" : undefined}
-          aria-controls={showAutocomplete ? listboxId : undefined}
-          aria-expanded={showAutocomplete ? true : undefined}
-          onChange={event => {
-            const nextValue = event.currentTarget.value;
-            onChange(nextValue);
-            refreshShortcode(nextValue, event.currentTarget.selectionStart);
-          }}
-          onKeyUp={event => {
-            if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Escape") return;
-            refreshShortcode(event.currentTarget.value, event.currentTarget.selectionStart);
-          }}
-          onClick={event => refreshShortcode(event.currentTarget.value, event.currentTarget.selectionStart)}
-          onKeyDown={handleKeyDown}
-          onBlur={() => setShortcode(null)}
-        />
+        <div className="discord-message-textarea-wrap">
+          <textarea
+            ref={textareaRef}
+            id={id}
+            name={name}
+            rows={rows}
+            maxLength={maxLength}
+            required={required}
+            disabled={disabled}
+            placeholder={placeholder}
+            value={value}
+            className={emojis.length > 0 ? "has-emoji-button" : undefined}
+            aria-autocomplete={emojis.length > 0 ? "list" : undefined}
+            aria-controls={showAutocomplete ? listboxId : undefined}
+            aria-expanded={showAutocomplete ? true : undefined}
+            onChange={event => {
+              const nextValue = event.currentTarget.value;
+              onChange(nextValue);
+              refreshShortcode(nextValue, event.currentTarget.selectionStart);
+            }}
+            onKeyUp={event => {
+              if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Escape") return;
+              refreshShortcode(event.currentTarget.value, event.currentTarget.selectionStart);
+            }}
+            onClick={event => refreshShortcode(event.currentTarget.value, event.currentTarget.selectionStart)}
+            onKeyDown={handleKeyDown}
+            onBlur={() => setShortcode(null)}
+          />
+
+          {emojis.length > 0 && (
+            <button
+              type="button"
+              className={pickerOpen ? "emoji-picker-icon-btn active" : "emoji-picker-icon-btn"}
+              disabled={disabled}
+              aria-label="Add server emoji"
+              title="Add server emoji"
+              aria-expanded={pickerOpen}
+              onClick={() => {
+                setPickerOpen(open => !open);
+                setPickerQuery("");
+                setShortcode(null);
+              }}
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none"
+                stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="9.5" />
+                <circle cx="9" cy="10" r="1" fill="currentColor" stroke="none" />
+                <circle cx="15" cy="10" r="1" fill="currentColor" stroke="none" />
+                <path d="M8.5 14.5c.9 1.3 2.1 2 3.5 2s2.6-.7 3.5-2" />
+              </svg>
+            </button>
+          )}
+        </div>
 
         {showAutocomplete && (
           <div id={listboxId} role="listbox" aria-label="Server emoji suggestions" className="emoji-autocomplete">
@@ -332,7 +342,7 @@ export function DiscordMessageInput({
 
       {emojis.length > 0 && (
         <span className="discord-message-hint">
-          Tip: type <code>:emoji_name</code> to autocomplete server emojis, or click Add server emoji.
+          Tip: type <code>:emoji_name</code> or click the smiley icon to insert server emojis.
         </span>
       )}
 
