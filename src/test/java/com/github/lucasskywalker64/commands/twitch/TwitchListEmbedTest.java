@@ -33,7 +33,8 @@ class TwitchListEmbedTest {
                         SubscriptionSyncStatus.DISABLED,
                         null))
                 .toList();
-        var view = new SettingsView("12345678901234567890", UUID.randomUUID(), false, follows, List.of(), List.of());
+        var view = new SettingsView("12345678901234567890", UUID.randomUUID(), false,
+                follows, List.of(), List.of(), List.of());
 
         var embed = TwitchList.buildEmbed(view);
         assertEquals(25, embed.getFields().size());

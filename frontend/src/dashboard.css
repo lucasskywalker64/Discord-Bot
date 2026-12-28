@@ -225,3 +225,127 @@ fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
 .guild-row small { display: block; color: var(--muted); margin-top: 0.25rem; }
 .guild-block > p { margin-block: 0.45rem; }
 .guild-block > button { margin: 0.35rem 0.5rem 0 0; }
+
+.discord-message-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.discord-emoji {
+  display: inline-block;
+  width: 1.35em;
+  height: 1.35em;
+  vertical-align: -0.28em;
+  object-fit: contain;
+}
+.discord-message-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.emoji-picker-toggle {
+  min-height: 1.95rem;
+  padding: 0.2rem 0.6rem;
+  font-size: 0.8rem;
+}
+.discord-message-input-wrap {
+  position: relative;
+}
+.discord-message-hint {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 400;
+}
+.emoji-autocomplete {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 0.2rem);
+  z-index: 20;
+  display: grid;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.18);
+  overflow: hidden;
+}
+.emoji-autocomplete-item {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  width: 100%;
+  padding: 0.45rem 0.65rem;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-size: 0.86rem;
+  font-weight: 400;
+}
+.emoji-autocomplete-item:hover,
+.emoji-autocomplete-item.active {
+  background: var(--surface-hover);
+}
+.emoji-picker-popover {
+  margin-top: 0.45rem;
+  padding: 0.65rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  display: grid;
+  gap: 0.55rem;
+}
+.emoji-picker-search {
+  min-height: 2.15rem !important;
+  font-size: 0.85rem;
+}
+.emoji-picker-empty {
+  margin: 0.25rem 0;
+  font-size: 0.84rem;
+}
+.emoji-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+  gap: 0.35rem;
+  max-height: 12.5rem;
+  overflow-y: auto;
+}
+.emoji-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  padding: 0.35rem 0.45rem;
+  border: 1px solid transparent;
+  border-radius: 0.35rem;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-size: 0.82rem;
+  font-weight: 400;
+}
+.emoji-picker-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.emoji-picker-item:hover {
+  background: var(--surface-hover);
+  border-color: var(--line);
+}
+.discord-message-preview {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.4rem;
+  background: var(--neutral-bg);
+  font-weight: 400;
+}
+.discord-message-preview-label {
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 640;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}

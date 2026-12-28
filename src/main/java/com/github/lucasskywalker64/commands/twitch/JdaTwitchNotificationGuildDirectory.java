@@ -89,5 +89,15 @@ public final class JdaTwitchNotificationGuildDirectory implements TwitchNotifica
                     .forEach(list::add);
             return List.copyOf(list);
         }
+
+        @Override
+        public List<GuildEmoji> emojis() {
+            return guild.getEmojis().stream()
+                    .filter(e -> e.isAvailable() && !e.getName().isBlank())
+                    .map(e -> new GuildEmoji(e.getId(), e.getName(), e.isAnimated()))
+                    .sorted(Comparator.comparing(GuildEmoji::name, String.CASE_INSENSITIVE_ORDER)
+                            .thenComparing(GuildEmoji::id))
+                    .toList();
+        }
     }
 }

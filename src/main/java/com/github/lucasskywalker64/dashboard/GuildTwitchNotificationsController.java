@@ -147,7 +147,8 @@ class GuildTwitchNotificationsController {
                         f.syncStatus().name(),
                         f.syncError())).toList(),
                 view.channels().stream().map(c -> new ChannelResponse(c.id(), c.name(), c.announcement())).toList(),
-                view.roles().stream().map(r -> new RoleResponse(r.id(), r.name(), r.everyone())).toList());
+                view.roles().stream().map(r -> new RoleResponse(r.id(), r.name(), r.everyone())).toList(),
+                view.emojis().stream().map(e -> new EmojiResponse(e.id(), e.name(), e.animated())).toList());
     }
 
     record AddRequest(
@@ -172,7 +173,8 @@ class GuildTwitchNotificationsController {
             boolean twitchEnabled,
             List<FollowResponse> follows,
             List<ChannelResponse> channels,
-            List<RoleResponse> roles
+            List<RoleResponse> roles,
+            List<EmojiResponse> emojis
     ) {}
 
     record FollowResponse(
@@ -191,6 +193,8 @@ class GuildTwitchNotificationsController {
     record ChannelResponse(String id, String name, boolean announcement) {}
 
     record RoleResponse(String id, String name, boolean everyone) {}
+
+    record EmojiResponse(String id, String name, boolean animated) {}
 
     record ErrorBody(String code, String message) {}
 }

@@ -35,6 +35,7 @@ public final class ProviderTestServer implements AutoCloseable {
     public final Map<String, String> guildOwners = new ConcurrentHashMap<>();
     public final Map<String, String> guildChannels = new ConcurrentHashMap<>();
     public final Map<String, String> guildRoles = new ConcurrentHashMap<>();
+    public final Map<String, String> guildEmojis = new ConcurrentHashMap<>();
     private final List<Received> discordMutations = new CopyOnWriteArrayList<>();
     private final AtomicInteger discordIdSequence = new AtomicInteger(70000);
     private final Map<String, String> discordChallenges = new ConcurrentHashMap<>();
@@ -93,6 +94,15 @@ public final class ProviderTestServer implements AutoCloseable {
                     handleDiscordMutation(request, "{\"id\":\"" + discordIdSequence.incrementAndGet() + "\"}", 200);
                 } else {
                     respond(request, guildRoles.getOrDefault(id, "[]"));
+                }
+                return;
+            }
+            if (rest.endsWith("/emojis")) {
+                String id = rest.substring(0, rest.length() - "/emojis".length());
+                if (!guildOwners.containsKey(id)) {
+                    sendAbsentGuild(request, id);
+                } else {
+                    respond(request, guildEmojis.getOrDefault(id, "[]"));
                 }
                 return;
             }

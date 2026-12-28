@@ -94,7 +94,8 @@ public final class TwitchNotificationOperations {
             boolean twitchEnabled,
             List<FollowedChannelView> follows,
             List<TwitchNotificationGuildDirectory.NotificationChannel> channels,
-            List<TwitchNotificationGuildDirectory.PingRole> roles
+            List<TwitchNotificationGuildDirectory.PingRole> roles,
+            List<TwitchNotificationGuildDirectory.GuildEmoji> emojis
     ) {
         public SettingsView {
             Objects.requireNonNull(guildId, "guildId");
@@ -102,6 +103,7 @@ public final class TwitchNotificationOperations {
             follows = List.copyOf(follows);
             channels = List.copyOf(channels);
             roles = List.copyOf(roles);
+            emojis = List.copyOf(emojis);
         }
     }
 }

@@ -23,6 +23,13 @@ public interface TwitchNotificationGuildDirectory {
         }
     }
 
+    record GuildEmoji(String id, String name, boolean animated) {
+        public GuildEmoji {
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(name, "name");
+        }
+    }
+
     interface GuildView {
         String ownerId();
 
@@ -35,6 +42,8 @@ public interface TwitchNotificationGuildDirectory {
         List<NotificationChannel> channels();
 
         List<PingRole> roles();
+
+        List<GuildEmoji> emojis();
     }
 
     sealed interface LookupResult {

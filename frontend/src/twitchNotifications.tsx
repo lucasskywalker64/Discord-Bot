@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { Panel } from "./dashboard";
+import { DiscordMessageInput, DiscordMessagePreview } from "./discordMessage";
+import type { GuildEmoji } from "./discordMessage";
 
 type ChannelItem = { id: string; name: string; announcement: boolean };
 type RoleItem = { id: string; name: string; everyone: boolean };
@@ -23,6 +25,7 @@ type NotificationSettings = {
   follows: FollowItem[];
   channels: ChannelItem[];
   roles: RoleItem[];
+  emojis: GuildEmoji[];
 };
 type GuildSummary = {
   owned: { id: string; name: string }[];
@@ -470,12 +473,17 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
                   </select>
                 </label>
 
-                <label className="field" htmlFor={`edit-message-${follow.twitchUserId}`}>
-                  <span>Announcement message</span>
-                  <textarea id={`edit-message-${follow.twitchUserId}`} rows={3} maxLength={MAX_MESSAGE_LENGTH}
-                    required disabled={busy} value={editMessage}
-                    onChange={event => setEditMessage(event.currentTarget.value)} />
-                </label>
+                <DiscordMessageInput
+                  id={`edit-message-${follow.twitchUserId}`}
+                  label="Announcement message"
+                  rows={3}
+                  maxLength={MAX_MESSAGE_LENGTH}
+                  required
+                  disabled={busy}
+                  value={editMessage}
+                  onChange={setEditMessage}
+                  emojis={settings.emojis ?? []}
+                />
 
                 <div className="form-actions">
                   <button className="primary" type="submit" disabled={busy}>
@@ -488,7 +496,7 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
                 </div>
               </form>
             ) : <>
-              <p className="muted">{follow.message}</p>
+              <DiscordMessagePreview text={follow.message} className="muted" />
               <div className="form-actions">
                 <button className="secondary" type="button" disabled={busy}
                   onClick={() => startEdit(follow)}>
@@ -554,13 +562,19 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
           </label>
         </div>
 
-        <label className="field" htmlFor="twitch-follow-message">
-          <span>Announcement message <span className="field-required" aria-hidden="true">(required)</span></span>
-          <textarea id="twitch-follow-message" name="message" rows={3} maxLength={MAX_MESSAGE_LENGTH} required
-            placeholder="Streamer is live now! Come watch!"
-            disabled={busy || !settings.twitchEnabled}
-            value={message} onChange={event => setMessage(event.currentTarget.value)} />
-        </label>
+        <DiscordMessageInput
+          id="twitch-follow-message"
+          name="message"
+          label={<>Announcement message <span className="field-required" aria-hidden="true">(required)</span></>}
+          rows={3}
+          maxLength={MAX_MESSAGE_LENGTH}
+          required
+          placeholder="Streamer is live now! Come watch!"
+          disabled={busy || !settings.twitchEnabled}
+          value={message}
+          onChange={setMessage}
+          emojis={settings.emojis ?? []}
+        />
 
         <div className="form-actions">
           <button className="primary" type="submit"

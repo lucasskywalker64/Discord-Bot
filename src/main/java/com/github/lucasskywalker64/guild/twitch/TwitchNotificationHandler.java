@@ -344,7 +344,8 @@ public class TwitchNotificationHandler {
                     sync.error());
         }).toList();
 
-        return new SettingsView(guildId, enrollment, twitchEnabled, follows, guildView.channels(), guildView.roles());
+        return new SettingsView(guildId, enrollment, twitchEnabled, follows,
+                guildView.channels(), guildView.roles(), guildView.emojis());
     }
 
     private static SyncSummary computeSyncStatus(boolean twitchReady, List<SubscriptionRecord> records) {
@@ -514,11 +515,15 @@ public class TwitchNotificationHandler {
     }
 
     private static @Nullable String normalizeRequiredMessage(String raw) {
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty() || trimmed.length() > TwitchNotificationConstants.MAX_MESSAGE_LENGTH) {
+        String normalized = raw
+                .replace("\r\n", "\n")
+                .replace("\\r\\n", "\n")
+                .replace("\\n", "\n")
+                .trim();
+        if (normalized.isEmpty() || normalized.length() > TwitchNotificationConstants.MAX_MESSAGE_LENGTH) {
             return null;
         }
-        return trimmed;
+        return normalized;
     }
 
     private static @Nullable String normalizeOptionalId(@Nullable String raw) {

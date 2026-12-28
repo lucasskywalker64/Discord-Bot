@@ -143,6 +143,13 @@ class TwitchFollowedChannelsHttpTest {
                   {"id":"5001","name":"Stream Alerts","position":3,"managed":false}
                 ]
                 """);
+        providers.guildEmojis.put(GUILD_A, """
+                [
+                  {"id":"1058073651011928174","name":"catyep","animated":true,"available":true},
+                  {"id":"1058073651011928175","name":"hype","animated":false,"available":true},
+                  {"id":"1058073651011928176","name":"locked","animated":false,"available":false}
+                ]
+                """);
         providers.guildChannels.put(GUILD_B, """
                 [
                   {"id":"7001","guild_id":"333","type":0,"name":"guild-b-live","position":1}
@@ -226,6 +233,16 @@ class TwitchFollowedChannelsHttpTest {
             assertTrue(initialJson.path("channels").get(1).path("announcement").asBoolean());
             assertEquals(2, initialJson.path("roles").size());
             assertTrue(initialJson.path("roles").get(0).path("everyone").asBoolean());
+            assertEquals(2, initialJson.path("emojis").size());
+            assertEquals("catyep", initialJson.path("emojis").get(0).path("name").asString());
+            assertTrue(initialJson.path("emojis").get(0).path("animated").asBoolean());
+            assertEquals("hype", initialJson.path("emojis").get(1).path("name").asString());
+            assertFalse(initialJson.path("emojis").get(1).path("animated").asBoolean());
+
+            // Dashboard CSP permits Discord CDN custom emoji images while keeping script/default-src tight.
+            var dashboardPage = ownerA.getJson("/dashboard/");
+            String csp = dashboardPage.headers().firstValue("Content-Security-Policy").orElse("");
+            assertTrue(csp.contains("img-src 'self' https://cdn.discordapp.com"), () -> "Unexpected CSP: " + csp);
 
             // Reject nonexistent Twitch user and managed role.
             assertEquals(400, ownerA.postJson("/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/notifications",
@@ -301,8 +318,17 @@ class TwitchFollowedChannelsHttpTest {
             assertTrue(memberReply.contains("Only the guild owner or a Discord administrator"));
 
             String adminAddReply = invokeSlashCommand(listener, gateway.jda(), jdaGuildA, ADMIN_A, true,
-                    "twitch", "add", Map.of("username", "beta_tv", "channel", TEXT_A, "message", "Beta live!", "role", ROLE_A));
+                    "twitch", "add", Map.of("username", "beta_tv", "channel", TEXT_A,
+                            "message", "Beta live! <a:catyep:1058073651011928174>\\n\\nSecond line", "role", ROLE_A));
             assertTrue(adminAddReply.contains("beta_tv"));
+
+            // Escaped \n from Discord slash commands is stored canonically as real newlines for dashboard display.
+            var afterDiscordAdd = JSON.readTree(ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/notifications").body());
+            var betaFollow = java.util.stream.StreamSupport.stream(afterDiscordAdd.path("follows").spliterator(), false)
+                    .filter(f -> "9002".equals(f.path("twitchUserId").asString()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("Beta live! <a:catyep:1058073651011928174>\n\nSecond line", betaFollow.path("message").asString());
 
             String adminEditReply = invokeSlashCommand(listener, gateway.jda(), jdaGuildA, ADMIN_A, true,
                     "twitch", "edit", Map.of("username", "beta_tv", "channel", NEWS_A, "clear-role", Boolean.TRUE));

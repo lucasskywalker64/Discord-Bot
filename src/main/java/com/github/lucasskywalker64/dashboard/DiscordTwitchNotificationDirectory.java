@@ -3,6 +3,8 @@ package com.github.lucasskywalker64.dashboard;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.github.lucasskywalker64.guild.twitch.TwitchNotificationGuildDirectory;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClientException;
@@ -15,6 +17,7 @@ import java.util.List;
 @Component
 class DiscordTwitchNotificationDirectory implements TwitchNotificationGuildDirectory {
 
+    private static final Logger log = LoggerFactory.getLogger(DiscordTwitchNotificationDirectory.class);
     private static final int GUILD_TEXT_TYPE = 0;
     private static final int GUILD_NEWS_TYPE = 5;
 
@@ -43,7 +46,8 @@ class DiscordTwitchNotificationDirectory implements TwitchNotificationGuildDirec
             if (roles == null) {
                 return new LookupResult.Absent();
             }
-            return new LookupResult.Present(new RemoteGuildView(owner, channels, roles));
+            var emojis = fetchEmojis(guildId, token);
+            return new LookupResult.Present(new RemoteGuildView(owner, channels, roles, emojis));
         } catch (RestClientException _) {
             return new LookupResult.Unavailable();
         }
@@ -116,10 +120,35 @@ class DiscordTwitchNotificationDirectory implements TwitchNotificationGuildDirec
         }
     }
 
+    private List<GuildEmoji> fetchEmojis(String guildId, String token) {
+        try {
+            var result = discord.api().get().uri("/guilds/{id}/emojis", guildId)
+                    .header("Authorization", token)
+                    .retrieve().body(DiscordEmoji[].class);
+            if (result == null) {
+                return List.of();
+            }
+            return Arrays.stream(result)
+                    .filter(e -> e != null
+                            && e.id() != null && !e.id().isBlank()
+                            && e.name() != null && !e.name().isBlank()
+                            && !Boolean.FALSE.equals(e.available()))
+                    .map(e -> new GuildEmoji(e.id(), e.name(), Boolean.TRUE.equals(e.animated())))
+                    .sorted(Comparator.comparing(GuildEmoji::name, String.CASE_INSENSITIVE_ORDER)
+                            .thenComparing(GuildEmoji::id))
+                    .toList();
+        } catch (RestClientException failure) {
+            log.warn("Could not load custom emojis for guildId={}; continuing without emoji suggestions",
+                    guildId, failure);
+            return List.of();
+        }
+    }
+
     private record RemoteGuildView(
             String ownerId,
             List<NotificationChannel> channels,
-            List<PingRole> roles
+            List<PingRole> roles,
+            List<GuildEmoji> emojis
     ) implements GuildView {
         @Override
         public boolean isAdministrator(String discordId) {
@@ -142,4 +171,7 @@ class DiscordTwitchNotificationDirectory implements TwitchNotificationGuildDirec
 
     private record DiscordRole(@Nullable String id, @Nullable String name,
                                @Nullable Integer position, @Nullable Boolean managed) {}
+
+    private record DiscordEmoji(@Nullable String id, @Nullable String name,
+                                @Nullable Boolean animated, @Nullable Boolean available) {}
 }
