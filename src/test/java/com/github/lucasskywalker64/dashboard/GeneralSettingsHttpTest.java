@@ -13,6 +13,7 @@ import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
 import net.dv8tion.jda.api.entities.channel.unions.GuildChannelUnion;
+import net.dv8tion.jda.api.managers.channel.concrete.VoiceChannelManager;
 import net.dv8tion.jda.api.events.guild.GuildJoinEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.events.session.ReadyEvent;
@@ -150,6 +151,7 @@ class GeneralSettingsHttpTest {
             assertEquals(enrollmentA, body.path("enrollment").asString());
             assertTrue(body.path("memberCountChannelId").isNull());
             assertFalse(body.path("memberCountChannelMissing").asBoolean());
+            assertEquals("UNSET", body.path("memberCountStatus").path("state").asString());
             assertEquals(2, body.path("voiceChannels").size());
             assertEquals(VOICE_1, body.path("voiceChannels").get(0).path("id").asString());
             assertEquals("Alpha Voice", body.path("voiceChannels").get(0).path("name").asString());
@@ -172,8 +174,10 @@ class GeneralSettingsHttpTest {
                     invokeDiscord(gateway.jda(), listener, jdaGuildA, OWNER_A, jdaChannel(jdaGuildA, VOICE_2)));
             var afterDiscord = ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/general");
             assertEquals(200, afterDiscord.statusCode());
-            assertEquals(VOICE_2, JSON.readTree(afterDiscord.body()).path("memberCountChannelId").asString());
-            assertFalse(JSON.readTree(afterDiscord.body()).path("memberCountChannelMissing").asBoolean());
+            var afterDiscordBody = JSON.readTree(afterDiscord.body());
+            assertEquals(VOICE_2, afterDiscordBody.path("memberCountChannelId").asString());
+            assertFalse(afterDiscordBody.path("memberCountChannelMissing").asBoolean());
+            assertEquals("ACTIVE", afterDiscordBody.path("memberCountStatus").path("state").asString());
         }
 
         // Restart application and verify persistence from both Discord and HTTP.
@@ -280,6 +284,7 @@ class GeneralSettingsHttpTest {
             assertEquals(200, missingChannel.statusCode());
             assertEquals(VOICE_1, JSON.readTree(missingChannel.body()).path("memberCountChannelId").asString());
             assertTrue(JSON.readTree(missingChannel.body()).path("memberCountChannelMissing").asBoolean());
+            assertEquals("MISSING_CHANNEL", JSON.readTree(missingChannel.body()).path("memberCountStatus").path("state").asString());
             assertEquals("Member-count voice channel: <#" + VOICE_1 + ">.",
                     invokeDiscord(gateway.jda(), listener, jdaGuild(GUILD_A, OWNER_A), OWNER_A, null));
 
@@ -485,7 +490,11 @@ class GeneralSettingsHttpTest {
         when(channel.getType()).thenReturn(ChannelType.VOICE);
         when(channel.getGuild()).thenReturn(guild);
         when(channel.getId()).thenReturn(id);
-        when(guild.getVoiceChannelById(id)).thenReturn(mock(VoiceChannel.class));
+        var voiceChannel = mock(VoiceChannel.class);
+        var manager = mock(VoiceChannelManager.class, RETURNS_SELF);
+        when(voiceChannel.getManager()).thenReturn(manager);
+        when(manager.submit()).thenReturn(CompletableFuture.completedFuture(null));
+        when(guild.getVoiceChannelById(id)).thenReturn(voiceChannel);
         return channel;
     }
 

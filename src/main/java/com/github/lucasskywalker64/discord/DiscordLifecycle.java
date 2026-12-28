@@ -10,6 +10,7 @@ import okhttp3.Dispatcher;
 import okhttp3.OkHttpClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.transaction.event.TransactionalEventListener;
 
@@ -29,6 +30,7 @@ public class DiscordLifecycle implements SmartLifecycle {
     private final GuildCommandRegistration registrations;
     private final InstallationConfigurationService settings;
     private final ExecutorService executor;
+    private final ApplicationEventPublisher events;
     private JDA discord;
     private volatile boolean running;
     private volatile long generation;
@@ -39,16 +41,23 @@ public class DiscordLifecycle implements SmartLifecycle {
     private ConnectionHttp discordHttp;
 
     public DiscordLifecycle(DiscordGatewayFactory factory, DiscordListener listener, GuildCommandRegistration registrations,
-                            InstallationConfigurationService settings, ExecutorService executor) {
+                            InstallationConfigurationService settings, ExecutorService executor,
+                            ApplicationEventPublisher events) {
         this.factory = factory;
         this.listener = listener;
         this.registrations = registrations;
         this.settings = settings;
         this.executor = executor;
+        this.events = events;
     }
+
+    public record StaleGuildsDiscarded() {}
+
+    public record GatewayStopped() {}
 
     public void discardStaleCommands() {
         registrations.discardStale();
+        events.publishEvent(new StaleGuildsDiscarded());
     }
 
     public synchronized boolean refreshCommands(String guildId) {
@@ -109,6 +118,7 @@ public class DiscordLifecycle implements SmartLifecycle {
             discordHttp = null;
             revision = configuration.revision();
         }
+        events.publishEvent(new GatewayStopped());
         stopConnection(previous, previousHttp);
         if (!configuration.enabled()) {
             return;
@@ -184,6 +194,7 @@ public class DiscordLifecycle implements SmartLifecycle {
             discord = null;
             discordHttp = null;
         }
+        events.publishEvent(new GatewayStopped());
         stopConnection(previous, previousHttp);
     }
 

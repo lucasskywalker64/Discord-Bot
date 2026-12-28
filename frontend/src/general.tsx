@@ -3,12 +3,26 @@ import type { FormEvent } from "react";
 import { Panel } from "./dashboard";
 
 type VoiceChannel = { id: string; name: string };
+type MemberCountStatusState =
+  | "UNSET"
+  | "PENDING"
+  | "ACTIVE"
+  | "MISSING_CHANNEL"
+  | "MISSING_PERMISSION"
+  | "SYNC_FAILED";
+type MemberCountStatus = {
+  state: MemberCountStatusState;
+  lastSyncedAt: string | null;
+  lastMemberCount: number | null;
+  failureReason: string | null;
+};
 type GeneralSettings = {
   guildId: string;
   enrollment: string;
   memberCountChannelId: string | null;
   memberCountChannelMissing: boolean;
   voiceChannels: VoiceChannel[];
+  memberCountStatus: MemberCountStatus;
 };
 type GuildSummary = {
   owned: { id: string; name: string }[];
@@ -45,6 +59,44 @@ function errorMessage(status: number, body: ErrorBody, fallback: string): string
       if (status === 403) return body.message || "Your session or security token changed. Reload the page and try again.";
       if (status === 409) return "Guild state changed. Reload and try again.";
       return body.message || fallback;
+  }
+}
+
+function statusBadge(state: MemberCountStatusState): { label: string; className: string } {
+  switch (state) {
+    case "ACTIVE":
+      return { label: "Active", className: "status connected" };
+    case "PENDING":
+      return { label: "Pending sync", className: "status configured" };
+    case "MISSING_CHANNEL":
+      return { label: "Missing channel", className: "status unavailable" };
+    case "MISSING_PERMISSION":
+      return { label: "Missing permission", className: "status unavailable" };
+    case "SYNC_FAILED":
+      return { label: "Sync failed", className: "status unavailable" };
+    case "UNSET":
+    default:
+      return { label: "Not set", className: "status" };
+  }
+}
+
+function formatSyncTime(value: string | null): string | null {
+  if (!value) return null;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
+}
+
+function saveSuccessMessage(updated: GeneralSettings): string {
+  if (!updated.memberCountChannelId) {
+    return "Member-count voice channel cleared. Renames stopped and the Discord voice channel was kept.";
+  }
+  switch (updated.memberCountStatus.state) {
+    case "ACTIVE":
+      return "Member-count voice channel saved and synced.";
+    case "PENDING":
+      return "Member-count voice channel saved. Initial sync is pending.";
+    default:
+      return "Member-count voice channel saved, but the immediate rename could not complete.";
   }
 }
 
@@ -151,7 +203,7 @@ export function GeneralSettingsPanel({ csrf, onManageGuild, onBusyChange }: {
       const updated = await response.json() as GeneralSettings;
       setSettings(updated);
       setSelected(updated.memberCountChannelId ?? "");
-      setSaved(updated.memberCountChannelId ? "Member-count voice channel saved." : "Member-count voice channel cleared.");
+      setSaved(saveSuccessMessage(updated));
     } catch {
       setSaveError("General settings could not be saved. Try again.");
     } finally {
@@ -199,20 +251,44 @@ export function GeneralSettingsPanel({ csrf, onManageGuild, onBusyChange }: {
   const configuredChannel = settings.memberCountChannelId
     ? settings.voiceChannels.find(channel => channel.id === settings.memberCountChannelId)
     : undefined;
+  const status = settings.memberCountStatus;
+  const badge = statusBadge(status.state);
+  const formattedSyncTime = formatSyncTime(status.lastSyncedAt);
 
   return <Panel title="Member-count channel"
-    description={`Configure the voice channel stored for ${guildName}. Leave it unset or choose a voice channel from this guild.`}>
-    {settings.memberCountChannelId === null ? (
-      <p className="muted" role="status">Current setting: <strong>Not set</strong></p>
-    ) : settings.memberCountChannelMissing ? (
+    description={`Configure the voice channel renamed to Member count: N for ${guildName}. Updates run on setup and hourly. Clearing the setting stops renames and keeps the Discord voice channel.`}>
+    <dl className="integrations" aria-label="Member-count status">
+      <div>
+        <dt>
+          <span>Member-count sync</span>
+          <span className={badge.className} role="status">{badge.label}</span>
+        </dt>
+        <dd>
+          {settings.memberCountChannelId === null ? (
+            "No voice channel is configured."
+          ) : settings.memberCountChannelMissing ? (
+            <>
+              Stored voice channel ({settings.memberCountChannelId}) no longer exists in Discord.
+              {formattedSyncTime && ` · Last synced: ${formattedSyncTime}`}
+            </>
+          ) : (
+            <>
+              Target channel: <strong>{configuredChannel?.name ?? settings.memberCountChannelId}</strong> ({settings.memberCountChannelId})
+              {status.lastMemberCount !== null && ` · Last count: Member count: ${status.lastMemberCount}`}
+              {formattedSyncTime && ` · Last synced: ${formattedSyncTime}`}
+              {status.state === "PENDING" && " · Waiting for initial sync."}
+            </>
+          )}
+        </dd>
+      </div>
+    </dl>
+    {settings.memberCountChannelId !== null && settings.memberCountChannelMissing ? (
       <p role="alert" className="form-error">
         Stored voice channel ({settings.memberCountChannelId}) no longer exists in Discord. Choose a replacement voice channel or select Not set.
       </p>
-    ) : (
-      <p className="muted" role="status">
-        Current setting: <strong>{configuredChannel?.name ?? settings.memberCountChannelId}</strong> ({settings.memberCountChannelId})
-      </p>
-    )}
+    ) : status.failureReason ? (
+      <p role="alert" className="form-error">{status.failureReason}</p>
+    ) : null}
     <form onSubmit={save}>
       <label className="field" htmlFor="memberCountChannelId">
         <span>Member-count voice channel</span>

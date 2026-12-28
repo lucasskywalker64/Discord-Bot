@@ -69,6 +69,7 @@ class GeneralSettingsHandlerTest {
             var initialView = (GeneralSettingsView) initial.value();
             assertNull(initialView.memberCountChannelId());
             assertFalse(initialView.memberCountChannelMissing());
+            assertEquals(MemberCountStatus.State.UNSET, initialView.memberCountStatus().state());
             assertEquals(channels, initialView.voiceChannels());
 
             var setByDiscord = assertInstanceOf(GuildOperationOutcome.Success.class,
@@ -98,6 +99,8 @@ class GeneralSettingsHandlerTest {
             var clearedView = (GeneralSettingsView) clearedByDashboard.value();
             assertNull(clearedView.memberCountChannelId());
             assertFalse(clearedView.memberCountChannelMissing());
+            assertEquals(MemberCountStatus.State.UNSET, clearedView.memberCountStatus().state());
+            assertEquals(CHANNEL_2, clearedView.previousMemberCountChannelId());
         }
     }
 
@@ -150,6 +153,7 @@ class GeneralSettingsHandlerTest {
             var deletedView = (GeneralSettingsView) deletedRead.value();
             assertEquals(CHANNEL_1, deletedView.memberCountChannelId());
             assertTrue(deletedView.memberCountChannelMissing());
+            assertEquals(MemberCountStatus.State.MISSING_CHANNEL, deletedView.memberCountStatus().state());
 
             // Bot absent -> Conflict (BOT_ABSENT).
             var absent = assertInstanceOf(GuildOperationOutcome.Conflict.class,

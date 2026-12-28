@@ -682,8 +682,8 @@ class DiscordAdapterTest {
             var commands = ArgumentCaptor.forClass(CommandData[].class);
             verify(registration).addCommands(commands.capture());
             var options = commands.getValue()[0].toData().getArray("options");
-            assertEquals(3, options.length());
-            var group = options.getObject(2);
+            assertEquals(5, options.length());
+            var group = options.getObject(4);
             assertEquals("diagnostics", group.getString("name"));
             assertEquals("echo", group.getArray("options").getObject(0).getString("name"));
 

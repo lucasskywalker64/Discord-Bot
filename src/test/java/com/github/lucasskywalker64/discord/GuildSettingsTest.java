@@ -18,6 +18,7 @@ import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
 import net.dv8tion.jda.api.entities.channel.unions.GuildChannelUnion;
+import net.dv8tion.jda.api.managers.channel.concrete.VoiceChannelManager;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.events.guild.GuildJoinEvent;
 import net.dv8tion.jda.api.events.guild.GuildLeaveEvent;
@@ -441,7 +442,11 @@ class GuildSettingsTest {
         when(channel.getType()).thenReturn(ChannelType.VOICE);
         when(channel.getGuild()).thenReturn(guild);
         when(channel.getId()).thenReturn(id);
-        when(guild.getVoiceChannelById(id)).thenReturn(mock(VoiceChannel.class));
+        var voiceChannel = mock(VoiceChannel.class);
+        var manager = mock(VoiceChannelManager.class, RETURNS_SELF);
+        when(voiceChannel.getManager()).thenReturn(manager);
+        when(manager.submit()).thenReturn(CompletableFuture.completedFuture(null));
+        when(guild.getVoiceChannelById(id)).thenReturn(voiceChannel);
         return channel;
     }
 }

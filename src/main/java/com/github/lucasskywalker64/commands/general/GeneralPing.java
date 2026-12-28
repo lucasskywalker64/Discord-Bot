@@ -11,11 +11,12 @@ import java.util.concurrent.CompletionStage;
 
 public class GeneralPing implements SubcommandModule {
 
+    static final CommandDefinition.Root ROOT = new CommandDefinition.Root(
+            "general", "General utilities", DefaultMemberPermissions.DISABLED);
+
     @Override
     public CommandDefinition definition() {
-        return new CommandDefinition(
-                new CommandDefinition.Root("general", "General utilities", DefaultMemberPermissions.DISABLED),
-                null, new SubcommandData("ping", "Check gateway and REST latency"));
+        return new CommandDefinition(ROOT, null, new SubcommandData("ping", "Check gateway and REST latency"));
     }
 
     @Override
