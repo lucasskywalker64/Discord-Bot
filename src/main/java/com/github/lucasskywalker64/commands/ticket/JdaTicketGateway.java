@@ -167,7 +167,9 @@ public final class JdaTicketGateway implements TicketDiscordGateway {
                     if (selfId != -1L && author.getIdLong() == selfId && !msg.getEmbeds().isEmpty()) {
                         alreadyPosted = true;
                     }
-                    if (!author.isBot() && !msg.isWebhookMessage() && author.getIdLong() == openerIdLong) {
+                    var msgType = msg.getType();
+                    boolean isSystem = msgType != null && msgType.isSystem();
+                    if (!author.isBot() && !msg.isWebhookMessage() && !isSystem && author.getIdLong() == openerIdLong) {
                         openerMessaged = true;
                     }
                 }

@@ -74,7 +74,8 @@ public interface TranscriptCaptureGateway {
                 @Nullable String botUserId,
                 List<TranscriptSnapshot.Message> messages,
                 Set<String> channelViewerIds,
-                Map<String, AttachmentDownloader> attachmentSources
+                Map<String, AttachmentDownloader> attachmentSources,
+                Set<String> systemMessageIds
         ) implements CaptureOutcome {
             public Captured(
                     String channelName,
@@ -83,7 +84,18 @@ public interface TranscriptCaptureGateway {
                     List<TranscriptSnapshot.Message> messages,
                     Set<String> channelViewerIds
             ) {
-                this(channelName, guildOwnerId, botUserId, messages, channelViewerIds, Map.of());
+                this(channelName, guildOwnerId, botUserId, messages, channelViewerIds, Map.of(), Set.of());
+            }
+
+            public Captured(
+                    String channelName,
+                    @Nullable String guildOwnerId,
+                    @Nullable String botUserId,
+                    List<TranscriptSnapshot.Message> messages,
+                    Set<String> channelViewerIds,
+                    Map<String, AttachmentDownloader> attachmentSources
+            ) {
+                this(channelName, guildOwnerId, botUserId, messages, channelViewerIds, attachmentSources, Set.of());
             }
 
             public Captured {
@@ -91,6 +103,30 @@ public interface TranscriptCaptureGateway {
                 messages = messages == null ? List.of() : List.copyOf(messages);
                 channelViewerIds = channelViewerIds == null ? Set.of() : Set.copyOf(channelViewerIds);
                 attachmentSources = attachmentSources == null ? Map.of() : Map.copyOf(attachmentSources);
+                systemMessageIds = systemMessageIds == null ? Set.of() : Set.copyOf(systemMessageIds);
+            }
+
+            public java.util.Optional<Instant> findEarliestHumanReply(String userId, @Nullable Instant cutoffAt) {
+                Instant earliest = null;
+                for (var message : messages) {
+                    if (message.bot()) {
+                        continue;
+                    }
+                    if (!userId.equals(message.authorId())) {
+                        continue;
+                    }
+                    if (message.id() != null && systemMessageIds.contains(message.id())) {
+                        continue;
+                    }
+                    Instant ts = message.timestamp();
+                    if (cutoffAt != null && ts.isAfter(cutoffAt)) {
+                        continue;
+                    }
+                    if (earliest == null || ts.isBefore(earliest)) {
+                        earliest = ts;
+                    }
+                }
+                return java.util.Optional.ofNullable(earliest);
             }
         }
 

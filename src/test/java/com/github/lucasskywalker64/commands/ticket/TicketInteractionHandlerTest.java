@@ -193,7 +193,7 @@ class TicketInteractionHandlerTest {
                 UUID.randomUUID(), "100", 2, "9001", "701", TicketStatus.CLOSING,
                 UUID.randomUUID(), null, failingTicket.createdAt(), null, failingTicket.createdAt(),
                 failingTicket.createdAt(), null, null, "9001", null, TicketStatus.OPEN,
-                failingTicket.createdAt(), true, true, true, true, null);
+                failingTicket.createdAt(), true, true, true, true, null, false);
         when(ticketService.findResumableClosingTickets(List.of("100"), List.of(), TicketConstants.CLOSE_SWEEP_BATCH_SIZE))
                 .thenReturn(List.of(failingTicket, healthyTicket));
         when(ticketService.findResumableClosingTickets(
@@ -245,7 +245,7 @@ class TicketInteractionHandlerTest {
         var flakyTicket = new TicketRecord(
                 UUID.randomUUID(), "100", 1, "9001", "701", TicketStatus.CLOSING,
                 UUID.randomUUID(), start.minusSeconds(120), start, null, start, start, null, null,
-                "9001", null, TicketStatus.OPEN, start, false, false, false, false, null);
+                "9001", null, TicketStatus.OPEN, start, false, false, false, false, null, false);
 
         when(ticketService.findResumableClosingTickets(List.of("100"), List.of(), TicketConstants.CLOSE_SWEEP_BATCH_SIZE))
                 .thenReturn(List.of(flakyTicket));
@@ -338,6 +338,102 @@ class TicketInteractionHandlerTest {
         assertTrue(description.contains("**#1** - Closed · [Transcript](https://bot.example.test/transcripts/guilds/100/tickets/1)"));
     }
 
+    @Test
+    void cleanupWorkerSweepsDueDeadlinesSharesBackoffAcrossPhasesAndClearsNonRetryableOutcomes() {
+        var ticketService = mock(TicketService.class);
+        var guild = mock(Guild.class);
+        Instant start = Instant.parse("2026-12-21T12:00:00Z");
+        var nowRef = new AtomicReference<>(start);
+        Clock advancingClock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return this; }
+            @Override public Instant instant() { return nowRef.get(); }
+        };
+
+        UUID failingId = UUID.randomUUID();
+        UUID reopenedId = UUID.randomUUID();
+        UUID dueClosedId = UUID.randomUUID();
+
+        var failingDue = new TicketRecord(
+                failingId, "100", 10, "9001", "710", TicketStatus.PENDING,
+                UUID.randomUUID(), null, start.minus(Duration.ofHours(72)), start, null, null, null, null,
+                null, null, null, null, false, false, false, false, null, false);
+        var reopenedDue = new TicketRecord(
+                reopenedId, "100", 11, "9001", "711", TicketStatus.PENDING,
+                UUID.randomUUID(), null, start.minus(Duration.ofHours(72)), start, null, null, null, null,
+                null, null, null, null, false, false, false, false, null, false);
+        var closingDone = new TicketRecord(
+                dueClosedId, "100", 12, "9001", "712", TicketStatus.PENDING,
+                UUID.randomUUID(), null, start.minus(Duration.ofHours(72)), start, null, null, null, null,
+                null, null, null, null, false, false, false, false, null, false);
+
+        when(ticketService.findResumableClosingTickets(eq(List.of("100")), any(), eq(TicketConstants.CLOSE_SWEEP_BATCH_SIZE)))
+                .thenReturn(List.of());
+        when(ticketService.findDuePendingTickets(List.of("100"), List.of(), TicketConstants.CLOSE_SWEEP_BATCH_SIZE))
+                .thenReturn(List.of(failingDue, reopenedDue, closingDone));
+        when(ticketService.findDuePendingTickets(List.of("100"), List.of(failingId), TicketConstants.CLOSE_SWEEP_BATCH_SIZE))
+                .thenReturn(List.of());
+        when(ticketService.closeUnansweredTicket(eq(failingId), eq(TicketConstants.AUTO_CLOSE_REASON), any(), any()))
+                .thenReturn(new TicketService.CloseOutcome.DeleteFailed("Discord 503"));
+        when(ticketService.closeUnansweredTicket(eq(reopenedId), eq(TicketConstants.AUTO_CLOSE_REASON), any(), any()))
+                .thenReturn(new TicketService.CloseOutcome.TicketNotPending());
+        when(ticketService.closeUnansweredTicket(eq(dueClosedId), eq(TicketConstants.AUTO_CLOSE_REASON), any(), any()))
+                .thenReturn(new TicketService.CloseOutcome.Closed(sampleClosedTicket(), true));
+
+        var worker = new TicketCloseCleanupWorker(
+                ticketService, () -> List.of("100"), id -> "100".equals(id) ? guild : null, advancingClock);
+        worker.sweepOnce();
+
+        // Second sweep before 30s backoff expires excludes failingId from BOTH closing and due-deadline queries,
+        // while reopenedId (TicketNotPending) was NOT backed off.
+        nowRef.set(start.plusSeconds(10));
+        worker.sweepOnce();
+        verify(ticketService).findResumableClosingTickets(
+                List.of("100"), List.of(failingId), TicketConstants.CLOSE_SWEEP_BATCH_SIZE);
+        verify(ticketService).findDuePendingTickets(
+                List.of("100"), List.of(failingId), TicketConstants.CLOSE_SWEEP_BATCH_SIZE);
+        verify(ticketService, org.mockito.Mockito.times(1))
+                .closeUnansweredTicket(eq(failingId), eq(TicketConstants.AUTO_CLOSE_REASON), any(), any());
+    }
+
+    @Test
+    void handleGuildMessageIgnoresSystemMessagesFromOpener() {
+        var ticketService = mock(TicketService.class);
+        var handler = new TicketInteractionHandler(ticketService, Runnable::run);
+
+        var guild = mock(Guild.class);
+        when(guild.getId()).thenReturn("100");
+        var channel = mock(MessageChannelUnion.class);
+        when(channel.getId()).thenReturn("700");
+        var author = mock(User.class);
+        when(author.getId()).thenReturn("9001");
+        when(author.isBot()).thenReturn(false);
+
+        var systemMessage = mock(net.dv8tion.jda.api.entities.Message.class);
+        when(systemMessage.getType()).thenReturn(net.dv8tion.jda.api.entities.MessageType.CHANNEL_PINNED_ADD);
+        var systemEvent = mock(net.dv8tion.jda.api.events.message.MessageReceivedEvent.class);
+        when(systemEvent.isFromGuild()).thenReturn(true);
+        when(systemEvent.isWebhookMessage()).thenReturn(false);
+        when(systemEvent.getAuthor()).thenReturn(author);
+        when(systemEvent.getMessage()).thenReturn(systemMessage);
+
+        handler.handleGuildMessage(systemEvent);
+        verify(ticketService, never()).markOpenedByOpenerMessage(any(), any(), any());
+
+        var normalMessage = mock(net.dv8tion.jda.api.entities.Message.class);
+        when(normalMessage.getType()).thenReturn(net.dv8tion.jda.api.entities.MessageType.DEFAULT);
+        var normalEvent = mock(net.dv8tion.jda.api.events.message.MessageReceivedEvent.class);
+        when(normalEvent.isFromGuild()).thenReturn(true);
+        when(normalEvent.isWebhookMessage()).thenReturn(false);
+        when(normalEvent.getGuild()).thenReturn(guild);
+        when(normalEvent.getChannel()).thenReturn(channel);
+        when(normalEvent.getAuthor()).thenReturn(author);
+        when(normalEvent.getMessage()).thenReturn(normalMessage);
+
+        handler.handleGuildMessage(normalEvent);
+        verify(ticketService).markOpenedByOpenerMessage("100", "700", "9001");
+    }
+
     private static ButtonInteractionEvent mockCloseButtonEvent(String componentId, String guildId,
                                                                String channelId, String userId) {
         var event = mock(ButtonInteractionEvent.class);
@@ -392,6 +488,6 @@ class TicketInteractionHandlerTest {
         return new TicketRecord(
                 UUID.randomUUID(), "100", 1, "9001", "700", TicketStatus.CLOSED,
                 UUID.randomUUID(), null, now, null, now, now, null, null,
-                "9001", null, null, now, true, true, true, true, now);
+                "9001", null, null, now, true, true, true, true, now, false);
     }
 }

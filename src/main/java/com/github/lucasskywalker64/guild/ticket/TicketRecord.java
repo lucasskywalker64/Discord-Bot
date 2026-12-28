@@ -29,7 +29,8 @@ public record TicketRecord(
         boolean closeAttachmentsAttempted,
         boolean closeLogAttempted,
         boolean closeDmAttempted,
-        @Nullable Instant closeChannelDeletedAt
+        @Nullable Instant closeChannelDeletedAt,
+        boolean autoClosePaused
 ) {
     public TicketRecord {
         Objects.requireNonNull(id, "id");

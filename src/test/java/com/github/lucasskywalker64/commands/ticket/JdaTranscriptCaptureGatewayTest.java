@@ -364,6 +364,35 @@ class JdaTranscriptCaptureGatewayTest {
         org.mockito.Mockito.verify(channel, org.mockito.Mockito.never()).retrieveMessageById("4006");
     }
 
+    @Test
+    void captureTracksSystemMessageIdsAndMarksWebhookMessagesAsBot() {
+        Guild guild = mockGuild();
+        TextChannel channel = mock(TextChannel.class);
+        when(channel.getId()).thenReturn(CHANNEL_ID);
+        when(channel.getName()).thenReturn("ticket-9");
+        when(guild.getTextChannelById(CHANNEL_ID)).thenReturn(channel);
+
+        Message normalMsg = mockMessage("5001", "9001", "Opener", false, "Hello", Instant.parse("2026-12-21T12:00:00Z"));
+        Message pinnedMsg = mockMessage("5002", "9001", "Opener", false, "", Instant.parse("2026-12-21T12:01:00Z"));
+        when(pinnedMsg.getType()).thenReturn(MessageType.CHANNEL_PINNED_ADD);
+        Message webhookMsg = mockMessage("5003", "9001", "Webhook", false, "Hook", Instant.parse("2026-12-21T12:02:00Z"));
+        when(webhookMsg.isWebhookMessage()).thenReturn(true);
+
+        MessageHistory history = mock(MessageHistory.class);
+        when(channel.getHistory()).thenReturn(history);
+        RestAction<List<Message>> retrieveAction = mockRestAction(List.of(webhookMsg, pinnedMsg, normalMsg));
+        when(history.retrievePast(100)).thenReturn(retrieveAction);
+
+        var gateway = new JdaTranscriptCaptureGateway(guild, (_, _) -> List.of());
+        var captured = assertInstanceOf(CaptureOutcome.Captured.class,
+                gateway.capture(GUILD_ID, CHANNEL_ID, 9, null));
+
+        assertEquals(Set.of("5002"), captured.systemMessageIds());
+        assertFalse(captured.messages().get(0).bot());
+        assertFalse(captured.messages().get(1).bot());
+        assertTrue(captured.messages().get(2).bot());
+    }
+
     private static Guild mockGuild() {
         Guild guild = mock(Guild.class);
         when(guild.getId()).thenReturn(GUILD_ID);

@@ -360,17 +360,27 @@ class TicketCloseIntegrationTest {
                     service.closeUnansweredTicket(t2.ticket().id(), "Autoclose due to inactivity",
                             closeGateway, new FakeCaptureGateway()));
 
-            // Ticket 3: stays PENDING -> closeUnansweredTicket closes with closerId=null and sends opener DM.
+            // Ticket 3: stays PENDING past deadline with no opener message -> closeUnansweredTicket closes with closerId=null and sends opener DM.
             var t3 = assertInstanceOf(TicketService.CreationOutcome.Created.class,
                     service.createTicket(GUILD_A, OPENER, gateway));
+            clock.advance(Duration.ofHours(72));
             var autoCloseGateway = new FakeCloseGateway();
+            var unansweredCapture = new FakeCaptureGateway();
+            unansweredCapture.nextOutcome.set(new TranscriptCaptureGateway.CaptureOutcome.Captured(
+                    "ticket-3", OWNER_A, BOT_ID,
+                    List.of(new TranscriptSnapshot.Message(
+                            "1002", BOT_ID, "Bot", null, true,
+                            Instant.parse("2026-12-21T12:00:01Z"), null,
+                            TranscriptSnapshot.ContentFormat.MARKDOWN, "Welcome",
+                            TranscriptSnapshot.Mentions.EMPTY, null, List.of(), List.of(), null)),
+                    Set.of(STAFF, BOT_ID)));
             var autoClosed = assertInstanceOf(TicketService.CloseOutcome.Closed.class,
-                    service.closeUnansweredTicket(t3.ticket().id(), "Autoclose due to inactivity",
-                            autoCloseGateway, new FakeCaptureGateway()));
+                    service.closeUnansweredTicket(t3.ticket().id(), TicketConstants.AUTO_CLOSE_REASON,
+                            autoCloseGateway, unansweredCapture));
             assertTrue(autoClosed.transcriptRetained());
             assertEquals(TicketStatus.CLOSED, autoClosed.ticket().status());
             assertNull(autoClosed.ticket().closerId());
-            assertEquals("Autoclose due to inactivity", autoClosed.ticket().closeReason());
+            assertEquals(TicketConstants.AUTO_CLOSE_REASON, autoClosed.ticket().closeReason());
             assertEquals(1, autoCloseGateway.dmNotices.size());
 
             // Support-role member with live VIEW_CHANNEL can also close directly.

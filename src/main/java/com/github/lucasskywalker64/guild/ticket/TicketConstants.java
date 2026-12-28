@@ -65,6 +65,8 @@ public final class TicketConstants {
 
     public static final String RATE_LIMIT_MESSAGE =
             "You have reached the maximum number of open tickets. Please close one before opening another.";
+    public static final String AUTO_CLOSE_REASON =
+            "Automatically closed: no initial reply received before the deadline.";
 
     private TicketConstants() {}
 

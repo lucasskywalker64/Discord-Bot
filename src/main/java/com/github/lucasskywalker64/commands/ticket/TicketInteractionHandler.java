@@ -113,6 +113,10 @@ public class TicketInteractionHandler {
         if (!event.isFromGuild() || event.getAuthor().isBot() || event.isWebhookMessage()) {
             return;
         }
+        var message = event.getMessage();
+        if (message != null && message.getType() != null && message.getType().isSystem()) {
+            return;
+        }
         String guildId = event.getGuild().getId();
         String channelId = event.getChannel().getId();
         String authorId = event.getAuthor().getId();
@@ -198,7 +202,8 @@ public class TicketInteractionHandler {
             case TicketService.CloseOutcome.Forbidden _ ->
                     "You are not authorized to close this ticket.";
             case TicketService.CloseOutcome.NotATicket _,
-                 TicketService.CloseOutcome.TicketNotPending _ ->
+                 TicketService.CloseOutcome.TicketNotPending _,
+                 TicketService.CloseOutcome.DeadlineNotDue _ ->
                     "This channel is not an active ticket.";
             case TicketService.CloseOutcome.InvalidReason(var reasonMessage) ->
                     reasonMessage;
