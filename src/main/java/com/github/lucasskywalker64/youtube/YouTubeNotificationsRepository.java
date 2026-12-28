@@ -171,6 +171,7 @@ public class YouTubeNotificationsRepository {
                     attempt_id = NULL, watch_until = NULL
                 WHERE youtube_delivery.phase IN ('WAIT_WEBHOOK', 'FAILED')
                    OR youtube_delivery.phase = 'WATCH'
+                   OR (youtube_delivery.phase = 'CHECK' AND youtube_delivery.attempt_id IS NOT NULL)
                    OR (youtube_delivery.source_id <> EXCLUDED.source_id AND youtube_delivery.phase = 'CHECK')
                 """, videoId, Timestamp.from(now), id, Timestamp.from(now));
     }

@@ -11,6 +11,7 @@ import java.time.Instant;
 import java.util.EnumSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -44,6 +45,8 @@ class JdaYouTubeDiscordGateway implements YouTubeDiscordGateway {
                     ? new SendResult.Sent(message.getId()) : new SendResult.Uncertain());
         } catch (InsufficientPermissionException | IllegalArgumentException _) {
             return CompletableFuture.completedFuture(new SendResult.Rejected());
+        } catch (RejectedExecutionException _) {
+            return CompletableFuture.completedFuture(new SendResult.Retry());
         } catch (RuntimeException _) {
             return CompletableFuture.completedFuture(new SendResult.Uncertain());
         }

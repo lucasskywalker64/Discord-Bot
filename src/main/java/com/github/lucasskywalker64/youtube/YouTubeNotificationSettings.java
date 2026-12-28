@@ -84,7 +84,7 @@ public class YouTubeNotificationSettings {
             return new ValidationFailed<>("missing_fields", "A destination, message, and ping role are required.");
         }
         return operate(access, directory, (authorized, guild) -> {
-            var invalid = validate(fields, guild);
+            var invalid = validate(access.guildId(), fields, guild);
             if (invalid != null) return invalid;
             var setup = installation.youTubeSettings();
             if (!setup.ready()) {
@@ -111,16 +111,19 @@ public class YouTubeNotificationSettings {
             return new ValidationFailed<>("no_changes", "Choose a destination, message, or ping role to change.");
         }
         return operate(access, directory, (authorized, guild) -> {
-            var invalid = validate(fields, guild);
+            var invalid = validate(access.guildId(), fields, guild);
             if (invalid != null) return invalid;
             return locked(access, authorized, () -> {
                 var source = repository.findTarget(access.guildId(), authorized.enrollment(), target.strip()).orElse(null);
                 if (source == null) return unknownSource();
                 int expectedVersion = version == null ? source.version() : version;
-                boolean edited = repository.edit(source.id(), expectedVersion,
-                        fields.destinationId() == null ? source.destinationId() : fields.destinationId(),
-                        fields.message() == null ? source.message() : fields.message(),
-                        fields.roleId() == null ? source.roleId() : fields.roleId());
+                String destination = fields.destinationId() == null ? source.destinationId() : fields.destinationId();
+                String message = fields.message() == null ? source.message() : fields.message();
+                String role = fields.roleId() == null ? source.roleId() : fields.roleId();
+                if (!YouTubeDeliveryWorker.fitsDiscordLimit(access.guildId(), role, message)) {
+                    return renderedMessageTooLong();
+                }
+                boolean edited = repository.edit(source.id(), expectedVersion, destination, message, role);
                 return edited ? view(authorized, guild) : new Conflict<>(Conflict.Reason.STALE_SETTINGS, "stale_source",
                         "That source was edited elsewhere. Reload the current settings.");
             });
@@ -213,7 +216,7 @@ public class YouTubeNotificationSettings {
         return new Success<>(new View(authorized.guildId(), authorized.enrollment(), ready, follows, guild.channels(), guild.roles()));
     }
 
-    private static @Nullable ValidationFailed<View> validate(Fields fields, GuildView guild) {
+    private static @Nullable ValidationFailed<View> validate(String guildId, Fields fields, GuildView guild) {
         var destination = fields.destinationId();
         if (destination != null && (!DISCORD_ID.matcher(destination).matches() || !guild.hasNotificationChannel(destination))) {
             return new ValidationFailed<>("invalid_destination", "Choose a text channel, announcement channel, or active public thread in this guild.");
@@ -226,7 +229,14 @@ public class YouTubeNotificationSettings {
         if (message != null && (message.isBlank() || message.length() > MAX_MESSAGE_LENGTH)) {
             return new ValidationFailed<>("invalid_message", "Enter an announcement message of up to 1900 characters.");
         }
+        if (message != null && role != null && !YouTubeDeliveryWorker.fitsDiscordLimit(guildId, role, message)) {
+            return renderedMessageTooLong();
+        }
         return null;
+    }
+
+    private static ValidationFailed<View> renderedMessageTooLong() {
+        return new ValidationFailed<>("invalid_message", "The rendered announcement message exceeds Discord's 2000-character limit.");
     }
 
     private static Forbidden<View> enrollmentRequired() {

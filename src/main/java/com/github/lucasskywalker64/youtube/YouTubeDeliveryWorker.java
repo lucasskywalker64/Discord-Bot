@@ -158,15 +158,26 @@ class YouTubeDeliveryWorker {
         repository.finish(delivery, delivery.phase(), clock.instant().plus(RETRY_DELAY), null);
     }
 
+    private static final int MAX_DISCORD_CONTENT_LENGTH = 2000;
+    private static final String SAMPLE_VIDEO_LINK = url("00000000000");
+
     private static String url(String videoId) {
         return "https://www.youtube.com/watch?v=" + videoId;
     }
 
-    private static String message(Source source, String link) {
-        boolean everyone = source.guildId().equals(source.roleId());
-        String mention = everyone ? "@everyone" : "<@&" + source.roleId() + ">";
-        String message = source.message().replace("\\r\\n", "\n").replace("\\n", "\n");
+    static String formatMessage(String guildId, String roleId, String rawMessage, String link) {
+        boolean everyone = guildId.equals(roleId);
+        String mention = everyone ? "@everyone" : "<@&" + roleId + ">";
+        String message = rawMessage.replace("\\r\\n", "\n").replace("\\n", "\n");
         if (everyone) message = message.replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere");
         return mention + " " + message + "\n" + link;
+    }
+
+    static boolean fitsDiscordLimit(String guildId, String roleId, String rawMessage) {
+        return formatMessage(guildId, roleId, rawMessage, SAMPLE_VIDEO_LINK).length() <= MAX_DISCORD_CONTENT_LENGTH;
+    }
+
+    private static String message(Source source, String link) {
+        return formatMessage(source.guildId(), source.roleId(), source.message(), link);
     }
 }

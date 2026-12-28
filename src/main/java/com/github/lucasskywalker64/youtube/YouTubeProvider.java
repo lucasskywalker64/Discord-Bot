@@ -9,6 +9,7 @@ import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.JsonNodeFactory;
 
 import java.net.http.HttpClient;
 import java.time.Duration;
@@ -85,8 +86,14 @@ class YouTubeProvider {
         try {
             var response = rest.get().uri(apiBase + endpoint + "?part={part}&" + parameter + "={value}", parts, value)
                     .header("X-Goog-Api-Key", apiKey).retrieve().body(JsonNode.class);
-            if (response == null || !response.path("items").isArray()) throw new Unavailable();
-            return response.path("items");
+            if (response == null || !response.isObject()) throw new Unavailable();
+            var items = response.get("items");
+            if (items == null && response.path("pageInfo").path("totalResults").isInt()
+                    && response.path("pageInfo").path("totalResults").intValue() == 0) {
+                return JsonNodeFactory.instance.arrayNode();
+            }
+            if (items == null || !items.isArray()) throw new Unavailable();
+            return items;
         } catch (RestClientException _) {
             // Avoid returning provider bodies or request details that may contain credentials.
             throw new Unavailable();

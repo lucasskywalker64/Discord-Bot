@@ -140,6 +140,12 @@ class YouTubeAnnouncementsHttpTest {
                     routing.membership("111", true);
                     routing.membership("222", true);
                     assertEquals(403, b.get(A).statusCode());
+                    var missing = a.add(A, enrollmentA, "@missing", "601", "Missing", "501");
+                    assertEquals(400, missing.statusCode());
+                    assertEquals("unknown_youtube_channel", JSON.readTree(missing.body()).path("code").asString());
+                    var escapedOverflow = a.add(A, enrollmentA, "@one", "601", "@here ".repeat(316), "111");
+                    assertEquals(400, escapedOverflow.statusCode());
+                    assertEquals("invalid_message", JSON.readTree(escapedOverflow.body()).path("code").asString());
                     assertEquals(400, a.add(A, enrollmentA, "@one", "701", "Wrong", "501").statusCode());
                     assertEquals(200, a.add(A, enrollmentA, "@one", "601", "New\\nupload", "501").statusCode());
                     assertEquals(409, a.add(A, enrollmentA, ONE, "602", "Duplicate", "501").statusCode());
@@ -160,6 +166,11 @@ class YouTubeAnnouncementsHttpTest {
                     var invalid = a.json("PUT", A + "/" + TWO, Map.of("destinationId", "701", "version", 2,
                             "enrollment", enrollmentA, "message", "Wrong", "roleId", "111"));
                     assertEquals(400, invalid.statusCode());
+                    assertEquals("Edited in Discord", find(a.get(A), TWO).path("message").asString());
+                    var escapedEdit = a.json("PUT", A + "/" + TWO, Map.of("version", 2,
+                            "enrollment", enrollmentA, "message", "@here ".repeat(316)));
+                    assertEquals(400, escapedEdit.statusCode());
+                    assertEquals("invalid_message", JSON.readTree(escapedEdit.body()).path("code").asString());
                     assertEquals("Edited in Discord", find(a.get(A), TWO).path("message").asString());
                     discord.guildOwners.put("111", "109");
                     assertEquals(403, a.get(A).statusCode());
@@ -239,20 +250,52 @@ class YouTubeAnnouncementsHttpTest {
                     assertEquals("https://www.youtube.com/watch?v=livestream1", gateway.content("601").getLast());
 
                     Instant late = rescheduled.plusSeconds(60);
+                    youtube.video("racecheck01", ONE, "upcoming", START, null);
+                    assertEquals(204, a.feed(aOne, ONE, "racecheck01", aOne.secret()).statusCode());
+                    var inFlightCheck = new VideoLookup();
+                    youtube.pendingVideoLookups.put("racecheck01", inFlightCheck);
+                    var concurrentCheck = CompletableFuture.runAsync(worker::processDue);
+                    try {
+                        assertTrue(inFlightCheck.entered().await(5, TimeUnit.SECONDS));
+                        youtube.video("racecheck01", ONE, "live", START, null);
+                        assertEquals(204, a.feed(aOne, ONE, "racecheck01", aOne.secret()).statusCode());
+                    } finally {
+                        inFlightCheck.resume().countDown();
+                    }
+                    concurrentCheck.join();
+                    worker.processDue();
+                    assertEquals(3, gateway.content("601").size());
+                    assertEquals("<@&501> New\nupload\nhttps://www.youtube.com/watch?v=racecheck01", gateway.content("601").getLast());
+
+                    youtube.video("reconcile01", ONE, "none", clock.instant(), null);
+                    gateway.results.put("111", new YouTubeDiscordGateway.SendResult.Uncertain());
+                    gateway.recentMessages.put("https://www.youtube.com/watch?v=reconcile01", "987654");
+                    assertEquals(204, a.feed(aOne, ONE, "reconcile01", aOne.secret()).statusCode());
+                    worker.processDue();
+                    assertEquals(4, gateway.content("601").size());
+                    assertEquals(List.of(new HistoryLookup("111", "601",
+                            "https://www.youtube.com/watch?v=reconcile01", clock.instant())), gateway.lookups);
+                    assertFalse(find(a.get(A), ONE).path("uncertainDelivery").asBoolean());
+                    assertEquals(204, a.feed(aOne, ONE, "reconcile01", aOne.secret()).statusCode());
+                    worker.processDue();
+                    assertEquals(4, gateway.content("601").size());
+
                     youtube.video("latevideo01", ONE, "upcoming", START, late);
                     assertEquals(204, a.feed(aOne, ONE, "latevideo01", aOne.secret()).statusCode());
                     worker.processDue();
                     clock.set(late.plusSeconds(1801));
                     youtube.video("latevideo01", ONE, "live", START, late);
                     worker.processDue();
-                    assertEquals(2, gateway.content("601").size());
+                    assertEquals(4, gateway.content("601").size());
                     gateway.results.put("111", new YouTubeDiscordGateway.SendResult.Uncertain());
                     assertEquals(204, a.feed(aOne, ONE, "latevideo01", aOne.secret()).statusCode());
                     worker.processDue();
+                    assertEquals(new HistoryLookup("111", "601",
+                            "https://www.youtube.com/watch?v=latevideo01", clock.instant()), gateway.lookups.getLast());
                     assertTrue(find(a.get(A), ONE).path("uncertainDelivery").asBoolean());
                     assertEquals(204, a.feed(aOne, ONE, "latevideo01", aOne.secret()).statusCode());
                     worker.processDue();
-                    assertEquals(3, gateway.content("601").size());
+                    assertEquals(5, gateway.content("601").size());
 
                     assertEquals(200, a.json("DELETE", A + "/" + TWO + "?enrollment=" + enrollmentA, null).statusCode());
                     assertEquals(404, a.feed(aTwo, TWO, "upload00002", aTwo.secret()).statusCode());
@@ -262,7 +305,7 @@ class YouTubeAnnouncementsHttpTest {
                     a.authenticate("/dashboard/api/reauthenticate", "101");
                     assertEquals(204, a.postForm("/dashboard/api/guilds/detach", Map.of("id", "111", "enrollment", enrollmentA)).statusCode());
                     worker.processDue();
-                    assertEquals(3, gateway.content("601").size());
+                    assertEquals(5, gateway.content("601").size());
                     assertEquals(404, a.confirm(aOne, aOne.topic()).statusCode());
                     assertEquals("ACTIVE", find(b.get(B), ONE).path("status").asString());
                 }
@@ -445,6 +488,10 @@ class YouTubeAnnouncementsHttpTest {
             server.setExecutor(task -> Thread.startVirtualThread(task));
             server.createContext("/channels", exchange -> {
                 var params = parameters(exchange.getRequestURI().getRawQuery());
+                if ("@missing".equals(params.get("forHandle"))) {
+                    respond(exchange, Map.of("pageInfo", Map.of("totalResults", 0, "resultsPerPage", 5)));
+                    return;
+                }
                 String id = params.getOrDefault("id", "@two".equals(params.get("forHandle")) ? TWO : ONE);
                 respond(exchange, Map.of("items", List.of(Map.of("id", id))));
             });
@@ -506,7 +553,9 @@ class YouTubeAnnouncementsHttpTest {
 
     private static final class FakeDiscord implements YouTubeDiscordGateway {
         final Map<String, SendResult> results = new ConcurrentHashMap<>();
+        final Map<String, String> recentMessages = new ConcurrentHashMap<>();
         final List<Send> sends = new CopyOnWriteArrayList<>();
+        final List<HistoryLookup> lookups = new CopyOnWriteArrayList<>();
 
         @Override public CompletableFuture<SendResult> send(String guildId, String destination, String content, String role) {
             sends.add(new Send(destination, content));
@@ -518,10 +567,15 @@ class YouTubeAnnouncementsHttpTest {
             return sends.stream().filter(s -> s.destination().equals(destination)).map(Send::content).toList();
         }
 
-        @Override public String findRecent(String guildId, String destination, String url, Instant since) { return null; }
+        @Override public String findRecent(String guildId, String destination, String url, Instant since) {
+            lookups.add(new HistoryLookup(guildId, destination, url, since));
+            return recentMessages.remove(url);
+        }
     }
 
     private record Send(String destination, String content) {}
+
+    private record HistoryLookup(String guildId, String destination, String url, Instant since) {}
 
     private static final class TestClock extends Clock {
         private volatile Instant now = START;
