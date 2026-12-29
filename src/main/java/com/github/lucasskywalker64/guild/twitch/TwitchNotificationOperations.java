@@ -1,5 +1,6 @@
 package com.github.lucasskywalker64.guild.twitch;
 
+import com.github.lucasskywalker64.guild.NotificationGuildDirectory;
 import com.github.lucasskywalker64.guild.GuildActor;
 import org.jspecify.annotations.Nullable;
 
@@ -93,9 +94,9 @@ public final class TwitchNotificationOperations {
             UUID enrollment,
             boolean twitchEnabled,
             List<FollowedChannelView> follows,
-            List<TwitchNotificationGuildDirectory.NotificationChannel> channels,
-            List<TwitchNotificationGuildDirectory.PingRole> roles,
-            List<TwitchNotificationGuildDirectory.GuildEmoji> emojis
+            List<NotificationGuildDirectory.NotificationChannel> channels,
+            List<NotificationGuildDirectory.PingRole> roles,
+            List<NotificationGuildDirectory.GuildEmoji> emojis
     ) {
         public SettingsView {
             Objects.requireNonNull(guildId, "guildId");

@@ -1,5 +1,6 @@
 package com.github.lucasskywalker64.commands.twitch;
 
+import com.github.lucasskywalker64.commands.JdaNotificationGuildDirectory;
 import com.github.lucasskywalker64.commands.CommandContext;
 import com.github.lucasskywalker64.commands.CommandDefinition;
 import com.github.lucasskywalker64.commands.SubcommandModule;
@@ -44,7 +45,7 @@ public class TwitchList implements SubcommandModule {
     public CompletionStage<?> handle(CommandContext context, SlashCommandInteractionEvent event) {
         var guild = event.getGuild();
         var actor = new GuildActor.Discord(context.actorId(), context.enrollment());
-        var directory = new JdaTwitchNotificationGuildDirectory(guild, event.getMember());
+        var directory = new JdaNotificationGuildDirectory(guild, event.getMember());
         var query = new ListQuery(actor, context.guildId());
 
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture

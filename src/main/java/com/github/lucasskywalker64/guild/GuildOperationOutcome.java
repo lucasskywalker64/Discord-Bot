@@ -65,7 +65,8 @@ public sealed interface GuildOperationOutcome<T> {
         public enum Reason {
             STORAGE,
             DISCORD,
-            TWITCH
+            TWITCH,
+            YOUTUBE
         }
     }
 }

@@ -1,6 +1,6 @@
 # Discord-Bot
 
-Terms for the bot's Discord and Twitch integrations.
+Terms for the bot's Discord, Twitch, and YouTube integrations.
 
 ## Language
 
@@ -124,3 +124,6 @@ _Avoid_: Twitch token, OAuth session.
 **Local detachment**:
 Removing a **Streamer link**, **Chat assignment**, or **Administrator-provided chat account** in the **Bot installation** without revoking the underlying authorization at Twitch.
 _Avoid_: Provider revocation.
+
+**YouTube notification source**:
+A YouTube channel a **Guild** follows for upload and live stream announcements. A **Guild** can follow multiple sources with independent announcement settings.

@@ -19,6 +19,8 @@ import com.github.lucasskywalker64.commands.twitch.TwitchAdd;
 import com.github.lucasskywalker64.commands.twitch.TwitchEdit;
 import com.github.lucasskywalker64.commands.twitch.TwitchList;
 import com.github.lucasskywalker64.commands.twitch.TwitchRemove;
+import com.github.lucasskywalker64.commands.youtube.YouTubeCommand;
+import com.github.lucasskywalker64.youtube.YouTubeNotificationSettings;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.general.GeneralSettingsHandler;
@@ -151,6 +153,26 @@ public class DiscordConfiguration {
     @Bean
     TwitchRemove twitchRemove(TwitchNotificationHandler handler, SimpleAsyncTaskExecutor guildSettingsExecutor) {
         return new TwitchRemove(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    YouTubeCommand youTubeAdd(YouTubeNotificationSettings settings, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new YouTubeCommand(settings, guildSettingsExecutor, YouTubeCommand.Action.ADD);
+    }
+
+    @Bean
+    YouTubeCommand youTubeEdit(YouTubeNotificationSettings settings, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new YouTubeCommand(settings, guildSettingsExecutor, YouTubeCommand.Action.EDIT);
+    }
+
+    @Bean
+    YouTubeCommand youTubeDisplay(YouTubeNotificationSettings settings, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new YouTubeCommand(settings, guildSettingsExecutor, YouTubeCommand.Action.DISPLAY);
+    }
+
+    @Bean
+    YouTubeCommand youTubeRemove(YouTubeNotificationSettings settings, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new YouTubeCommand(settings, guildSettingsExecutor, YouTubeCommand.Action.REMOVE);
     }
 
     @Bean

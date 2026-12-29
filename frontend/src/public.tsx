@@ -6,6 +6,7 @@ import { GuildPanel } from "./guilds";
 import { TicketsSettingsPanel } from "./tickets";
 import { TwitchPanel } from "./twitch";
 import { TwitchNotificationsPanel } from "./twitchNotifications";
+import { YouTubeNotificationsPanel } from "./youtubeNotifications";
 import "./dashboard.css";
 
 type Session = { authenticated: boolean; discordAvailable: boolean; recent: boolean; csrfToken: string };
@@ -42,10 +43,11 @@ function PublicDashboard() {
   const [twitchNotificationsBusy, setTwitchNotificationsBusy] = useState(false);
   const [twitchPanelBusy, setTwitchPanelBusy] = useState(false);
   const [error, setError] = useState("");
-  const [active, setActive] = useState<"guild" | "general" | "tickets" | "twitch" | "account">(() => {
+  const [active, setActive] = useState<"guild" | "general" | "tickets" | "twitch" | "youtube" | "account">(() => {
     const params = new URLSearchParams(location.search);
     if (params.get("section") === "twitch" || params.has("twitch")) return "twitch";
     if (params.get("section") === "tickets") return "tickets";
+    if (params.get("section") === "youtube") return "youtube";
     return "guild";
   });
   const [result] = useState(() => new URLSearchParams(location.search).get("oauth"));
@@ -134,6 +136,7 @@ function PublicDashboard() {
     : active === "general" ? "General settings"
     : active === "tickets" ? "Tickets"
     : active === "twitch" ? "Twitch"
+    : active === "youtube" ? "YouTube"
     : active === "account" ? "Your account"
     : "Managed guild";
 
@@ -149,6 +152,8 @@ function PublicDashboard() {
         onClick={() => setActive("tickets")}>Tickets</button>
       <button aria-current={active === "twitch" ? "page" : undefined} disabled={navBusy}
         onClick={() => setActive("twitch")}>Twitch</button>
+      <button aria-current={active === "youtube" ? "page" : undefined} disabled={navBusy}
+        onClick={() => setActive("youtube")}>YouTube</button>
       <button aria-current={active === "account" ? "page" : undefined} disabled={navBusy}
         onClick={() => setActive("account")}>Account</button>
     </> : null}
@@ -188,6 +193,9 @@ function PublicDashboard() {
         onBusyChange={setTwitchNotificationsBusy} />
       <TwitchPanel csrf={session.csrfToken} initialOutcome={twitchOutcome}
         onClearOutcome={clearTwitchOutcome} onBusyChange={setTwitchPanelBusy} />
+    </> : active === "youtube" ? <>
+      <YouTubeNotificationsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
+        onBusyChange={setSectionBusy} />
     </> : <>
       <Panel title="Discord login">
         <p className="muted">{account.discordUsername} ({account.discordId})</p>

@@ -1,7 +1,7 @@
 package com.github.lucasskywalker64.dashboard;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.github.lucasskywalker64.guild.twitch.TwitchNotificationGuildDirectory;
+import com.github.lucasskywalker64.guild.NotificationGuildDirectory;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -15,20 +15,21 @@ import java.util.Comparator;
 import java.util.List;
 
 @Component
-class DiscordTwitchNotificationDirectory implements TwitchNotificationGuildDirectory {
+class DiscordNotificationDirectory implements NotificationGuildDirectory {
 
-    private static final Logger log = LoggerFactory.getLogger(DiscordTwitchNotificationDirectory.class);
+    private static final Logger log = LoggerFactory.getLogger(DiscordNotificationDirectory.class);
     private static final int GUILD_TEXT_TYPE = 0;
     private static final int GUILD_NEWS_TYPE = 5;
+    private static final int PUBLIC_THREAD_TYPE = 11;
 
     private final DiscordGuilds discord;
 
-    DiscordTwitchNotificationDirectory(DiscordGuilds discord) {
+    DiscordNotificationDirectory(DiscordGuilds discord) {
         this.discord = discord;
     }
 
     @Override
-    public LookupResult inspect(String guildId, @Nullable String expectedApplicationId) {
+    public LookupResult inspect(String guildId, @Nullable String expectedApplicationId, boolean includePublicThreads) {
         try {
             String token = verifiedToken(expectedApplicationId);
             if (token == null) {
@@ -46,11 +47,31 @@ class DiscordTwitchNotificationDirectory implements TwitchNotificationGuildDirec
             if (roles == null) {
                 return new LookupResult.Absent();
             }
+            if (includePublicThreads) {
+                var destinations = new ArrayList<>(channels);
+                destinations.addAll(fetchPublicThreads(guildId, token));
+                return new LookupResult.Present(new RemoteGuildView(owner, List.copyOf(destinations), roles, List.of()));
+            }
             var emojis = fetchEmojis(guildId, token);
             return new LookupResult.Present(new RemoteGuildView(owner, channels, roles, emojis));
         } catch (RestClientException _) {
             return new LookupResult.Unavailable();
         }
+    }
+
+    private List<NotificationChannel> fetchPublicThreads(String guildId, String token) {
+        var result = discord.api().get().uri("/guilds/{id}/threads/active", guildId)
+                .header("Authorization", token).retrieve().body(ActiveThreads.class);
+        if (result == null || result.threads() == null) {
+            throw new RestClientException("Invalid Discord active threads response");
+        }
+        return result.threads().stream()
+                .filter(thread -> thread != null && Integer.valueOf(PUBLIC_THREAD_TYPE).equals(thread.type())
+                        && guildId.equals(thread.guildId()) && thread.id() != null && thread.name() != null)
+                .map(thread -> new NotificationChannel(thread.id(), thread.name(), Integer.MAX_VALUE, false))
+                .sorted(Comparator.comparing(NotificationChannel::name, String.CASE_INSENSITIVE_ORDER)
+                        .thenComparing(NotificationChannel::id))
+                .toList();
     }
 
     private @Nullable String verifiedToken(@Nullable String expectedApplicationId) {
@@ -171,6 +192,8 @@ class DiscordTwitchNotificationDirectory implements TwitchNotificationGuildDirec
 
     private record DiscordRole(@Nullable String id, @Nullable String name,
                                @Nullable Integer position, @Nullable Boolean managed) {}
+
+    private record ActiveThreads(@Nullable List<DiscordChannel> threads) {}
 
     private record DiscordEmoji(@Nullable String id, @Nullable String name,
                                 @Nullable Boolean animated, @Nullable Boolean available) {}

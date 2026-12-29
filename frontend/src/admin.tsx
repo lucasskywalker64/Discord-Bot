@@ -8,8 +8,8 @@ import type { Configuration, Session } from "./api";
 import { DashboardShell, Field, Panel } from "./dashboard";
 import type { FieldErrors } from "./dashboard";
 import {
-  DiscordFields, IntegrationStatus, ServerFields, StorageFields, TwitchFields,
-  discordUpdate, serverUpdate, storageUpdate, twitchUpdate,
+  DiscordFields, IntegrationStatus, ServerFields, StorageFields, TwitchFields, YouTubeFields,
+  discordUpdate, serverUpdate, storageUpdate, twitchUpdate, youTubeUpdate,
 } from "./installation";
 import "./dashboard.css";
 
@@ -19,7 +19,7 @@ const steps = [
   { step: "STORAGE", label: "Storage" },
 ] as const;
 const serverGuide = "Use the address people open to reach your public dashboard, such as https://bot.example.com. "
-  + "Required for public Discord sign-in and Twitch. Leave it blank for a bot-only installation.";
+  + "Required for public Discord sign-in, Twitch, and YouTube. Leave it blank for a bot-only installation.";
 const discordGuide = <>Find your token on your application's <strong>Bot</strong> page in the
   {" "}<a href="https://discord.com/developers/applications" target="_blank" rel="noreferrer">Discord Developer Portal</a>
   {" "}and enable <strong>Server Members Intent</strong> and <strong>Message Content Intent</strong> under{" "}
@@ -300,6 +300,12 @@ function Settings({ configuration, save, csrf }: {
           unavailableMessage="Save enabled Twitch settings with the dashboard callback URL before testing." />}
       <SharedChatSection csrf={csrf} revision={configuration.twitch.oauthRevision}
         twitchEnabled={configuration.twitch.enabled} />
+    </Panel>
+    <Panel title="YouTube" description="Add a YouTube Data API v3 key to enable YouTube announcements for guilds.">
+      <SaveForm label="Save YouTube settings" showSaved requireChanges
+        submit={form => save("configuration/youtube", youTubeUpdate(form))}>
+        {errors => <YouTubeFields value={configuration.youtube} errors={errors} />}
+      </SaveForm>
     </Panel>
     <Panel title="Attachment storage" description={storageGuide}>
       <SaveForm label="Save storage settings" showSaved requireChanges

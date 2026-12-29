@@ -24,16 +24,6 @@ public class TwitchNotificationRepository {
         this.subscriptions = subscriptions;
     }
 
-    public boolean lockActiveGuildEnrollment(String guildId, UUID enrollment) {
-        var found = db.query("""
-                SELECT 1 FROM guild_claim c
-                JOIN guild_configuration g ON g.guild_id = c.guild_id
-                WHERE c.guild_id = ? AND c.enrollment = ? AND c.state = 'ACTIVE'
-                FOR UPDATE OF c, g
-                """, (rs, _) -> rs.getInt(1), guildId, enrollment);
-        return !found.isEmpty();
-    }
-
     public List<SourceRecord> findByGuild(String guildId) {
         return db.query("""
                 SELECT s.guild_id, s.twitch_user_id, i.login, s.channel_id, s.message, s.role_id, s.version

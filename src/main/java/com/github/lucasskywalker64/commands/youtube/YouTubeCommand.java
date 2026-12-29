@@ -1,0 +1,121 @@
+package com.github.lucasskywalker64.commands.youtube;
+
+import com.github.lucasskywalker64.commands.CommandContext;
+import com.github.lucasskywalker64.commands.CommandDefinition;
+import com.github.lucasskywalker64.commands.JdaNotificationGuildDirectory;
+import com.github.lucasskywalker64.commands.SubcommandModule;
+import com.github.lucasskywalker64.guild.GuildActor;
+import com.github.lucasskywalker64.guild.GuildOperationOutcome;
+import com.github.lucasskywalker64.youtube.YouTubeNotificationSettings;
+import com.github.lucasskywalker64.youtube.YouTubeNotificationSettings.Access;
+import com.github.lucasskywalker64.youtube.YouTubeNotificationSettings.Fields;
+import com.github.lucasskywalker64.youtube.YouTubeNotificationSettings.View;
+import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.channel.ChannelType;
+import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.interactions.commands.DefaultMemberPermissions;
+import net.dv8tion.jda.api.interactions.commands.OptionType;
+import net.dv8tion.jda.api.interactions.commands.build.OptionData;
+import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
+
+import java.util.EnumSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executor;
+
+public class YouTubeCommand implements SubcommandModule {
+
+    private static final CommandDefinition.Root ROOT = new CommandDefinition.Root(
+            "youtube", "Manage YouTube notifications", DefaultMemberPermissions.DISABLED);
+
+    public enum Action { ADD, EDIT, DISPLAY, REMOVE }
+
+    private final YouTubeNotificationSettings settings;
+    private final Executor executor;
+    private final Action action;
+
+    public YouTubeCommand(YouTubeNotificationSettings settings, Executor executor, Action action) {
+        this.settings = settings;
+        this.executor = executor;
+        this.action = action;
+    }
+
+    @Override
+    public CommandDefinition definition() {
+        var name = new OptionData(OptionType.STRING, "name", "YouTube @handle, legacy username, or channel ID", true)
+                .setMaxLength(100);
+        var subcommand = switch (action) {
+            case ADD -> new SubcommandData("add", "Follow a YouTube channel").addOptions(name);
+            case EDIT -> new SubcommandData("edit", "Edit a YouTube notification").addOptions(name);
+            case DISPLAY -> new SubcommandData("display", "List this guild's YouTube notification sources");
+            case REMOVE -> new SubcommandData("remove", "Stop following a YouTube channel").addOptions(name);
+        };
+        if (action == Action.ADD || action == Action.EDIT) {
+            boolean required = action == Action.ADD;
+            subcommand.addOptions(new OptionData(OptionType.CHANNEL, "channel", "Discord destination", required)
+                            .setChannelTypes(ChannelType.TEXT, ChannelType.NEWS, ChannelType.GUILD_PUBLIC_THREAD),
+                    new OptionData(OptionType.STRING, "message", "Announcement message (use \\n for newlines)", required)
+                            .setMaxLength(YouTubeNotificationSettings.MAX_MESSAGE_LENGTH),
+                    new OptionData(OptionType.ROLE, "role", "Role to ping", required));
+        }
+        return new CommandDefinition(ROOT, null, subcommand);
+    }
+
+    @Override
+    public CompletionStage<?> handle(CommandContext context, SlashCommandInteractionEvent event) {
+        var actor = new GuildActor.Discord(context.actorId(), context.enrollment());
+        var access = new Access(actor, context.guildId(), context.enrollment());
+        var directory = new JdaNotificationGuildDirectory(event.getGuild(), event.getMember());
+        var target = event.getOption("name");
+        String name = target == null ? "" : target.getAsString();
+        var channel = event.getOption("channel");
+        var message = event.getOption("message");
+        var role = event.getOption("role");
+        var fields = new Fields(channel == null ? null : channel.getAsChannel().getId(),
+                message == null ? null : message.getAsString(), role == null ? null : role.getAsRole().getId());
+        return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture.supplyAsync(() -> {
+            var result = switch (action) {
+                case ADD -> settings.add(access, directory, name, fields);
+                case EDIT -> settings.edit(access, directory, name, null, fields);
+                case DISPLAY -> settings.list(access, directory);
+                case REMOVE -> settings.remove(access, directory, name);
+            };
+            return render(result);
+        }, executor).thenCompose(reply -> hook.editOriginal(reply)
+                .setAllowedMentions(EnumSet.noneOf(Message.MentionType.class)).submit()));
+    }
+
+    private String render(GuildOperationOutcome<View> result) {
+        return switch (result) {
+            case GuildOperationOutcome.Success(var view) -> switch (action) {
+                case ADD -> "YouTube source added. Waiting for YouTube to verify the subscription.";
+                case EDIT -> "YouTube announcement settings saved.";
+                case DISPLAY -> list(view);
+                case REMOVE -> "YouTube source removed. Future announcements for that source have stopped.";
+            };
+            case GuildOperationOutcome.ValidationFailed(_, var message) -> message;
+            case GuildOperationOutcome.Unauthenticated(_, var message) -> message;
+            case GuildOperationOutcome.Forbidden(_, _, var message) -> message;
+            case GuildOperationOutcome.Conflict(_, _, var message) -> message;
+            case GuildOperationOutcome.Unavailable(_, _, var message) -> message;
+        };
+    }
+
+    private static String list(View view) {
+        if (view.follows().isEmpty()) return "This guild follows no YouTube channels.";
+        var reply = new StringBuilder("YouTube notification sources\n");
+        for (var source : view.follows()) {
+            String role = view.guildId().equals(source.roleId()) ? "@everyone" : "<@&" + source.roleId() + ">";
+            String line = "- %s (`%s`) → <#%s>, %s · %s%s\n".formatted(source.name(), source.channelId(),
+                    source.destinationId(), role, source.status().toLowerCase(java.util.Locale.ROOT),
+                    source.uncertainDelivery() ? " · delivery uncertain" : "");
+            if (reply.length() + line.length() > 1900) {
+                reply.append("See the dashboard for the full list.");
+                break;
+            }
+            reply.append(line);
+            if (reply.length() + source.message().length() < 1850) reply.append(source.message()).append('\n');
+        }
+        return reply.toString();
+    }
+}

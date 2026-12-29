@@ -3,6 +3,7 @@ package com.github.lucasskywalker64.installation.admin;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.DiscordUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.ProviderCheck;
+import com.github.lucasskywalker64.installation.InstallationConfiguration.SecretUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.Snapshot;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.StorageUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.TwitchUpdate;
@@ -59,6 +60,15 @@ class InstallationSettingsController {
     @PostMapping("/configuration/twitch")
     Snapshot saveTwitch(@RequestBody TwitchUpdate update) {
         return setup.updateTwitch(update);
+    }
+
+    @PostMapping("/configuration/youtube")
+    ResponseEntity<?> saveYouTube(@RequestBody SecretUpdate update) {
+        var result = configuration.updateYouTube(update);
+        if (!result.errors().isEmpty()) {
+            return ResponseEntity.badRequest().body(new ValidationErrors(result.errors(), Map.of()));
+        }
+        return ResponseEntity.ok(result.configuration());
     }
 
     @PostMapping("/configuration/deployment")

@@ -1,5 +1,6 @@
 package com.github.lucasskywalker64.commands.twitch;
 
+import com.github.lucasskywalker64.commands.JdaNotificationGuildDirectory;
 import com.github.lucasskywalker64.commands.CommandContext;
 import com.github.lucasskywalker64.commands.CommandDefinition;
 import com.github.lucasskywalker64.commands.SubcommandModule;
@@ -64,7 +65,7 @@ public class TwitchAdd implements SubcommandModule {
         String roleId = roleOpt == null ? null : sameGuildRoleId(guild.getId(), roleOpt.getAsRole());
 
         var actor = new GuildActor.Discord(context.actorId(), context.enrollment());
-        var directory = new JdaTwitchNotificationGuildDirectory(guild, event.getMember());
+        var directory = new JdaNotificationGuildDirectory(guild, event.getMember());
         var command = new AddCommand(actor, context.guildId(), context.enrollment(), username, channelId, message, roleId);
 
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture

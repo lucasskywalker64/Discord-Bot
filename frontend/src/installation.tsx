@@ -82,6 +82,16 @@ export function TwitchFields({ value, errors }: { value: Configuration["twitch"]
   </>;
 }
 
+export function YouTubeFields({ value, errors }: { value: Configuration["youtube"]; errors: FieldErrors }) {
+  return <>
+    <SecretField name="youtube.apiKey" label="YouTube Data API key" configured={value.apiKeyConfigured}
+      required={false} error={errors["youtube.apiKey"]} />
+    <CallbackField name="youtube.webhookUrl" label="WebSub callback base URL" value={value.webhookUrl}
+      template="<public-origin>/api/webhooks/youtube"
+      hint="Your public reverse proxy must forward GET and POST requests under this path." />
+  </>;
+}
+
 function CallbackField({ name, label = "OAuth callback URL", value, template, hint, error }: {
   name: string;
   label?: string;
@@ -100,7 +110,7 @@ function CallbackField({ name, label = "OAuth callback URL", value, template, hi
 
 export function ServerFields({ value, errors }: { value: Configuration; errors: FieldErrors }) {
   return <Field name="publicUrl" label="Public base URL" type="url" placeholder="https://bot.example.com"
-    defaultValue={value.publicUrl ?? ""} required={value.discord.oauthEnabled || value.twitch.enabled}
+    defaultValue={value.publicUrl ?? ""} required={value.discord.oauthEnabled || value.twitch.enabled || value.youtube.apiKeyConfigured}
     error={errors.publicUrl} />;
 }
 
@@ -223,6 +233,10 @@ export function twitchUpdate(form: FormData) {
     enabled: form.has("twitch.enabled"), clientId: value(form, "twitch.clientId"),
     clientSecret: secret(form, "twitch.clientSecret"),
   };
+}
+
+export function youTubeUpdate(form: FormData) {
+  return secret(form, "youtube.apiKey");
 }
 
 export function serverUpdate(form: FormData) {
