@@ -135,6 +135,12 @@ export function YouTubeNotificationsPanel({ csrf, onManageGuild, onBusyChange }:
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
 
+  function applySettings(loaded: Settings) {
+    setSettings(loaded);
+    setDestinationId(prev => (prev && loaded.channels.some(c => c.id === prev)) ? prev : (loaded.channels[0]?.id ?? ""));
+    setRoleId(prev => (prev && loaded.roles.some(r => r.id === prev)) ? prev : "");
+  }
+
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
 
   useEffect(() => {
@@ -180,9 +186,7 @@ export function YouTubeNotificationsPanel({ csrf, onManageGuild, onBusyChange }:
         }
         const loaded = await response.json() as Settings;
         if (!active) return;
-        setSettings(loaded);
-        setDestinationId(prev => (prev && loaded.channels.some(c => c.id === prev)) ? prev : (loaded.channels[0]?.id ?? ""));
-        setRoleId(prev => (prev && loaded.roles.some(r => r.id === prev)) ? prev : "");
+        applySettings(loaded);
         setGuildState("active");
       } catch {
         if (!active) return;
@@ -253,7 +257,7 @@ export function YouTubeNotificationsPanel({ csrf, onManageGuild, onBusyChange }:
       const updated = await response.json() as Settings;
       const previousIds = new Set(settings.follows.map(follow => follow.channelId));
       const added = updated.follows.find(follow => !previousIds.has(follow.channelId));
-      setSettings(updated);
+      applySettings(updated);
       setSourceInput("");
       setMessage("");
       setRoleId("");
@@ -310,7 +314,7 @@ export function YouTubeNotificationsPanel({ csrf, onManageGuild, onBusyChange }:
         return;
       }
       const updated = await response.json() as Settings;
-      setSettings(updated);
+      applySettings(updated);
       setEditingId(null);
       setNotice(`Updated notifications for ${source.name}.`);
     }, "Could not update followed YouTube channel. Try again.");
@@ -333,7 +337,7 @@ export function YouTubeNotificationsPanel({ csrf, onManageGuild, onBusyChange }:
         return;
       }
       const updated = await response.json() as Settings;
-      setSettings(updated);
+      applySettings(updated);
       setConfirmRemoveId(null);
       if (editingId === source.channelId) setEditingId(null);
       setNotice(`Removed ${source.name} from followed channels.`);

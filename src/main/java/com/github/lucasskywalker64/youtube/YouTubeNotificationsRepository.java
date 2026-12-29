@@ -73,10 +73,12 @@ public class YouTubeNotificationsRepository {
         var matches = db.query("""
                 SELECT * FROM youtube_notification_source
                 WHERE guild_id = ? AND enrollment = ?
-                  AND (youtube_channel_id = ? OR lower(source_name) = lower(?))
-                ORDER BY (youtube_channel_id = ?) DESC LIMIT 2
-                """, SOURCE, guildId, enrollment, target, target, target);
-        if (matches.size() == 1 || !matches.isEmpty() && matches.getFirst().channelId().equals(target)) {
+                  AND (youtube_channel_id = ? OR lower(source_name) = lower(?)
+                       OR (ltrim(?, '@') <> '' AND lower(ltrim(source_name, '@')) = lower(ltrim(?, '@'))))
+                ORDER BY (youtube_channel_id = ?) DESC, (lower(source_name) = lower(?)) DESC LIMIT 2
+                """, SOURCE, guildId, enrollment, target, target, target, target, target, target);
+        if (matches.size() == 1 || (!matches.isEmpty() && (matches.getFirst().channelId().equals(target)
+                || matches.getFirst().name().equalsIgnoreCase(target)))) {
             return Optional.of(matches.getFirst());
         }
         return Optional.empty();

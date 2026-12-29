@@ -304,7 +304,7 @@ class YouTubeAnnouncementsHttpTest {
 
                     assertEquals(200, a.json("DELETE", A + "/" + TWO + "?enrollment=" + enrollmentA, null).statusCode());
                     assertEquals(404, a.feed(aTwo, TWO, "upload00002", aTwo.secret()).statusCode());
-                    var clearRole = a.json("PUT", A + "/" + ONE, Map.of("version", 1,
+                    var clearRole = a.json("PUT", A + "/one", Map.of("version", 1,
                             "enrollment", enrollmentA, "clearRole", true));
                     assertEquals(200, clearRole.statusCode(), clearRole::body);
                     assertTrue(find(clearRole, ONE).path("roleId").isNull());
