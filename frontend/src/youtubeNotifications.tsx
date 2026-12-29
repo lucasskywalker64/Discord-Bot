@@ -13,7 +13,7 @@ type Source = {
   message: string;
   roleId: string | null;
   version: number;
-  status: "ACTIVE" | "PENDING" | "FAILED" | "EXPIRED";
+  status: "ACTIVE" | "PENDING" | "FAILED" | "DISABLED";
   problem: string | null;
   uncertainDelivery: boolean;
 };
@@ -92,11 +92,11 @@ function syncBadge(status: Source["status"]): { label: string; className: string
     case "ACTIVE":
       return { label: "Active", className: "connected" };
     case "PENDING":
-      return { label: "Syncing", className: "configured" };
+      return { label: "Setting up", className: "configured" };
     case "FAILED":
-      return { label: "Sync failed", className: "unavailable" };
-    case "EXPIRED":
-      return { label: "Expired", className: "unavailable" };
+      return { label: "Paused", className: "unavailable" };
+    case "DISABLED":
+      return { label: "YouTube disabled", className: "disabled" };
   }
 }
 
@@ -340,7 +340,7 @@ export function YouTubeNotificationsPanel({ csrf, onManageGuild, onBusyChange }:
       applySettings(updated);
       setConfirmRemoveId(null);
       if (editingId === source.channelId) setEditingId(null);
-      setNotice(`Removed ${source.name} from followed channels.`);
+      setNotice(`Removed ${source.name}. Announcements for this channel have stopped.`);
     }, "Could not remove followed YouTube channel. Try again.");
   }
 

@@ -130,6 +130,19 @@ class YouTubeProvider {
         }
     }
 
+    boolean unsubscribe(YouTubeNotificationsRepository.Cleanup cleanup) {
+        var form = new LinkedMultiValueMap<String, String>();
+        form.add("hub.mode", "unsubscribe");
+        form.add("hub.topic", cleanup.topic());
+        form.add("hub.callback", cleanup.callbackUrl());
+        try {
+            return rest.post().uri(hub).contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                    .body(form).retrieve().toBodilessEntity().getStatusCode().is2xxSuccessful();
+        } catch (RestClientException _) {
+            return false;
+        }
+    }
+
     private static @Nullable Instant instant(JsonNode node) {
         if (!node.isString()) return null;
         try {

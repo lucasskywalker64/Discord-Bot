@@ -7,6 +7,7 @@ import com.github.lucasskywalker64.discord.DiscordListener;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.ticket.TicketRepository;
 import com.github.lucasskywalker64.guild.twitch.TwitchNotificationRepository;
+import com.github.lucasskywalker64.youtube.YouTubeNotificationsRepository;
 import jakarta.annotation.PreDestroy;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -39,13 +40,15 @@ class GuildEnrollments {
     private final ConfiguredGuilds routing;
     private final TicketRepository tickets;
     private final TwitchNotificationRepository twitchNotifications;
+    private final YouTubeNotificationsRepository youtubeNotifications;
     private final Clock clock;
     private final ExecutorService membershipAudit = Executors.newSingleThreadExecutor(
             Thread.ofVirtual().name("guild-membership-audit").factory());
 
     GuildEnrollments(DashboardAccounts accounts, JdbcTemplate db, TransactionTemplate tx,
                      DiscordGuilds discord, ConfiguredGuilds routing, DiscordLifecycle gateway,
-                     TicketRepository tickets, TwitchNotificationRepository twitchNotifications, Clock clock) {
+                     TicketRepository tickets, TwitchNotificationRepository twitchNotifications,
+                     YouTubeNotificationsRepository youtubeNotifications, Clock clock) {
         this.gateway = gateway;
         this.accounts = accounts;
         this.db = db;
@@ -54,6 +57,7 @@ class GuildEnrollments {
         this.routing = routing;
         this.tickets = tickets;
         this.twitchNotifications = twitchNotifications;
+        this.youtubeNotifications = youtubeNotifications;
         this.clock = clock;
     }
 
@@ -216,6 +220,7 @@ class GuildEnrollments {
     void leave(UUID account, Claim current, @Nullable String destination, String action) {
         db.update("UPDATE guild_claim SET state='LEAVING' WHERE enrollment=?", current.enrollment());
         twitchNotifications.detachGuild(current.id(), clock.instant());
+        youtubeNotifications.detachGuild(current.id(), clock.instant());
         db.update("DELETE FROM guild_configuration WHERE guild_id=?", current.id());
         tickets.detachGuildTickets(current.id());
         db.update("DELETE FROM guild_preparation WHERE account_id=?", account);

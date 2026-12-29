@@ -1,6 +1,7 @@
 package com.github.lucasskywalker64.installation;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import org.jspecify.annotations.Nullable;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -87,11 +88,13 @@ public class InstallationConfigurationService {
                     ? "Clear the YouTube API key and disable any active Discord sign-in or Twitch settings first."
                     : "Disable Discord sign-in and Twitch before clearing the public base URL.");
         } else if (!Objects.equals(saved.publicUrl, origin)) {
+            String previous = saved.publicUrl;
             saved.publicUrl = origin;
             saved.discordOauthRevision++;
             saved.discordOauthVerifiedAt = null;
             saved.twitchOauthRevision++;
             saved.twitchOauthVerifiedAt = null;
+            events.publishEvent(new PublicUrlChanged(previous, origin));
             events.publishEvent(new Changed(saved.discordBotRevision));
         }
         return new UpdateResult(snapshot(saved), errors);
@@ -102,8 +105,12 @@ public class InstallationConfigurationService {
         var errors = new LinkedHashMap<String, String>();
         String key = validateYouTube(saved, update, errors).value();
         if (errors.isEmpty()) {
+            boolean changed = !Objects.equals(saved.youtubeApiKey, key);
             saved.youtubeApiKey = key;
             saved.youtubeVerifiedAt = present(key) ? verifiedAt : null;
+            if (changed) {
+                events.publishEvent(new YouTubeChanged(present(key)));
+            }
         }
         return new UpdateResult(snapshot(saved), errors);
     }
@@ -465,5 +472,11 @@ public class InstallationConfigurationService {
     }
 
     public record Changed(long discordBotRevision) {
+    }
+
+    public record PublicUrlChanged(@Nullable String previousOrigin, @Nullable String newOrigin) {
+    }
+
+    public record YouTubeChanged(boolean configured) {
     }
 }

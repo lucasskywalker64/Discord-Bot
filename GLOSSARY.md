@@ -127,3 +127,6 @@ _Avoid_: Provider revocation.
 
 **YouTube notification source**:
 A YouTube channel a **Guild** follows for upload and live stream announcements. A **Guild** can follow multiple sources with independent announcement settings.
+
+**Initial upload cutoff**:
+The timestamp recorded when a **YouTube notification source** is first verified. Ordinary uploads published earlier are ignored, and later renewals or public-URL changes do not move it.

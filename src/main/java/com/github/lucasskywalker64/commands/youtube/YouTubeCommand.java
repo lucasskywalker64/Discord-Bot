@@ -107,7 +107,7 @@ public class YouTubeCommand implements SubcommandModule {
     private String render(GuildOperationOutcome<View> result) {
         return switch (result) {
             case GuildOperationOutcome.Success(var view) -> switch (action) {
-                case ADD -> "YouTube source added. Waiting for YouTube to verify the subscription.";
+                case ADD -> "YouTube source added. Announcements will start once setup finishes.";
                 case EDIT -> "YouTube announcement settings saved.";
                 case DISPLAY -> list(view);
                 case REMOVE -> "YouTube source removed. Future announcements for that source have stopped.";
@@ -126,8 +126,14 @@ public class YouTubeCommand implements SubcommandModule {
         for (var source : view.follows()) {
             String role = source.roleId() == null ? "no role ping"
                     : view.guildId().equals(source.roleId()) ? "@everyone" : "<@&" + source.roleId() + ">";
+            String statusLabel = switch (source.status()) {
+                case "ACTIVE" -> "active";
+                case "PENDING" -> "setting up";
+                case "DISABLED" -> "youtube disabled";
+                default -> "paused";
+            };
             String line = "- %s (`%s`) → <#%s>, %s · %s%s\n".formatted(source.name(), source.channelId(),
-                    source.destinationId(), role, source.status().toLowerCase(java.util.Locale.ROOT),
+                    source.destinationId(), role, statusLabel,
                     source.uncertainDelivery() ? " · delivery uncertain" : "");
             if (reply.length() + line.length() > 1900) {
                 reply.append("See the dashboard for the full list.");

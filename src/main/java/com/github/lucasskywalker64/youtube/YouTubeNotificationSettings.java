@@ -23,9 +23,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import java.security.SecureRandom;
 import java.time.Clock;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -38,7 +36,6 @@ public class YouTubeNotificationSettings {
 
     public static final int MAX_MESSAGE_LENGTH = 1900;
     private static final Pattern DISCORD_ID = Pattern.compile("[0-9]{1,20}");
-    private static final SecureRandom RANDOM = new SecureRandom();
 
     private final GuildConfigurationRepository configurations;
     private final ConfiguredGuilds routing;
@@ -102,12 +99,12 @@ public class YouTubeNotificationSettings {
             var channel = provider.findChannel(input, setup.apiKey()).orElse(null);
             if (channel == null) return new ValidationFailed<>("unknown_youtube_channel", "YouTube could not find that channel.");
             var id = UUID.randomUUID();
-            var secret = new byte[32];
-            RANDOM.nextBytes(secret);
+            var callbackId = UUID.randomUUID();
+            String secret = YouTubeSubscriptions.newSecret();
             return locked(access, authorized, () -> {
-                var source = new YouTubeNotificationsRepository.NewSource(id, access.guildId(), authorized.enrollment(),
-                        channel.id(), channel.name(), normalized.destinationId(), normalized.message(), normalized.roleId(),
-                        setup.webhookUrl() + "/" + id, HexFormat.of().formatHex(secret));
+                var source = new YouTubeNotificationsRepository.NewSource(id, callbackId, access.guildId(),
+                        authorized.enrollment(), channel.id(), channel.name(), normalized.destinationId(),
+                        normalized.message(), normalized.roleId(), setup.webhookUrl() + "/" + callbackId, secret);
                 return repository.add(source, clock.instant()) ? view(authorized, guild)
                         : new Conflict<>(Conflict.Reason.ALREADY_CONFIGURED, "already_followed", "This guild already follows that YouTube channel.");
             });
@@ -146,7 +143,7 @@ public class YouTubeNotificationSettings {
         return operate(access, directory, (authorized, guild) -> locked(access, authorized, () -> {
             var source = repository.findTarget(access.guildId(), authorized.enrollment(), target.strip()).orElse(null);
             if (source == null) return unknownSource();
-            repository.remove(source.id());
+            repository.remove(source.id(), clock.instant());
             return view(authorized, guild);
         }));
     }
@@ -220,10 +217,23 @@ public class YouTubeNotificationSettings {
         boolean ready = installation.youTubeSettings().ready();
         var uncertain = repository.uncertainSources(authorized.enrollment());
         var follows = repository.list(authorized.guildId(), authorized.enrollment()).stream().map(source -> {
-            String status = source.verified(now) ? "ACTIVE" : source.verifiedAt() != null ? "EXPIRED"
-                    : source.subscriptionError() == null ? "PENDING" : "FAILED";
+            String status;
+            @Nullable String problem;
+            if (!ready) {
+                status = "DISABLED";
+                problem = null;
+            } else if (source.verified(now)) {
+                status = "ACTIVE";
+                problem = null;
+            } else if (source.subscriptionError() != null || source.expired(now)) {
+                status = "FAILED";
+                problem = "YouTube announcements are paused right now because YouTube could not be reached. The bot will keep trying.";
+            } else {
+                status = "PENDING";
+                problem = null;
+            }
             return new Follow(source.channelId(), source.name(), source.destinationId(), source.message(), source.roleId(),
-                    source.version(), status, source.subscriptionError(), uncertain.contains(source.id()));
+                    source.version(), status, problem, uncertain.contains(source.id()));
         }).toList();
         return new Success<>(new View(authorized.guildId(), authorized.enrollment(), ready, follows,
                 guild.channels(), guild.roles(), guild.emojis()));
