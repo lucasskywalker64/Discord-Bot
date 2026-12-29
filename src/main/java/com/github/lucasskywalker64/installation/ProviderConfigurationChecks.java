@@ -45,14 +45,16 @@ class ProviderConfigurationChecks {
     private final JsonMapper json = new JsonMapper();
     private final String discordApi;
     private final String twitchApi;
+    private final String youtubeApi;
 
     ProviderConfigurationChecks() {
-        this("https://discord.com/api/v10", "https://id.twitch.tv");
+        this("https://discord.com/api/v10", "https://id.twitch.tv", "https://www.googleapis.com/youtube/v3");
     }
 
-    ProviderConfigurationChecks(String discordApi, String twitchApi) {
+    ProviderConfigurationChecks(String discordApi, String twitchApi, String youtubeApi) {
         this.discordApi = discordApi;
         this.twitchApi = twitchApi;
+        this.youtubeApi = youtubeApi;
     }
 
     Verification verify(Inputs inputs) {
@@ -66,6 +68,14 @@ class ProviderConfigurationChecks {
         }
         if (inputs.twitch() != null) {
             checks.put("twitch.clientSecret", twitch(inputs.twitch()));
+        }
+        if (inputs.youtubeApiKey() != null) {
+            var result = youtube(inputs.youtubeApiKey().value());
+            checks.put("youtube.apiKey", result);
+            if (result == FAILED) {
+                errors.put("youtube.apiKey",
+                        "YouTube rejected this API key. Check the key and make sure YouTube Data API v3 is enabled.");
+            }
         }
         if (inputs.storage() != null) {
             var result = storage(inputs.storage());
@@ -104,6 +114,16 @@ class ProviderConfigurationChecks {
                 .add("client_id", credentials.clientId()).add("client_secret", credentials.secret().value()).build();
         return request(new Request.Builder().url(twitchApi + "/oauth2/token").post(form).build(),
                 ProviderConfigurationChecks::containsToken);
+    }
+
+    private ProviderCheck youtube(String apiKey) {
+        if (!apiKey.matches("[A-Za-z0-9_-]{1,256}")) {
+            return FAILED;
+        }
+        return request(new Request.Builder()
+                        .url(youtubeApi + "/channels?part=id&id=UC_x5XG1OV2P6uZZ5FSM9Ttw")
+                        .header("X-Goog-Api-Key", apiKey).build(),
+                response -> "youtube#channelListResponse".equals(response.path("kind").asString("")));
     }
 
     private ProviderCheck request(Request request, Predicate<JsonNode> accepted) {
@@ -224,7 +244,7 @@ class ProviderConfigurationChecks {
         return status == 408 || status == 429 || status >= 500 ? UNAVAILABLE : FAILED;
     }
 
-    record Inputs(SecretUpdate botToken, OAuth discordOAuth, OAuth twitch, Storage storage) {
+    record Inputs(SecretUpdate botToken, OAuth discordOAuth, OAuth twitch, SecretUpdate youtubeApiKey, Storage storage) {
     }
 
     record OAuth(String clientId, SecretUpdate secret) {

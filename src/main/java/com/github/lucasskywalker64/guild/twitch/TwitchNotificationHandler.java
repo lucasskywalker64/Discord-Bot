@@ -112,7 +112,7 @@ public class TwitchNotificationHandler {
                     "invalid_twitch_username",
                     "Enter a valid Twitch username (1 to 25 letters, digits, or underscores).");
         }
-        String normalizedMessage = normalizeRequiredMessage(command.message());
+        String normalizedMessage = normalizeOptionalMessage(command.message());
         if (normalizedMessage == null) {
             return new GuildOperationOutcome.ValidationFailed<>(
                     "invalid_message",
@@ -210,7 +210,7 @@ public class TwitchNotificationHandler {
         }
         String normalizedMessage = null;
         if (command.message() != null) {
-            normalizedMessage = normalizeRequiredMessage(command.message());
+            normalizedMessage = normalizeOptionalMessage(command.message());
             if (normalizedMessage == null) {
                 return new GuildOperationOutcome.ValidationFailed<>(
                         "invalid_message",
@@ -515,13 +515,16 @@ public class TwitchNotificationHandler {
         return trimmed.toLowerCase(java.util.Locale.ROOT);
     }
 
-    private static @Nullable String normalizeRequiredMessage(String raw) {
+    private static @Nullable String normalizeOptionalMessage(@Nullable String raw) {
+        if (raw == null) {
+            return "";
+        }
         String normalized = raw
                 .replace("\r\n", "\n")
                 .replace("\\r\\n", "\n")
                 .replace("\\n", "\n")
                 .trim();
-        if (normalized.isEmpty() || normalized.length() > TwitchNotificationConstants.MAX_MESSAGE_LENGTH) {
+        if (normalized.length() > TwitchNotificationConstants.MAX_MESSAGE_LENGTH) {
             return null;
         }
         return normalized;

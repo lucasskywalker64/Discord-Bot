@@ -29,6 +29,10 @@ const discordGuide = <>Find your token on your application's <strong>Bot</strong
 const twitchGuide = <>Open your application in the <a href="https://dev.twitch.tv/console/apps"
   target="_blank" rel="noreferrer">Twitch Developer Console</a>. Add the exact callback URL below under
   {" "}<strong>OAuth Redirect URLs</strong>, then enter its client ID and secret here.</>;
+const youtubeGuide = <>Enable the <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com"
+  target="_blank" rel="noreferrer">YouTube Data API v3</a> in Google Cloud, then create or manage an API key under{" "}
+  <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer">APIs &amp; Services &rarr; Credentials</a>.
+  Enter that key here to enable YouTube announcements for guilds.</>;
 const storageGuide = "Enter the endpoint and credentials from your S3-compatible provider. "
   + "Leave the region blank to use auto. "
   + "Saving enabled storage uploads, reads and deletes a temporary test object. You can enable storage later.";
@@ -166,13 +170,16 @@ function Wizard({ configuration, save }: {
     <div hidden={currentStep !== "PROVIDERS"}>
       <SaveForm label="Save and continue"
         submit={form => saveAndContinue("setup/providers",
-          { discord: discordUpdate(form, true), twitch: twitchUpdate(form) }, "STORAGE")}>
+          { discord: discordUpdate(form, true), twitch: twitchUpdate(form), youtube: youTubeUpdate(form) }, "STORAGE")}>
         {errors => <>
           <Panel title="Discord" description={discordGuide}>
             <DiscordFields value={configuration.discord} errors={errors} setup />
           </Panel>
           <Panel title="Twitch (optional)" description={twitchGuide}>
             <TwitchFields value={configuration.twitch} errors={errors} />
+          </Panel>
+          <Panel title="YouTube (optional)" description={youtubeGuide}>
+            <YouTubeFields value={configuration.youtube} errors={errors} />
           </Panel>
         </>}
       </SaveForm>
@@ -301,7 +308,7 @@ function Settings({ configuration, save, csrf }: {
       <SharedChatSection csrf={csrf} revision={configuration.twitch.oauthRevision}
         twitchEnabled={configuration.twitch.enabled} />
     </Panel>
-    <Panel title="YouTube" description="Add a YouTube Data API v3 key to enable YouTube announcements for guilds.">
+    <Panel title="YouTube" description={youtubeGuide}>
       <SaveForm label="Save YouTube settings" showSaved requireChanges
         submit={form => save("configuration/youtube", youTubeUpdate(form))}>
         {errors => <YouTubeFields value={configuration.youtube} errors={errors} />}

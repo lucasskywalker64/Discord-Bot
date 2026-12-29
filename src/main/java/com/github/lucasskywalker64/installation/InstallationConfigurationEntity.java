@@ -45,6 +45,7 @@ class InstallationConfigurationEntity {
     Instant twitchOauthVerifiedAt;
     @Column(columnDefinition = "text")
     String youtubeApiKey;
+    Instant youtubeVerifiedAt;
     boolean storageEnabled;
     @Column(columnDefinition = "text")
     String storageEndpoint;

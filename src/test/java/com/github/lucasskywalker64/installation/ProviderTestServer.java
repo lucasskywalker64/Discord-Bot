@@ -26,6 +26,7 @@ public final class ProviderTestServer implements AutoCloseable {
     private final HttpServer server;
     private final Map<String, Integer> statuses = new ConcurrentHashMap<>();
     private final Map<String, Received> requests = new ConcurrentHashMap<>();
+    public volatile String lastYouTubeApiKey;
     public volatile String discovery = """
             [{"id":"111","name":"First","owner":true},{"id":"222","name":"Other","owner":false}]
             """;
@@ -164,6 +165,10 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/twitch/helix/games", this::twitchHelixGames);
         server.createContext("/twitch/helix/videos", this::twitchHelixVideos);
         server.createContext("/twitch/helix/eventsub/subscriptions", this::twitchHelixEventSub);
+        server.createContext("/youtube/channels", request -> {
+            lastYouTubeApiKey = request.getRequestHeaders().getFirst("X-Goog-Api-Key");
+            respond(request, "{\"kind\":\"youtube#channelListResponse\",\"pageInfo\":{\"totalResults\":1,\"resultsPerPage\":5}}");
+        });
         registerStorageBucket("attachments");
         server.start();
     }
@@ -192,7 +197,7 @@ public final class ProviderTestServer implements AutoCloseable {
     }
 
     ProviderConfigurationChecks checks() {
-        return new ProviderConfigurationChecks(endpoint() + "/discord", endpoint() + "/twitch");
+        return new ProviderConfigurationChecks(endpoint() + "/discord", endpoint() + "/twitch", endpoint() + "/youtube");
     }
 
     public String endpoint() {

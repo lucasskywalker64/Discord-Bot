@@ -857,12 +857,15 @@ class LocalAdminHttpTest {
             var initial = JSON.readTree(admin.get("configuration").body());
             assertEquals("SERVER", initial.path("setupStep").asString());
             assertTrue(initial.path("discord").path("callbackUrl").isNull());
-            var providers = Map.of("discord", discordOAuth("test-discord-secret"), "twitch", Map.of("enabled", true,
-                    "clientId", "twitch-client", "clientSecret", Map.of("action", "REPLACE", "value", "test-twitch-secret")));
+            var providers = Map.of("discord", discordOAuth("test-discord-secret"),
+                    "twitch", Map.of("enabled", true, "clientId", "twitch-client",
+                            "clientSecret", Map.of("action", "REPLACE", "value", "test-twitch-secret")),
+                    "youtube", Map.of("action", "REPLACE", "value", "test-youtube-key"));
             var missingUrl = admin.post("setup/providers", providers);
             assertEquals(400, missingUrl.statusCode(), missingUrl::body);
             assertTrue(JSON.readTree(missingUrl.body()).path("errors").has("discord.callbackUrl"));
             assertTrue(JSON.readTree(missingUrl.body()).path("errors").has("twitch.callbackUrl"));
+            assertTrue(JSON.readTree(missingUrl.body()).path("errors").has("youtube.apiKey"));
 
             for (String invalid : List.of("https://bot.example/dashboard/", "https://bot.example?extra=true",
                     "https://bot.example#fragment", "http://bot.example", "https://user@bot.example",
@@ -884,7 +887,19 @@ class LocalAdminHttpTest {
 
             var saved = admin.post("setup/providers", providers);
             assertEquals(200, saved.statusCode(), saved::body);
+            var savedJson = JSON.readTree(saved.body());
+            assertTrue(savedJson.path("youtube").path("apiKeyConfigured").asBoolean());
+            assertEquals("CONFIGURED", savedJson.path("youtube").path("status").path("state").asString());
+            assertFalse(savedJson.path("youtube").path("verifiedAt").isNull());
+            assertEquals("SUCCEEDED", savedJson.path("providerChecks").path("youtube.apiKey").asString());
+            assertFalse(saved.body().contains("test-youtube-key"));
             assertEquals(200, admin.post("setup/storage", storageDisabled()).statusCode());
+            this.providers.status("/youtube/channels", 400);
+            var rejectedYouTube = admin.post("configuration/youtube", Map.of("action", "REPLACE", "value", "bad-youtube-key"));
+            assertEquals(422, rejectedYouTube.statusCode(), rejectedYouTube::body);
+            assertTrue(JSON.readTree(rejectedYouTube.body()).path("errors").has("youtube.apiKey"));
+            this.providers.status("/youtube/channels", 200);
+            assertTrue(JSON.readTree(admin.get("configuration").body()).path("youtube").path("apiKeyConfigured").asBoolean());
             assertEquals(400, admin.post("configuration/deployment", Map.of("publicUrl", "")).statusCode());
             var updated = admin.post("configuration/deployment", Map.of("publicUrl", uri(dashboard.port, "").toString()));
             assertEquals(200, updated.statusCode(), updated::body);

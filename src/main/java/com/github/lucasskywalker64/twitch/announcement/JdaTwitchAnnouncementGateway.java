@@ -58,9 +58,10 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
             String content = buildLiveContent(guildId, payload.roleId(), payload.messageText());
             MessageEmbed embed = buildLiveEmbed(guild.getJDA().getSelfUser().getName(), payload);
 
-            var action = channel.sendMessage(content)
-                    .addEmbeds(embed)
-                    .setComponents(ActionRow.of(Button.link(watchUrl, "Watch Stream")));
+            var action = content.isEmpty()
+                    ? channel.sendMessageEmbeds(embed)
+                    : channel.sendMessage(content).addEmbeds(embed);
+            action.setComponents(ActionRow.of(Button.link(watchUrl, "Watch Stream")));
             if (payload.roleId() == null) {
                 action.setAllowedMentions(EnumSet.noneOf(Message.MentionType.class));
             } else if (guildId.equals(payload.roleId())) {
@@ -216,7 +217,7 @@ public class JdaTwitchAnnouncementGateway implements TwitchAnnouncementDiscordGa
             return formatted;
         }
         String mention = guildId.equals(roleId) ? "@everyone" : "<@&" + roleId + ">";
-        return mention + " " + formatted;
+        return formatted.isEmpty() ? mention : mention + " " + formatted;
     }
 
     static boolean matchesFingerprint(Message message, String watchStreamUrl, String expectedTitle) {

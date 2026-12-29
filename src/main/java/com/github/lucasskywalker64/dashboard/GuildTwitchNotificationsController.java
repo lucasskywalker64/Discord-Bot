@@ -53,10 +53,10 @@ class GuildTwitchNotificationsController {
                           @PathVariable String guildId,
                           @RequestBody AddRequest request) {
         if (request == null || request.enrollment() == null
-                || request.username() == null || request.channelId() == null || request.message() == null) {
+                || request.username() == null || request.channelId() == null) {
             return ResponseEntity.badRequest()
                     .body(new ErrorBody("invalid_request",
-                            "Enrollment, Twitch username, destination channel, and message are required."));
+                            "Enrollment, Twitch username, and destination channel are required."));
         }
         return respond(handler.add(new AddCommand(
                 actor(principal),
@@ -64,7 +64,7 @@ class GuildTwitchNotificationsController {
                 request.enrollment(),
                 request.username(),
                 request.channelId(),
-                request.message(),
+                request.message() == null ? "" : request.message(),
                 request.roleId()), directory));
     }
 
@@ -74,10 +74,10 @@ class GuildTwitchNotificationsController {
                            @PathVariable String twitchUserId,
                            @RequestBody EditRequest request) {
         if (request == null || request.enrollment() == null || request.version() == null
-                || request.channelId() == null || request.message() == null) {
+                || request.channelId() == null) {
             return ResponseEntity.badRequest()
                     .body(new ErrorBody("invalid_request",
-                            "Enrollment, version, destination channel, and message are required."));
+                            "Enrollment, version, and destination channel are required."));
         }
         return respond(handler.edit(new EditCommand(
                 actor(principal),
@@ -86,7 +86,7 @@ class GuildTwitchNotificationsController {
                 twitchUserId,
                 request.version(),
                 request.channelId(),
-                request.message(),
+                request.message() == null ? "" : request.message(),
                 true,
                 request.roleId()), directory));
     }

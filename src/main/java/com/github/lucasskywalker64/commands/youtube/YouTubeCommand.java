@@ -54,9 +54,16 @@ public class YouTubeCommand implements SubcommandModule {
             boolean required = action == Action.ADD;
             subcommand.addOptions(new OptionData(OptionType.CHANNEL, "channel", "Discord destination", required)
                             .setChannelTypes(ChannelType.TEXT, ChannelType.NEWS, ChannelType.GUILD_PUBLIC_THREAD),
-                    new OptionData(OptionType.STRING, "message", "Announcement message (use \\n for newlines)", required)
+                    new OptionData(OptionType.STRING, "message", "Optional announcement message (use \\n for newlines)", false)
                             .setMaxLength(YouTubeNotificationSettings.MAX_MESSAGE_LENGTH),
-                    new OptionData(OptionType.ROLE, "role", "Role to ping", required));
+                    new OptionData(OptionType.ROLE, "role", "Optional role to ping", false));
+            if (action == Action.EDIT) {
+                subcommand.addOptions(
+                        new OptionData(OptionType.BOOLEAN, "clear-message",
+                                "Remove the custom announcement message", false),
+                        new OptionData(OptionType.BOOLEAN, "clear-role",
+                                "Remove the configured ping role", false));
+            }
         }
         return new CommandDefinition(ROOT, null, subcommand);
     }
@@ -70,9 +77,21 @@ public class YouTubeCommand implements SubcommandModule {
         String name = target == null ? "" : target.getAsString();
         var channel = event.getOption("channel");
         var message = event.getOption("message");
+        var clearMessageOption = event.getOption("clear-message");
         var role = event.getOption("role");
+        var clearRoleOption = event.getOption("clear-role");
+        boolean clearMessage = clearMessageOption != null && clearMessageOption.getAsBoolean();
+        boolean clearRole = clearRoleOption != null && clearRoleOption.getAsBoolean();
+        if (action == Action.EDIT && message != null && clearMessage) {
+            return event.reply("Specify either message or clear-message, not both.").setEphemeral(true).submit();
+        }
+        if (action == Action.EDIT && role != null && clearRole) {
+            return event.reply("Specify either role or clear-role, not both.").setEphemeral(true).submit();
+        }
+        String messageText = clearMessage ? "" : message == null ? (action == Action.ADD ? "" : null) : message.getAsString();
+        boolean roleSpecified = role != null || clearRole;
         var fields = new Fields(channel == null ? null : channel.getAsChannel().getId(),
-                message == null ? null : message.getAsString(), role == null ? null : role.getAsRole().getId());
+                messageText, role == null ? null : role.getAsRole().getId(), roleSpecified);
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture.supplyAsync(() -> {
             var result = switch (action) {
                 case ADD -> settings.add(access, directory, name, fields);
@@ -105,7 +124,8 @@ public class YouTubeCommand implements SubcommandModule {
         if (view.follows().isEmpty()) return "This guild follows no YouTube channels.";
         var reply = new StringBuilder("YouTube notification sources\n");
         for (var source : view.follows()) {
-            String role = view.guildId().equals(source.roleId()) ? "@everyone" : "<@&" + source.roleId() + ">";
+            String role = source.roleId() == null ? "no role ping"
+                    : view.guildId().equals(source.roleId()) ? "@everyone" : "<@&" + source.roleId() + ">";
             String line = "- %s (`%s`) → <#%s>, %s · %s%s\n".formatted(source.name(), source.channelId(),
                     source.destinationId(), role, source.status().toLowerCase(java.util.Locale.ROOT),
                     source.uncertainDelivery() ? " · delivery uncertain" : "");
@@ -114,7 +134,9 @@ public class YouTubeCommand implements SubcommandModule {
                 break;
             }
             reply.append(line);
-            if (reply.length() + source.message().length() < 1850) reply.append(source.message()).append('\n');
+            if (!source.message().isEmpty() && reply.length() + source.message().length() < 1850) {
+                reply.append(source.message()).append('\n');
+            }
         }
         return reply.toString();
     }

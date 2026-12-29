@@ -203,14 +203,14 @@ class InstallationConfigurationTest {
                 Verification verify(Inputs inputs) {
                     faster.saveProviders(
                             new DiscordUpdate(true, SecretUpdate.replace("faster-token"), false, "", SecretUpdate.keep()),
-                            new TwitchUpdate(false, "", SecretUpdate.keep()));
+                            new TwitchUpdate(false, "", SecretUpdate.keep()), null);
                     return new Verification(Map.of("discord.botToken", ProviderCheck.SUCCEEDED), Map.of());
                 }
             }, transactions);
 
             assertThrows(InstallationSetup.ChangedDuringVerification.class, () -> slower.saveProviders(
                     new DiscordUpdate(true, SecretUpdate.replace("slower-token"), false, "", SecretUpdate.keep()),
-                    new TwitchUpdate(false, "", SecretUpdate.keep())));
+                    new TwitchUpdate(false, "", SecretUpdate.keep()), null));
             assertEquals("faster-token", settings.discordConnectionSettings().token());
             assertEquals(SetupStep.STORAGE, settings.read().setupStep());
         }

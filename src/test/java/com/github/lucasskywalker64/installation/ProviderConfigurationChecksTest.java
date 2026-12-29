@@ -23,13 +23,14 @@ class ProviderConfigurationChecksTest {
         try (var server = new ProviderTestServer()) {
             var checks = server.checks().verify(inputs(server.endpoint(), "auto")).checks();
             assertEquals(Map.of("discord.botToken", SUCCEEDED, "discord.clientSecret", SUCCEEDED,
-                    "twitch.clientSecret", SUCCEEDED, "storage.endpoint", SUCCEEDED), checks);
+                    "twitch.clientSecret", SUCCEEDED, "youtube.apiKey", SUCCEEDED, "storage.endpoint", SUCCEEDED), checks);
             assertEquals("Bot test-bot", server.received("/discord/users/@me").authorization());
             var discord = server.received("/discord/oauth2/token");
             assertEquals("Basic ZGlzY29yZDpkLXNlY3JldA==", discord.authorization());
             assertEquals("grant_type=client_credentials&scope=identify", discord.body());
             var twitch = server.received("/twitch/oauth2/token");
             assertEquals("grant_type=client_credentials&client_id=twitch&client_secret=t%2Bsecret", twitch.body());
+            assertEquals("test-youtube-key", server.lastYouTubeApiKey);
             var storage = server.storageRequests();
             assertEquals(List.of("PUT", "GET", "DELETE"), storage.stream().map(ProviderTestServer.Received::method).toList());
             String key = storage.getFirst().path();
@@ -42,15 +43,16 @@ class ProviderConfigurationChecksTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"401,FAILED", "403,FAILED", "404,FAILED", "429,UNAVAILABLE", "503,UNAVAILABLE"})
+    @CsvSource({"400,FAILED", "401,FAILED", "403,FAILED", "404,FAILED", "429,UNAVAILABLE", "503,UNAVAILABLE"})
     void distinguishesCredentialRejectionFromTemporaryProviderFailure(int status, ProviderCheck outcome) throws Exception {
         try (var server = new ProviderTestServer()) {
             server.status("/discord/users/@me", status);
             server.status("/discord/oauth2/token", status);
             server.status("/twitch/oauth2/token", status);
+            server.status("/youtube/channels", status);
             server.status("/attachments", status);
             assertEquals(Map.of("discord.botToken", outcome, "discord.clientSecret", outcome,
-                    "twitch.clientSecret", outcome, "storage.endpoint", outcome),
+                    "twitch.clientSecret", outcome, "youtube.apiKey", outcome, "storage.endpoint", outcome),
                     server.checks().verify(inputs(server.endpoint(), "us-east-1")).checks());
         }
     }
@@ -145,7 +147,7 @@ class ProviderConfigurationChecksTest {
 
     private static Inputs inputs(String endpoint, String region) {
         return new Inputs(replace("test-bot"), new OAuth("discord", replace("d-secret")),
-                new OAuth("twitch", replace("t+secret")),
+                new OAuth("twitch", replace("t+secret")), replace("test-youtube-key"),
                 new Storage(endpoint, "attachments", region, replace("storage-key"), replace("storage-secret")));
     }
 }

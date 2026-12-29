@@ -48,6 +48,8 @@ public class TwitchEdit implements SubcommandModule {
                                 new OptionData(OptionType.STRING, "message",
                                         "New announcement message (use \\n for newlines)", false)
                                         .setMaxLength(TwitchNotificationConstants.MAX_MESSAGE_LENGTH),
+                                new OptionData(OptionType.BOOLEAN, "clear-message",
+                                        "Remove the custom announcement message", false),
                                 new OptionData(OptionType.ROLE, "role", "New role to ping", false),
                                 new OptionData(OptionType.BOOLEAN, "clear-role",
                                         "Remove the configured ping role", false)));
@@ -59,17 +61,22 @@ public class TwitchEdit implements SubcommandModule {
         String username = event.getOption("username").getAsString();
         var channelOpt = event.getOption("channel");
         var messageOpt = event.getOption("message");
+        var clearMessageOpt = event.getOption("clear-message");
         var roleOpt = event.getOption("role");
         var clearRoleOpt = event.getOption("clear-role");
+        boolean clearMessage = clearMessageOpt != null && clearMessageOpt.getAsBoolean();
         boolean clearRole = clearRoleOpt != null && clearRoleOpt.getAsBoolean();
 
+        if (messageOpt != null && clearMessage) {
+            return event.reply("Specify either message or clear-message, not both.").setEphemeral(true).submit();
+        }
         if (roleOpt != null && clearRole) {
             return event.reply("Specify either role or clear-role, not both.").setEphemeral(true).submit();
         }
 
         String channelId = channelOpt == null ? null
                 : TwitchAdd.sameGuildChannelId(guild.getId(), channelOpt.getAsChannel());
-        String message = messageOpt == null ? null : messageOpt.getAsString();
+        String message = clearMessage ? "" : messageOpt == null ? null : messageOpt.getAsString();
         boolean roleSpecified = roleOpt != null || clearRole;
         String roleId = roleOpt == null ? null : TwitchAdd.sameGuildRoleId(guild.getId(), roleOpt.getAsRole());
 

@@ -47,13 +47,14 @@ class DiscordNotificationDirectory implements NotificationGuildDirectory {
             if (roles == null) {
                 return new LookupResult.Absent();
             }
+            var destinations = channels;
             if (includePublicThreads) {
-                var destinations = new ArrayList<>(channels);
-                destinations.addAll(fetchPublicThreads(guildId, token));
-                return new LookupResult.Present(new RemoteGuildView(owner, List.copyOf(destinations), roles, List.of()));
+                var combined = new ArrayList<>(channels);
+                combined.addAll(fetchPublicThreads(guildId, token));
+                destinations = List.copyOf(combined);
             }
             var emojis = fetchEmojis(guildId, token);
-            return new LookupResult.Present(new RemoteGuildView(owner, channels, roles, emojis));
+            return new LookupResult.Present(new RemoteGuildView(owner, destinations, roles, emojis));
         } catch (RestClientException _) {
             return new LookupResult.Unavailable();
         }

@@ -103,6 +103,7 @@ class YouTubeAnnouncementsHttpTest {
                     """);
             discord.guildChannels.put("222", "[{\"id\":\"701\",\"guild_id\":\"222\",\"type\":0,\"name\":\"second\"}]");
             discord.guildRoles.put("111", "[{\"id\":\"501\",\"name\":\"Viewers\",\"position\":1}]");
+            discord.guildEmojis.put("111", "[{\"id\":\"901\",\"name\":\"hype\",\"animated\":false}]");
             var jda = mock(JDA.class);
             var application = new SpringApplication(DiscordBotApplication.class);
             application.addInitializers(context -> {
@@ -149,14 +150,18 @@ class YouTubeAnnouncementsHttpTest {
                     assertEquals(400, a.add(A, enrollmentA, "@one", "701", "Wrong", "501").statusCode());
                     assertEquals(200, a.add(A, enrollmentA, "@one", "601", "New\\nupload", "501").statusCode());
                     assertEquals(409, a.add(A, enrollmentA, ONE, "602", "Duplicate", "501").statusCode());
+                    assertEquals(409, a.add(A, enrollmentA, "one", "602", "Plain handle duplicate", "501").statusCode());
                     assertEquals(200, a.add(A, enrollmentA, "@two", "602", "Original", "111").statusCode());
                     var subscriptions = app.getBean(YouTubeSubscriptions.class);
                     subscriptions.requestPending();
                     assertEquals(2, youtube.requests.size());
                     var aOne = youtube.requests.stream().filter(s -> s.topic().endsWith(ONE)).findFirst().orElseThrow();
                     var aTwo = youtube.requests.stream().filter(s -> s.topic().endsWith(TWO)).findFirst().orElseThrow();
-                    assertEquals(200, b.add(B, enrollmentB, "@one", "701", "Second guild", "222").statusCode());
-                    assertEquals("PENDING", find(a.get(A), ONE).path("status").asString());
+                    assertEquals(200, b.add(B, enrollmentB, "@one", "701", "Second guild", null).statusCode());
+                    assertTrue(find(b.get(B), ONE).path("roleId").isNull());
+                    var guildView = a.get(A);
+                    assertEquals("PENDING", find(guildView, ONE).path("status").asString());
+                    assertEquals("hype", JSON.readTree(guildView.body()).path("emojis").path(0).path("name").asString());
 
                     var registry = app.getBean(CommandRegistry.class);
                     var command = registry.definitions().stream().filter(c -> "youtube".equals(c.getName())).findFirst().orElseThrow();
@@ -299,13 +304,31 @@ class YouTubeAnnouncementsHttpTest {
 
                     assertEquals(200, a.json("DELETE", A + "/" + TWO + "?enrollment=" + enrollmentA, null).statusCode());
                     assertEquals(404, a.feed(aTwo, TWO, "upload00002", aTwo.secret()).statusCode());
+                    var clearRole = a.json("PUT", A + "/one", Map.of("version", 1,
+                            "enrollment", enrollmentA, "clearRole", true));
+                    assertEquals(200, clearRole.statusCode(), clearRole::body);
+                    assertTrue(find(clearRole, ONE).path("roleId").isNull());
+                    youtube.video("norolevid01", ONE, "none", clock.instant(), null);
+                    assertEquals(204, a.feed(aOne, ONE, "norolevid01", aOne.secret()).statusCode());
+                    worker.processDue();
+                    assertEquals(6, gateway.content("601").size());
+                    assertEquals("New\nupload\nhttps://www.youtube.com/watch?v=norolevid01", gateway.content("601").getLast());
+                    var clearMsg = a.json("PUT", A + "/" + ONE, Map.of("version", find(clearRole, ONE).path("version").asInt(),
+                            "enrollment", enrollmentA, "message", ""));
+                    assertEquals(200, clearMsg.statusCode(), clearMsg::body);
+                    assertEquals("", find(clearMsg, ONE).path("message").asString());
+                    youtube.video("nomsgvid001", ONE, "none", clock.instant(), null);
+                    assertEquals(204, a.feed(aOne, ONE, "nomsgvid001", aOne.secret()).statusCode());
+                    worker.processDue();
+                    assertEquals(7, gateway.content("601").size());
+                    assertEquals("https://www.youtube.com/watch?v=nomsgvid001", gateway.content("601").getLast());
                     assertEquals("ACTIVE", find(a.get(A), ONE).path("status").asString());
                     youtube.video("detachvideo", ONE, "none", clock.instant(), null);
                     assertEquals(204, a.feed(aOne, ONE, "detachvideo", aOne.secret()).statusCode());
                     a.authenticate("/dashboard/api/reauthenticate", "101");
                     assertEquals(204, a.postForm("/dashboard/api/guilds/detach", Map.of("id", "111", "enrollment", enrollmentA)).statusCode());
                     worker.processDue();
-                    assertEquals(5, gateway.content("601").size());
+                    assertEquals(7, gateway.content("601").size());
                     assertEquals(404, a.confirm(aOne, aOne.topic()).statusCode());
                     assertEquals("ACTIVE", find(b.get(B), ONE).path("status").asString());
                 }
@@ -421,8 +444,13 @@ class YouTubeAnnouncementsHttpTest {
         }
 
         HttpResponse<String> add(String path, String enrollment, String source, String destination, String message, String role) throws Exception {
-            return json("POST", path, Map.of("enrollment", enrollment, "source", source, "destinationId", destination,
-                    "message", message, "roleId", role));
+            var payload = new LinkedHashMap<String, Object>();
+            payload.put("enrollment", enrollment);
+            payload.put("source", source);
+            payload.put("destinationId", destination);
+            payload.put("message", message);
+            payload.put("roleId", role);
+            return json("POST", path, payload);
         }
 
         HttpResponse<String> get(String path) throws Exception {
@@ -488,11 +516,16 @@ class YouTubeAnnouncementsHttpTest {
             server.setExecutor(task -> Thread.startVirtualThread(task));
             server.createContext("/channels", exchange -> {
                 var params = parameters(exchange.getRequestURI().getRawQuery());
-                if ("@missing".equals(params.get("forHandle"))) {
+                String handle = params.get("forHandle");
+                if ("@missing".equals(handle)) {
                     respond(exchange, Map.of("pageInfo", Map.of("totalResults", 0, "resultsPerPage", 5)));
                     return;
                 }
-                String id = params.getOrDefault("id", "@two".equals(params.get("forHandle")) ? TWO : ONE);
+                if ("one".equals(handle) || "@one".equals(handle) || ONE.equals(params.get("id"))) {
+                    respond(exchange, Map.of("items", List.of(Map.of("id", ONE, "snippet", Map.of("customUrl", "@one")))));
+                    return;
+                }
+                String id = params.getOrDefault("id", "@two".equals(handle) ? TWO : ONE);
                 respond(exchange, Map.of("items", List.of(Map.of("id", id))));
             });
             server.createContext("/videos", exchange -> {

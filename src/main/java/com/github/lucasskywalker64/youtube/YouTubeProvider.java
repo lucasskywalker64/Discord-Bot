@@ -40,12 +40,28 @@ class YouTubeProvider {
         this.hub = hub;
     }
 
-    Optional<String> findChannel(String input, String apiKey) {
-        String parameter = input.startsWith("@") ? "forHandle"
-                : CHANNEL_ID.matcher(input).matches() ? "id" : "forUsername";
-        return lookup("/channels", "id", parameter, input, apiKey)
-                .map(item -> item.path("id").asString())
-                .filter(id -> CHANNEL_ID.matcher(id).matches());
+    Optional<Channel> findChannel(String input, String apiKey) {
+        if (input.startsWith("@")) {
+            return lookupChannel("forHandle", input, apiKey);
+        }
+        if (CHANNEL_ID.matcher(input).matches()) {
+            return lookupChannel("id", input, apiKey);
+        }
+        return lookupChannel("forHandle", input, apiKey)
+                .or(() -> lookupChannel("forUsername", input, apiKey));
+    }
+
+    private Optional<Channel> lookupChannel(String parameter, String value, String apiKey) {
+        return lookup("/channels", "id,snippet", parameter, value, apiKey)
+                .map(item -> {
+                    String id = item.path("id").asString("");
+                    var snippet = item.path("snippet");
+                    String handle = snippet.path("customUrl").asString("").strip();
+                    String title = snippet.path("title").asString("").strip();
+                    String name = !handle.isEmpty() ? handle : !title.isEmpty() ? title : value;
+                    return new Channel(id, name);
+                })
+                .filter(channel -> CHANNEL_ID.matcher(channel.id()).matches());
     }
 
     Optional<Video> findVideo(String id, String apiKey) {
@@ -122,6 +138,8 @@ class YouTubeProvider {
             throw new Unavailable();
         }
     }
+
+    record Channel(String id, String name) {}
 
     record Video(String channelId, @Nullable Instant publishedAt, String broadcast,
                  @Nullable Instant scheduledAt, @Nullable Instant endedAt, boolean legacyLinkOnly, boolean publicVideo) {}

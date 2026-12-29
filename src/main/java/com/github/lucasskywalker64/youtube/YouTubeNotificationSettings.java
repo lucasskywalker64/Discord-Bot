@@ -11,6 +11,7 @@ import com.github.lucasskywalker64.guild.GuildOperationOutcome.Unauthenticated;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome.Unavailable;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome.ValidationFailed;
 import com.github.lucasskywalker64.guild.NotificationGuildDirectory;
+import com.github.lucasskywalker64.guild.NotificationGuildDirectory.GuildEmoji;
 import com.github.lucasskywalker64.guild.NotificationGuildDirectory.GuildView;
 import com.github.lucasskywalker64.guild.NotificationGuildDirectory.NotificationChannel;
 import com.github.lucasskywalker64.guild.NotificationGuildDirectory.PingRole;
@@ -62,13 +63,18 @@ public class YouTubeNotificationSettings {
 
     public record Access(GuildActor actor, String guildId, @Nullable UUID expectedEnrollment) {}
 
-    public record Fields(@Nullable String destinationId, @Nullable String message, @Nullable String roleId) {}
+    public record Fields(@Nullable String destinationId, @Nullable String message, @Nullable String roleId,
+                         boolean roleSpecified) {
+        public Fields(@Nullable String destinationId, @Nullable String message, @Nullable String roleId) {
+            this(destinationId, message, roleId, roleId != null);
+        }
+    }
 
-    public record Follow(String channelId, String name, String destinationId, String message, String roleId,
+    public record Follow(String channelId, String name, String destinationId, String message, @Nullable String roleId,
                          int version, String status, @Nullable String problem, boolean uncertainDelivery) {}
 
     public record View(String guildId, UUID enrollment, boolean configured, List<Follow> follows,
-                       List<NotificationChannel> channels, List<PingRole> roles) {}
+                       List<NotificationChannel> channels, List<PingRole> roles, List<GuildEmoji> emojis) {}
 
     public GuildOperationOutcome<View> list(Access access, NotificationGuildDirectory directory) {
         return operate(access, directory, (authorized, guild) -> locked(access, authorized, () -> view(authorized, guild)));
@@ -80,11 +86,14 @@ public class YouTubeNotificationSettings {
         if (input.isEmpty() || input.length() > 100 || input.codePoints().anyMatch(Character::isWhitespace)) {
             return new ValidationFailed<>("invalid_source", "Enter a YouTube @handle, legacy username, or channel ID.");
         }
-        if (fields.destinationId() == null || fields.message() == null || fields.roleId() == null) {
-            return new ValidationFailed<>("missing_fields", "A destination, message, and ping role are required.");
+        if (fields.destinationId() == null) {
+            return new ValidationFailed<>("missing_fields", "A destination channel is required.");
         }
+        String message = normalizeMessage(fields.message());
+        String roleId = normalizeRole(fields.roleId());
+        var normalized = new Fields(fields.destinationId(), message, roleId, true);
         return operate(access, directory, (authorized, guild) -> {
-            var invalid = validate(access.guildId(), fields, guild);
+            var invalid = validate(access.guildId(), normalized, guild);
             if (invalid != null) return invalid;
             var setup = installation.youTubeSettings();
             if (!setup.ready()) {
@@ -97,7 +106,7 @@ public class YouTubeNotificationSettings {
             RANDOM.nextBytes(secret);
             return locked(access, authorized, () -> {
                 var source = new YouTubeNotificationsRepository.NewSource(id, access.guildId(), authorized.enrollment(),
-                        channel, input, fields.destinationId(), fields.message(), fields.roleId(),
+                        channel.id(), channel.name(), normalized.destinationId(), normalized.message(), normalized.roleId(),
                         setup.webhookUrl() + "/" + id, HexFormat.of().formatHex(secret));
                 return repository.add(source, clock.instant()) ? view(authorized, guild)
                         : new Conflict<>(Conflict.Reason.ALREADY_CONFIGURED, "already_followed", "This guild already follows that YouTube channel.");
@@ -107,19 +116,22 @@ public class YouTubeNotificationSettings {
 
     public GuildOperationOutcome<View> edit(Access access, NotificationGuildDirectory directory,
                                            String target, @Nullable Integer version, Fields fields) {
-        if (fields.destinationId() == null && fields.message() == null && fields.roleId() == null) {
+        if (fields.destinationId() == null && fields.message() == null && !fields.roleSpecified()) {
             return new ValidationFailed<>("no_changes", "Choose a destination, message, or ping role to change.");
         }
+        var normalized = new Fields(fields.destinationId(),
+                fields.message() == null ? null : normalizeMessage(fields.message()),
+                normalizeRole(fields.roleId()), fields.roleSpecified());
         return operate(access, directory, (authorized, guild) -> {
-            var invalid = validate(access.guildId(), fields, guild);
+            var invalid = validate(access.guildId(), normalized, guild);
             if (invalid != null) return invalid;
             return locked(access, authorized, () -> {
                 var source = repository.findTarget(access.guildId(), authorized.enrollment(), target.strip()).orElse(null);
                 if (source == null) return unknownSource();
                 int expectedVersion = version == null ? source.version() : version;
-                String destination = fields.destinationId() == null ? source.destinationId() : fields.destinationId();
-                String message = fields.message() == null ? source.message() : fields.message();
-                String role = fields.roleId() == null ? source.roleId() : fields.roleId();
+                String destination = normalized.destinationId() == null ? source.destinationId() : normalized.destinationId();
+                String message = normalized.message() == null ? source.message() : normalized.message();
+                String role = normalized.roleSpecified() ? normalized.roleId() : source.roleId();
                 if (!YouTubeDeliveryWorker.fitsDiscordLimit(access.guildId(), role, message)) {
                     return renderedMessageTooLong();
                 }
@@ -213,7 +225,8 @@ public class YouTubeNotificationSettings {
             return new Follow(source.channelId(), source.name(), source.destinationId(), source.message(), source.roleId(),
                     source.version(), status, source.subscriptionError(), uncertain.contains(source.id()));
         }).toList();
-        return new Success<>(new View(authorized.guildId(), authorized.enrollment(), ready, follows, guild.channels(), guild.roles()));
+        return new Success<>(new View(authorized.guildId(), authorized.enrollment(), ready, follows,
+                guild.channels(), guild.roles(), guild.emojis()));
     }
 
     private static @Nullable ValidationFailed<View> validate(String guildId, Fields fields, GuildView guild) {
@@ -226,13 +239,21 @@ public class YouTubeNotificationSettings {
             return new ValidationFailed<>("invalid_role", "Choose a ping role in this guild.");
         }
         var message = fields.message();
-        if (message != null && (message.isBlank() || message.length() > MAX_MESSAGE_LENGTH)) {
+        if (message != null && message.length() > MAX_MESSAGE_LENGTH) {
             return new ValidationFailed<>("invalid_message", "Enter an announcement message of up to 1900 characters.");
         }
-        if (message != null && role != null && !YouTubeDeliveryWorker.fitsDiscordLimit(guildId, role, message)) {
+        if (message != null && fields.roleSpecified() && !YouTubeDeliveryWorker.fitsDiscordLimit(guildId, role, message)) {
             return renderedMessageTooLong();
         }
         return null;
+    }
+
+    private static String normalizeMessage(@Nullable String message) {
+        return message == null || message.isBlank() ? "" : message;
+    }
+
+    private static @Nullable String normalizeRole(@Nullable String roleId) {
+        return roleId == null || roleId.isBlank() ? null : roleId.strip();
     }
 
     private static ValidationFailed<View> renderedMessageTooLong() {

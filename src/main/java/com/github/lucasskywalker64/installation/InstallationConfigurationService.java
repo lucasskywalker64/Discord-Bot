@@ -97,17 +97,14 @@ public class InstallationConfigurationService {
         return new UpdateResult(snapshot(saved), errors);
     }
 
-    public UpdateResult updateYouTube(SecretUpdate update) {
+    UpdateResult updateYouTube(SecretUpdate update, Instant verifiedAt) {
         var saved = configurations.lock();
         var errors = new LinkedHashMap<String, String>();
-        String key = secret("youtube.apiKey", update, saved.youtubeApiKey, errors);
-        if (present(key)) {
-            requirePublicUrl("youtube.apiKey", saved.publicUrl, errors);
-            if (!key.matches("[A-Za-z0-9_-]{1,256}")) {
-                errors.put("youtube.apiKey", "Enter a valid YouTube Data API key.");
-            }
+        String key = validateYouTube(saved, update, errors).value();
+        if (errors.isEmpty()) {
+            saved.youtubeApiKey = key;
+            saved.youtubeVerifiedAt = present(key) ? verifiedAt : null;
         }
-        if (errors.isEmpty()) saved.youtubeApiKey = key;
         return new UpdateResult(snapshot(saved), errors);
     }
 
@@ -344,7 +341,10 @@ public class InstallationConfigurationService {
                         OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.TWITCH_EVENTSUB_PATH),
                         saved.twitchOauthRevision, saved.twitchOauthVerifiedAt, configuredStatus(saved.twitchEnabled)),
                 new YouTubeView(present(saved.youtubeApiKey),
-                        OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.YOUTUBE_WEBSUB_PATH)),
+                        OAuthCallbackUrls.callback(saved.publicUrl, OAuthCallbackUrls.YOUTUBE_WEBSUB_PATH),
+                        present(saved.youtubeApiKey)
+                                ? new Status(State.CONFIGURED, "YouTube Data API key is saved.", null)
+                                : configuredStatus(false), saved.youtubeVerifiedAt),
                 new StorageView(saved.storageEnabled, saved.storageEndpoint, saved.storageBucket, saved.storageRegion,
                         present(saved.storageAccessKey), present(saved.storageSecretKey), saved.storageEnabled
                                 ? new Status(State.CONFIGURED, "Storage settings are saved.", null)
@@ -397,6 +397,18 @@ public class InstallationConfigurationService {
             requirePublicUrl("twitch.callbackUrl", saved.publicUrl, errors);
         }
         return SecretUpdate.replace(clientSecret);
+    }
+
+    static SecretUpdate validateYouTube(InstallationConfigurationEntity saved, SecretUpdate update,
+                                        Map<String, String> errors) {
+        String key = secret("youtube.apiKey", update, saved.youtubeApiKey, errors);
+        if (present(key)) {
+            requirePublicUrl("youtube.apiKey", saved.publicUrl, errors);
+            if (!key.matches("[A-Za-z0-9_-]{1,256}")) {
+                errors.put("youtube.apiKey", "Enter a valid YouTube Data API key.");
+            }
+        }
+        return SecretUpdate.replace(key);
     }
 
     static StorageSecrets validateStorage(InstallationConfigurationEntity saved, StorageUpdate update,
