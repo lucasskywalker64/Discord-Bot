@@ -102,9 +102,14 @@ public class YouTubeNotificationSettings {
             var callbackId = UUID.randomUUID();
             String secret = YouTubeSubscriptions.newSecret();
             return locked(access, authorized, () -> {
+                var currentSetup = installation.youTubeSettings();
+                if (!currentSetup.ready()) {
+                    return new Unavailable<>(Unavailable.Reason.YOUTUBE, "youtube_unconfigured",
+                            "Ask the installation administrator to configure YouTube.");
+                }
                 var source = new YouTubeNotificationsRepository.NewSource(id, callbackId, access.guildId(),
                         authorized.enrollment(), channel.id(), channel.name(), normalized.destinationId(),
-                        normalized.message(), normalized.roleId(), setup.webhookUrl() + "/" + callbackId, secret);
+                        normalized.message(), normalized.roleId(), currentSetup.webhookUrl() + "/" + callbackId, secret);
                 return repository.add(source, clock.instant()) ? view(authorized, guild)
                         : new Conflict<>(Conflict.Reason.ALREADY_CONFIGURED, "already_followed", "This guild already follows that YouTube channel.");
             });

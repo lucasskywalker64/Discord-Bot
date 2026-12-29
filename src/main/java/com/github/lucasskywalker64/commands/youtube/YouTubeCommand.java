@@ -140,6 +140,10 @@ public class YouTubeCommand implements SubcommandModule {
                 break;
             }
             reply.append(line);
+            if (source.problem() != null && !source.problem().isBlank()
+                    && reply.length() + source.problem().length() + 3 < 1850) {
+                reply.append("  ").append(source.problem()).append('\n');
+            }
             if (!source.message().isEmpty() && reply.length() + source.message().length() < 1850) {
                 reply.append(source.message()).append('\n');
             }

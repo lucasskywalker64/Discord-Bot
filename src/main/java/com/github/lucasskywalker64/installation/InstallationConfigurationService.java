@@ -88,13 +88,12 @@ public class InstallationConfigurationService {
                     ? "Clear the YouTube API key and disable any active Discord sign-in or Twitch settings first."
                     : "Disable Discord sign-in and Twitch before clearing the public base URL.");
         } else if (!Objects.equals(saved.publicUrl, origin)) {
-            String previous = saved.publicUrl;
             saved.publicUrl = origin;
             saved.discordOauthRevision++;
             saved.discordOauthVerifiedAt = null;
             saved.twitchOauthRevision++;
             saved.twitchOauthVerifiedAt = null;
-            events.publishEvent(new PublicUrlChanged(previous, origin));
+            events.publishEvent(new PublicUrlChanged(origin));
             events.publishEvent(new Changed(saved.discordBotRevision));
         }
         return new UpdateResult(snapshot(saved), errors);
@@ -474,7 +473,7 @@ public class InstallationConfigurationService {
     public record Changed(long discordBotRevision) {
     }
 
-    public record PublicUrlChanged(@Nullable String previousOrigin, @Nullable String newOrigin) {
+    public record PublicUrlChanged(@Nullable String newOrigin) {
     }
 
     public record YouTubeChanged(boolean configured) {

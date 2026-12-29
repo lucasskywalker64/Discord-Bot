@@ -26,6 +26,12 @@ public class YouTubeSubscriptions {
     static final Duration MAX_RENEW_LEAD = Duration.ofHours(24);
     static final int MAX_BACKOFF_SECONDS = 300;
     static final int MAX_REJECTED_BACKOFF_SECONDS = 900;
+    private static final long RENEW_LEAD_DIVISOR = 5L;
+    private static final long TRANSIENT_BACKOFF_BASE_SECONDS = 2L;
+    private static final int TRANSIENT_BACKOFF_MAX_SHIFT = 8;
+    private static final long REJECTED_BACKOFF_BASE_SECONDS = 30L;
+    private static final int REJECTED_BACKOFF_MAX_SHIFT = 5;
+    private static final int SECRET_BYTES = 32;
     private static final int BATCH_SIZE = 8;
     private static final Logger log = LoggerFactory.getLogger(YouTubeSubscriptions.class);
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -47,48 +53,12 @@ public class YouTubeSubscriptions {
                                 int pendingCleanups, int failingCleanups, boolean retryAvailable,
                                 String status, String message) {}
 
-    @EventListener
-    void onPublicUrlChanged(InstallationConfigurationService.PublicUrlChanged event) {
-        var now = clock.instant();
-        if (event.newOrigin() != null) {
-            String webhookBase = event.newOrigin() + OAuthCallbackUrls.YOUTUBE_WEBSUB_PATH;
-            int rebound = repository.rebindOrigin(webhookBase, now, UUID::randomUUID, YouTubeSubscriptions::newSecret);
-            if (rebound > 0) {
-                log.info("Rebound {} YouTube subscription(s) to updated public base URL", rebound);
-            }
-        } else {
-            int cleared = repository.clearOriginCallbacks(now);
-            if (cleared > 0) {
-                log.info("Scheduled hub cleanup for {} YouTube subscription(s) after public base URL was cleared", cleared);
-            }
-        }
-    }
-
-    @EventListener
-    void onYouTubeChanged(InstallationConfigurationService.YouTubeChanged event) {
-        if (event.configured()) {
-            repository.resetBackoffForConfigChange(clock.instant());
-        }
-    }
-
-    @Scheduled(fixedDelay = 2000)
-    void requestPending() {
-        var now = clock.instant();
-        reconcileCleanups(now);
-        var settings = installation.youTubeSettings();
-        if (!settings.ready()) return;
-        int rebound = repository.rebindOrigin(settings.webhookUrl(), now, UUID::randomUUID, YouTubeSubscriptions::newSecret);
-        if (rebound > 0) {
-            log.info("Rebound {} YouTube subscription(s) with mismatched callback origin", rebound);
-        }
-        reconcileSubscriptions(now);
-    }
-
+    @Transactional(readOnly = true, timeout = 5)
     public HealthSummary health() {
         var now = clock.instant();
         boolean ready = installation.youTubeSettings().ready();
         var counts = repository.healthCounts(now);
-        boolean hasFailures = counts.failingSubscriptions() > 0 || counts.failingCleanups() > 0;
+        boolean hasFailures = (ready && counts.failingSubscriptions() > 0) || counts.failingCleanups() > 0;
         boolean hasPending = (ready && counts.syncingSubscriptions() > 0) || counts.pendingCleanups() > 0;
         boolean retryAvailable = (ready && counts.waitingRetrySubscriptions() > 0) || counts.waitingRetryCleanups() > 0;
         String status;
@@ -123,6 +93,107 @@ public class YouTubeSubscriptions {
         repository.resetRetriesNow(clock.instant());
         requestPending();
         return health();
+    }
+
+    @EventListener
+    void onPublicUrlChanged(InstallationConfigurationService.PublicUrlChanged event) {
+        var now = clock.instant();
+        if (event.newOrigin() != null) {
+            String webhookBase = event.newOrigin() + OAuthCallbackUrls.YOUTUBE_WEBSUB_PATH;
+            int rebound = repository.rebindOrigin(webhookBase, now, UUID::randomUUID, YouTubeSubscriptions::newSecret);
+            if (rebound > 0) {
+                log.info("Rebound {} YouTube subscription(s) to updated public base URL", rebound);
+            }
+        } else {
+            int cleared = repository.clearOriginCallbacks(now, UUID::randomUUID, YouTubeSubscriptions::newSecret);
+            if (cleared > 0) {
+                log.info("Scheduled hub cleanup for {} YouTube subscription(s) after public base URL was cleared", cleared);
+            }
+        }
+    }
+
+    @EventListener
+    void onYouTubeChanged(InstallationConfigurationService.YouTubeChanged event) {
+        if (event.configured()) {
+            repository.resetBackoffForConfigChange(clock.instant());
+        }
+    }
+
+    @Scheduled(fixedDelay = 2000)
+    void requestPending() {
+        var now = clock.instant();
+        reconcileCleanups(now);
+        var settings = installation.youTubeSettings();
+        if (!settings.ready()) return;
+        int rebound = repository.rebindOrigin(settings.webhookUrl(), now, UUID::randomUUID, YouTubeSubscriptions::newSecret);
+        if (rebound > 0) {
+            log.info("Rebound {} YouTube subscription(s) with mismatched callback origin", rebound);
+        }
+        reconcileSubscriptions(now);
+    }
+
+    @Transactional(timeout = 5)
+    boolean confirm(UUID callbackId, String topic, String mode, @Nullable Long lease) {
+        String channelId = YouTubeNotificationsRepository.channelIdFromTopic(topic);
+        if (channelId == null) return false;
+        var now = clock.instant();
+        if ("unsubscribe".equals(mode)) {
+            return repository.completeCleanup(callbackId, channelId, now);
+        }
+        if ("denied".equals(mode)) {
+            if (repository.recordDenied(callbackId, channelId,
+                    failures -> now.plusSeconds(rejectedBackoffSeconds(failures)))) {
+                log.warn("YouTube hub denied subscription callbackId={} channel={}", callbackId, channelId);
+                return true;
+            }
+            if (repository.recordCleanupDenied(callbackId, channelId,
+                    failures -> now.plusSeconds(rejectedBackoffSeconds(failures)))) {
+                log.warn("YouTube hub denied unsubscribe cleanup callbackId={} channel={}", callbackId, channelId);
+                return true;
+            }
+            return false;
+        }
+        if ("subscribe".equals(mode) && lease != null) {
+            return repository.verify(callbackId, channelId, now, now.plusSeconds(lease), renewAt(now, lease));
+        }
+        return false;
+    }
+
+    @Transactional(readOnly = true, timeout = 5)
+    @Nullable Source verifiedSource(UUID callbackId) {
+        return repository.findByCallbackId(callbackId).filter(source -> source.verified(clock.instant())).orElse(null);
+    }
+
+    void receive(Source source, Set<String> videoIds) {
+        if (videoIds.isEmpty()) return;
+        var settings = installation.youTubeSettings();
+        if (!settings.ready()) throw new YouTubeProvider.Unavailable();
+        Set<String> verified = provider.verifyVideos(videoIds, source.channelId(), settings.apiKey());
+        repository.receive(source.id(), verified, clock.instant());
+    }
+
+    static Instant renewAt(Instant now, long leaseSeconds) {
+        if (leaseSeconds <= 1) {
+            return now.plusSeconds(leaseSeconds);
+        }
+        long leadSeconds = Math.min(MAX_RENEW_LEAD.toSeconds(), Math.max(1L, leaseSeconds / RENEW_LEAD_DIVISOR));
+        return now.plusSeconds(leaseSeconds - Math.min(leadSeconds, leaseSeconds - 1));
+    }
+
+    static long transientBackoffSeconds(int failures) {
+        return Math.min(MAX_BACKOFF_SECONDS,
+                TRANSIENT_BACKOFF_BASE_SECONDS << Math.min(Math.max(1, failures), TRANSIENT_BACKOFF_MAX_SHIFT));
+    }
+
+    static long rejectedBackoffSeconds(int failures) {
+        return Math.min(MAX_REJECTED_BACKOFF_SECONDS,
+                REJECTED_BACKOFF_BASE_SECONDS << Math.min(Math.max(1, failures), REJECTED_BACKOFF_MAX_SHIFT));
+    }
+
+    static String newSecret() {
+        var secret = new byte[SECRET_BYTES];
+        RANDOM.nextBytes(secret);
+        return HexFormat.of().formatHex(secret);
     }
 
     private void reconcileCleanups(Instant now) {
@@ -165,67 +236,5 @@ public class YouTubeSubscriptions {
                 }
             }
         }
-    }
-
-    @Transactional(timeout = 5)
-    boolean confirm(UUID callbackId, String topic, String mode, @Nullable Long lease) {
-        String channelId = YouTubeNotificationsRepository.channelIdFromTopic(topic);
-        if (channelId == null) return false;
-        if ("unsubscribe".equals(mode)) {
-            return repository.completeCleanup(callbackId, channelId);
-        }
-        var now = clock.instant();
-        if ("denied".equals(mode)) {
-            if (repository.recordDenied(callbackId, channelId,
-                    failures -> now.plusSeconds(rejectedBackoffSeconds(failures)))) {
-                log.warn("YouTube hub denied subscription callbackId={} channel={}", callbackId, channelId);
-                return true;
-            }
-            if (repository.recordCleanupDenied(callbackId, channelId,
-                    failures -> now.plusSeconds(rejectedBackoffSeconds(failures)))) {
-                log.warn("YouTube hub denied unsubscribe cleanup callbackId={} channel={}", callbackId, channelId);
-                return true;
-            }
-            return false;
-        }
-        if ("subscribe".equals(mode) && lease != null) {
-            return repository.verify(callbackId, channelId, now, now.plusSeconds(lease), renewAt(now, lease));
-        }
-        return false;
-    }
-
-    @Transactional(readOnly = true, timeout = 5)
-    @Nullable Source verifiedSource(UUID callbackId) {
-        return repository.findByCallbackId(callbackId).filter(source -> source.verified(clock.instant())).orElse(null);
-    }
-
-    void receive(Source source, Set<String> videoIds) {
-        if (videoIds.isEmpty()) return;
-        var settings = installation.youTubeSettings();
-        if (!settings.ready()) throw new YouTubeProvider.Unavailable();
-        Set<String> verified = provider.verifyVideos(videoIds, source.channelId(), settings.apiKey());
-        repository.receive(source.id(), verified, clock.instant());
-    }
-
-    static Instant renewAt(Instant now, long leaseSeconds) {
-        if (leaseSeconds <= 1) {
-            return now.plusSeconds(leaseSeconds);
-        }
-        long leadSeconds = Math.min(MAX_RENEW_LEAD.toSeconds(), Math.max(1L, leaseSeconds / 5L));
-        return now.plusSeconds(leaseSeconds - Math.min(leadSeconds, leaseSeconds - 1));
-    }
-
-    static long transientBackoffSeconds(int failures) {
-        return Math.min(MAX_BACKOFF_SECONDS, 2L << Math.min(Math.max(1, failures), 8));
-    }
-
-    static long rejectedBackoffSeconds(int failures) {
-        return Math.min(MAX_REJECTED_BACKOFF_SECONDS, 30L << Math.min(Math.max(1, failures), 5));
-    }
-
-    static String newSecret() {
-        var secret = new byte[32];
-        RANDOM.nextBytes(secret);
-        return HexFormat.of().formatHex(secret);
     }
 }

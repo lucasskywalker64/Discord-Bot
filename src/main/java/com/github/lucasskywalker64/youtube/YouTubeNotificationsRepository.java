@@ -22,6 +22,7 @@ public class YouTubeNotificationsRepository {
 
     static final Duration UNVERIFIED_CLEANUP_TTL = Duration.ofHours(24);
     private static final String TOPIC_PREFIX = "https://www.youtube.com/xml/feeds/videos.xml?channel_id=";
+    private static final String PENDING_CALLBACK_PREFIX = "pending:";
 
     private static final String ACTIVE_SOURCE = """
             FROM youtube_notification_source s JOIN guild_claim c USING (guild_id, enrollment)
@@ -65,7 +66,30 @@ public class YouTubeNotificationsRepository {
         this.db = db;
     }
 
+    @Transactional(timeout = 5)
+    public void detachGuild(String guildId, Instant now) {
+        var existing = db.query("""
+                SELECT * FROM youtube_notification_source
+                WHERE guild_id = ?
+                ORDER BY id
+                FOR UPDATE
+                """, SOURCE, guildId);
+        for (var source : existing) {
+            scheduleCleanup(source, now);
+        }
+        db.update("""
+                DELETE FROM youtube_delivery d
+                USING youtube_notification_source s
+                WHERE d.source_id = s.id
+                  AND s.guild_id = ?
+                  AND d.phase IN ('CHECK', 'WATCH', 'WAIT_WEBHOOK', 'FAILED')
+                """, guildId);
+        db.update("DELETE FROM youtube_notification_source WHERE guild_id = ?", guildId);
+    }
+
     enum PendingAction { NONE, SUBSCRIBE, RENEW, REBIND }
+
+    enum Phase { CHECK, WATCH, SENDING, SENT, WAIT_WEBHOOK, UNCERTAIN, FAILED }
 
     record Source(UUID id, UUID callbackId, String guildId, UUID enrollment, String channelId, String name,
                   String destinationId, String message, @Nullable String roleId, int version,
@@ -116,6 +140,9 @@ public class YouTubeNotificationsRepository {
                         int waitingRetrySubscriptions, int pendingCleanups, int failingCleanups,
                         int waitingRetryCleanups) {}
 
+    record Delivery(UUID sourceId, String videoId, Phase phase, UUID attemptId, @Nullable Instant watchUntil,
+                    @Nullable Instant sendStartedAt, @Nullable String discordChannelId) {}
+
     static String topicFor(String channelId) {
         return TOPIC_PREFIX + channelId;
     }
@@ -124,6 +151,10 @@ public class YouTubeNotificationsRepository {
         if (!topic.startsWith(TOPIC_PREFIX)) return null;
         String channelId = topic.substring(TOPIC_PREFIX.length());
         return channelId.isEmpty() ? null : channelId;
+    }
+
+    static @Nullable Instant instant(@Nullable Timestamp timestamp) {
+        return timestamp == null ? null : timestamp.toInstant();
     }
 
     List<Source> list(String guildId, UUID enrollment) {
@@ -186,27 +217,6 @@ public class YouTubeNotificationsRepository {
     }
 
     @Transactional(timeout = 5)
-    public void detachGuild(String guildId, Instant now) {
-        var existing = db.query("""
-                SELECT * FROM youtube_notification_source
-                WHERE guild_id = ?
-                ORDER BY id
-                FOR UPDATE
-                """, SOURCE, guildId);
-        for (var source : existing) {
-            scheduleCleanup(source, now);
-        }
-        db.update("""
-                DELETE FROM youtube_delivery d
-                USING youtube_notification_source s
-                WHERE d.source_id = s.id
-                  AND s.guild_id = ?
-                  AND d.phase IN ('CHECK', 'WATCH', 'WAIT_WEBHOOK', 'FAILED')
-                """, guildId);
-        db.update("DELETE FROM youtube_notification_source WHERE guild_id = ?", guildId);
-    }
-
-    @Transactional(timeout = 5)
     int rebindOrigin(String webhookBaseUrl, Instant now, Supplier<UUID> callbackIds, Supplier<String> secrets) {
         String prefix = webhookBaseUrl + "/";
         if (!Boolean.TRUE.equals(db.queryForObject(
@@ -244,18 +254,23 @@ public class YouTubeNotificationsRepository {
     }
 
     @Transactional(timeout = 5)
-    int clearOriginCallbacks(Instant now) {
+    int clearOriginCallbacks(Instant now, Supplier<UUID> callbackIds, Supplier<String> secrets) {
         var sources = db.query("""
                 SELECT * FROM youtube_notification_source
-                WHERE requested_at IS NOT NULL OR lease_expires_at IS NOT NULL
+                WHERE left(callback_url, ?) <> ?
                 ORDER BY id
                 FOR UPDATE
-                """, SOURCE);
+                """, SOURCE, PENDING_CALLBACK_PREFIX.length(), PENDING_CALLBACK_PREFIX);
         for (var source : sources) {
             scheduleCleanup(source, now);
+            UUID nextCallbackId = callbackIds.get();
+            String nextSecret = secrets.get();
             db.update("""
                     UPDATE youtube_notification_source
-                    SET pending_action = 'REBIND',
+                    SET callback_id = ?,
+                        callback_url = ?,
+                        signing_secret = ?,
+                        pending_action = 'REBIND',
                         lease_expires_at = NULL,
                         renew_at = NULL,
                         requested_at = NULL,
@@ -263,30 +278,10 @@ public class YouTubeNotificationsRepository {
                         failure_count = 0,
                         subscription_error = NULL
                     WHERE id = ?
-                    """, Timestamp.from(now), source.id());
+                    """, nextCallbackId, PENDING_CALLBACK_PREFIX + nextCallbackId, nextSecret,
+                    Timestamp.from(now), source.id());
         }
         return sources.size();
-    }
-
-    private void scheduleCleanup(Source source, Instant now) {
-        Instant cleanupExpiry;
-        if (source.expiresAt() != null) {
-            if (!source.expiresAt().isAfter(now)) {
-                return;
-            }
-            cleanupExpiry = source.expiresAt();
-        } else if (source.requestedAt() != null) {
-            cleanupExpiry = now.plus(UNVERIFIED_CLEANUP_TTL);
-        } else {
-            return;
-        }
-        db.update("""
-                INSERT INTO youtube_subscription_cleanup
-                    (callback_id, youtube_channel_id, callback_url, expires_at, next_request_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT (callback_id) DO NOTHING
-                """, source.callbackId(), source.channelId(), source.callbackUrl(),
-                Timestamp.from(cleanupExpiry), Timestamp.from(now));
     }
 
     Set<UUID> uncertainSources(UUID enrollment) {
@@ -446,11 +441,12 @@ public class YouTubeNotificationsRepository {
                 """, error, Timestamp.from(retryAt), callbackId, Timestamp.from(expectedRequestedAt)) == 1;
     }
 
-    boolean completeCleanup(UUID callbackId, String channelId) {
+    boolean completeCleanup(UUID callbackId, String channelId, Instant now) {
         return db.update("""
                 DELETE FROM youtube_subscription_cleanup
                 WHERE callback_id = ? AND youtube_channel_id = ?
-                """, callbackId, channelId) == 1;
+                  AND requested_at IS NOT NULL AND expires_at > ?
+                """, callbackId, channelId, Timestamp.from(now)) == 1;
     }
 
     @Transactional(timeout = 5)
@@ -476,14 +472,21 @@ public class YouTubeNotificationsRepository {
                 """, nextFailures, Timestamp.from(nextRetry), row.id()) == 1;
     }
 
+    @Transactional(timeout = 5)
     void resetBackoffForConfigChange(Instant now) {
         Timestamp ts = Timestamp.from(now);
         db.update("""
-                UPDATE youtube_notification_source
+                WITH locked AS (
+                    SELECT id FROM youtube_notification_source
+                    WHERE pending_action <> 'NONE'
+                    ORDER BY id
+                    FOR UPDATE
+                )
+                UPDATE youtube_notification_source s
                 SET next_request_at = ?,
-                    failure_count = 0,
-                    requested_at = NULL
-                WHERE pending_action <> 'NONE'
+                    failure_count = 0
+                FROM locked
+                WHERE locked.id = s.id
                 """, ts);
     }
 
@@ -491,19 +494,32 @@ public class YouTubeNotificationsRepository {
     void resetRetriesNow(Instant now) {
         Timestamp ts = Timestamp.from(now);
         db.update("""
-                UPDATE youtube_notification_source
-                SET next_request_at = ?,
-                    requested_at = NULL
-                WHERE pending_action <> 'NONE'
-                   OR (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-                   OR (renew_at IS NOT NULL AND renew_at <= ?)
+                WITH locked AS (
+                    SELECT id FROM youtube_notification_source
+                    WHERE failure_count > 0
+                       OR (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                       OR (pending_action <> 'NONE' AND next_request_at > ?)
+                    ORDER BY id
+                    FOR UPDATE
+                )
+                UPDATE youtube_notification_source s
+                SET next_request_at = ?
+                FROM locked
+                WHERE locked.id = s.id
                 """, ts, ts, ts);
         db.update("""
-                UPDATE youtube_subscription_cleanup
-                SET next_request_at = ?,
-                    requested_at = NULL
-                WHERE expires_at > ?
-                """, ts, ts);
+                WITH locked AS (
+                    SELECT callback_id FROM youtube_subscription_cleanup
+                    WHERE expires_at > ?
+                      AND (failure_count > 0 OR next_request_at > ?)
+                    ORDER BY callback_id
+                    FOR UPDATE
+                )
+                UPDATE youtube_subscription_cleanup c
+                SET next_request_at = ?
+                FROM locked
+                WHERE locked.callback_id = c.callback_id
+                """, ts, ts, ts);
     }
 
     HealthCounts healthCounts(Instant now) {
@@ -523,36 +539,28 @@ public class YouTubeNotificationsRepository {
                     COUNT(*) FILTER (
                         WHERE s.failure_count > 0
                            OR (s.lease_expires_at IS NOT NULL AND s.lease_expires_at <= ?)
-                    ) AS failing_count,
-                    COUNT(*) FILTER (
-                        WHERE s.failure_count > 0
-                           OR (s.lease_expires_at IS NOT NULL AND s.lease_expires_at <= ?)
-                           OR (s.pending_action <> 'NONE' AND (s.next_request_at > ? OR s.requested_at IS NOT NULL))
-                    ) AS waiting_retry_count
+                    ) AS failing_count
                 FROM youtube_notification_source s
                 JOIN guild_claim c USING (guild_id, enrollment)
                 WHERE c.state = 'ACTIVE'
                 """, (rs, _) -> new int[] {
                 rs.getInt("active_count"),
                 rs.getInt("syncing_count"),
-                rs.getInt("failing_count"),
-                rs.getInt("waiting_retry_count")
-        }, ts, ts, ts, ts, ts);
+                rs.getInt("failing_count")
+        }, ts, ts, ts);
         var cleanupCounts = db.queryForObject("""
                 SELECT
                     COUNT(*) FILTER (WHERE failure_count = 0) AS pending_count,
-                    COUNT(*) FILTER (WHERE failure_count > 0) AS failing_count,
-                    COUNT(*) FILTER (WHERE failure_count > 0 OR next_request_at > ? OR requested_at IS NOT NULL) AS waiting_retry_count
+                    COUNT(*) FILTER (WHERE failure_count > 0) AS failing_count
                 FROM youtube_subscription_cleanup
                 WHERE expires_at > ?
                 """, (rs, _) -> new int[] {
                 rs.getInt("pending_count"),
-                rs.getInt("failing_count"),
-                rs.getInt("waiting_retry_count")
-        }, ts, ts);
+                rs.getInt("failing_count")
+        }, ts);
         return new HealthCounts(
-                sourceCounts[0], sourceCounts[1], sourceCounts[2], sourceCounts[3],
-                cleanupCounts[0], cleanupCounts[1], cleanupCounts[2]);
+                sourceCounts[0], sourceCounts[1], sourceCounts[2], sourceCounts[2],
+                cleanupCounts[0], cleanupCounts[1], cleanupCounts[1]);
     }
 
     @Transactional(timeout = 5)
@@ -565,27 +573,6 @@ public class YouTubeNotificationsRepository {
         if (active.isEmpty()) return;
         for (String videoId : videoIds) receiveVideo(id, videoId, now);
     }
-
-    private void receiveVideo(UUID id, String videoId, Instant now) {
-        db.update("""
-                INSERT INTO youtube_delivery (enrollment, youtube_channel_id, video_id, source_id, phase, next_at)
-                SELECT s.enrollment, s.youtube_channel_id, ?, s.id, 'CHECK', ?
-                FROM youtube_notification_source s JOIN guild_claim c USING (guild_id, enrollment)
-                WHERE s.id = ? AND c.state = 'ACTIVE' AND s.lease_expires_at > ?
-                ON CONFLICT (enrollment, youtube_channel_id, video_id) DO UPDATE
-                SET source_id = EXCLUDED.source_id, phase = 'CHECK', next_at = EXCLUDED.next_at, send_failures = 0,
-                    attempt_id = NULL, watch_until = NULL
-                WHERE youtube_delivery.phase IN ('WAIT_WEBHOOK', 'FAILED')
-                   OR youtube_delivery.phase = 'WATCH'
-                   OR (youtube_delivery.phase = 'CHECK' AND youtube_delivery.attempt_id IS NOT NULL)
-                   OR (youtube_delivery.source_id <> EXCLUDED.source_id AND youtube_delivery.phase = 'CHECK')
-                """, videoId, Timestamp.from(now), id, Timestamp.from(now));
-    }
-
-    enum Phase { CHECK, WATCH, SENDING, SENT, WAIT_WEBHOOK, UNCERTAIN, FAILED }
-
-    record Delivery(UUID sourceId, String videoId, Phase phase, UUID attemptId, @Nullable Instant watchUntil,
-                    @Nullable Instant sendStartedAt, @Nullable String discordChannelId) {}
 
     Optional<Delivery> claimDelivery(Instant now, Instant retryAt) {
         return db.query("""
@@ -648,9 +635,45 @@ public class YouTubeNotificationsRepository {
                 """, Timestamp.from(next), maxAttempts, delivery.sourceId(), delivery.videoId(), delivery.attemptId());
     }
 
-    private record FailureRow(UUID id, int failureCount) {}
-
-    static @Nullable Instant instant(@Nullable Timestamp timestamp) {
-        return timestamp == null ? null : timestamp.toInstant();
+    private void scheduleCleanup(Source source, Instant now) {
+        if (source.callbackUrl().startsWith(PENDING_CALLBACK_PREFIX)) {
+            return;
+        }
+        Instant cleanupExpiry;
+        if (source.expiresAt() != null) {
+            if (!source.expiresAt().isAfter(now)) {
+                return;
+            }
+            cleanupExpiry = source.expiresAt();
+        } else if (source.requestedAt() != null) {
+            cleanupExpiry = now.plus(UNVERIFIED_CLEANUP_TTL);
+        } else {
+            return;
+        }
+        db.update("""
+                INSERT INTO youtube_subscription_cleanup
+                    (callback_id, youtube_channel_id, callback_url, expires_at, next_request_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (callback_id) DO NOTHING
+                """, source.callbackId(), source.channelId(), source.callbackUrl(),
+                Timestamp.from(cleanupExpiry), Timestamp.from(now));
     }
+
+    private void receiveVideo(UUID id, String videoId, Instant now) {
+        db.update("""
+                INSERT INTO youtube_delivery (enrollment, youtube_channel_id, video_id, source_id, phase, next_at)
+                SELECT s.enrollment, s.youtube_channel_id, ?, s.id, 'CHECK', ?
+                FROM youtube_notification_source s JOIN guild_claim c USING (guild_id, enrollment)
+                WHERE s.id = ? AND c.state = 'ACTIVE' AND s.lease_expires_at > ?
+                ON CONFLICT (enrollment, youtube_channel_id, video_id) DO UPDATE
+                SET source_id = EXCLUDED.source_id, phase = 'CHECK', next_at = EXCLUDED.next_at, send_failures = 0,
+                    attempt_id = NULL, watch_until = NULL
+                WHERE youtube_delivery.phase IN ('WAIT_WEBHOOK', 'FAILED')
+                   OR youtube_delivery.phase = 'WATCH'
+                   OR (youtube_delivery.phase = 'CHECK' AND youtube_delivery.attempt_id IS NOT NULL)
+                   OR (youtube_delivery.source_id <> EXCLUDED.source_id AND youtube_delivery.phase = 'CHECK')
+                """, videoId, Timestamp.from(now), id, Timestamp.from(now));
+    }
+
+    private record FailureRow(UUID id, int failureCount) {}
 }

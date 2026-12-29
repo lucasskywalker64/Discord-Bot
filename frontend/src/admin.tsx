@@ -300,12 +300,15 @@ function YouTubeSubscriptionsHealth({ csrf, refreshKey }: {
 }) {
   const [health, setHealth] = useState<YouTubeHealth>();
   const [error, setError] = useState("");
+  const [retryError, setRetryError] = useState("");
   const [notice, setNotice] = useState("");
   const [retrying, setRetrying] = useState(false);
 
   useEffect(() => {
     let active = true;
     let timer: number | undefined;
+    setNotice("");
+    setRetryError("");
 
     async function refresh() {
       try {
@@ -321,23 +324,23 @@ function YouTubeSubscriptionsHealth({ csrf, refreshKey }: {
       }
     }
 
-    if (!retrying) void refresh();
+    void refresh();
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [refreshKey, retrying]);
+  }, [refreshKey]);
 
   async function retryNow() {
     setRetrying(true);
-    setError("");
+    setRetryError("");
     setNotice("");
     try {
       const next = await adminRequest<YouTubeHealth>("youtube/subscriptions/retry", "", csrf);
       setHealth(next);
       setNotice("YouTube subscription retry triggered.");
     } catch {
-      setError("Could not trigger a YouTube subscription retry. Try again.");
+      setRetryError("Could not trigger a YouTube subscription retry. Try again.");
     } finally {
       setRetrying(false);
     }
@@ -362,6 +365,7 @@ function YouTubeSubscriptionsHealth({ csrf, refreshKey }: {
         <div><dt>Failing hub cleanups</dt><dd>{health.failingCleanups}</dd></div>
       </dl>
       {error && <p role="alert" className="form-error">{error}</p>}
+      {retryError && <p role="alert" className="form-error">{retryError}</p>}
       {notice && <p role="status" className="saved">{notice}</p>}
       {health.retryAvailable && (
         <div className="form-actions">

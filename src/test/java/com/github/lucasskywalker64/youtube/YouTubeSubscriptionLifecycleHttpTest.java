@@ -110,6 +110,11 @@ class YouTubeSubscriptionLifecycleHttpTest {
                     subscriptions.requestPending();
                     initialSub = youtube.requests.getLast();
                     assertEquals("subscribe", initialSub.mode());
+                    // During normal initial sync, Retry now is not shown before any failure occurs.
+                    var healthInitialSync = JSON.readTree(admin.get("/admin/api/youtube/subscriptions").body());
+                    assertEquals("SYNCING", healthInitialSync.path("status").asString());
+                    assertFalse(healthInitialSync.path("retryAvailable").asBoolean());
+
                     assertEquals(200, userA.confirmSubscribe(initialSub, 7200).statusCode());
 
                     // Unsolicited subscribe or unsubscribe challenges on an active subscription are rejected.
@@ -127,18 +132,34 @@ class YouTubeSubscriptionLifecycleHttpTest {
                     subscriptions.requestPending();
                     assertEquals(1, youtube.requests.size());
 
-                    // Renewal still runs while Bot presence is absent so reinviting resumes automatically.
+                    // Uninterrupted on-time renewal while Bot presence is absent: reuses callback & topic and extends lease cleanly.
                     app.getBean(ConfiguredGuilds.class).membership("111", false);
-                    // Entering the 20% renewal window with hub failing: active lease stays usable and guild UI stays ACTIVE.
                     clock.set(START.plusSeconds(5760));
+                    subscriptions.requestPending();
+                    assertEquals(2, youtube.requests.size());
+                    var onTimeRenew = youtube.requests.getLast();
+                    assertEquals("subscribe", onTimeRenew.mode());
+                    assertEquals(initialSub.callback(), onTimeRenew.callback());
+                    assertEquals(initialSub.topic(), onTimeRenew.topic());
+                    assertEquals(200, userA.confirmSubscribe(onTimeRenew, 7200).statusCode());
+                    app.getBean(ConfiguredGuilds.class).membership("111", true);
+                    var healthRenewed = JSON.readTree(admin.get("/admin/api/youtube/subscriptions").body());
+                    assertEquals("HEALTHY", healthRenewed.path("status").asString());
+                    assertFalse(healthRenewed.path("retryAvailable").asBoolean());
+
+                    // Next renewal window (START + 5760 + 5760 = START + 11520s) with hub failing:
+                    // active lease stays usable, backoff suppresses premature retry, and guild UI stays ACTIVE.
+                    Instant secondRenewAt = START.plusSeconds(11520);
+                    clock.set(secondRenewAt);
                     youtube.subscribeStatus = 503;
                     subscriptions.requestPending();
-                    app.getBean(ConfiguredGuilds.class).membership("111", true);
-                    assertEquals(2, youtube.requests.size());
-                    var renewReq = youtube.requests.getLast();
-                    assertEquals("subscribe", renewReq.mode());
-                    assertEquals(initialSub.callback(), renewReq.callback());
-                    assertEquals(initialSub.topic(), renewReq.topic());
+                    assertEquals(3, youtube.requests.size());
+                    clock.set(secondRenewAt.plusSeconds(2));
+                    subscriptions.requestPending();
+                    assertEquals(3, youtube.requests.size(), "backoff should suppress retry before 4s elapses");
+                    clock.set(secondRenewAt.plusSeconds(4));
+                    subscriptions.requestPending();
+                    assertEquals(4, youtube.requests.size());
 
                     var guildDuringFailure = findFollow(userA.get(GUILD_A_PATH), ONE);
                     assertEquals("ACTIVE", guildDuringFailure.path("status").asString());
@@ -159,7 +180,7 @@ class YouTubeSubscriptionLifecycleHttpTest {
                     youtube.subscribeStatus = 202;
                     var retryResp = admin.json("POST", "/admin/api/youtube/subscriptions/retry", Map.of());
                     assertEquals(200, retryResp.statusCode(), retryResp::body);
-                    assertEquals(3, youtube.requests.size());
+                    assertEquals(5, youtube.requests.size());
                     assertEquals(204, userA.deny(initialSub).statusCode());
 
                     // Denial during renewal still preserves the unexpired lease and keeps guild status ACTIVE.
@@ -167,15 +188,17 @@ class YouTubeSubscriptionLifecycleHttpTest {
                     assertEquals("ACTIVE", guildAfterDeny.path("status").asString());
                     assertTrue(guildAfterDeny.path("problem").isNull());
 
-                    // Queue an upcoming live stream before lease expiry; verify it still delivers after expiry (Q8).
-                    youtube.video("queuedlive1", ONE, "upcoming", START.plusSeconds(10), START.plusSeconds(7300));
+                    // Queue an upcoming live stream before lease expiry (START + 5760 + 7200 = START + 12960s);
+                    // verify it still delivers after expiry (Q8).
+                    Instant afterExpiry = START.plusSeconds(13060);
+                    youtube.video("queuedlive1", ONE, "upcoming", START.plusSeconds(10), afterExpiry);
                     assertEquals(204, userA.feed(initialSub, ONE, "queuedlive1", initialSub.secret()).statusCode());
                     app.getBean(YouTubeDeliveryWorker.class).processDue();
                     assertEquals(1, gateway.content("601").size());
 
-                    // Advance past lease expiry (7200s): new webhooks rejected, guild sees FAILED with plain copy,
+                    // Advance past lease expiry: new webhooks rejected, guild sees FAILED with plain copy,
                     // while already-queued upcoming stream still announces when it goes live.
-                    clock.set(START.plusSeconds(7300));
+                    clock.set(afterExpiry);
                     assertEquals(404, userA.feed(initialSub, ONE, "expiredvid1", initialSub.secret()).statusCode());
                     var guildExpired = findFollow(userA.get(GUILD_A_PATH), ONE);
                     assertEquals("FAILED", guildExpired.path("status").asString());
@@ -184,7 +207,7 @@ class YouTubeSubscriptionLifecycleHttpTest {
                     assertFalse(problemText.toLowerCase().contains("websub"));
                     assertFalse(problemText.toLowerCase().contains("lease"));
 
-                    youtube.video("queuedlive1", ONE, "live", START.plusSeconds(10), START.plusSeconds(7300));
+                    youtube.video("queuedlive1", ONE, "live", START.plusSeconds(10), afterExpiry);
                     app.getBean(YouTubeDeliveryWorker.class).processDue();
                     assertEquals(2, gateway.content("601").size());
                     assertTrue(gateway.content("601").getLast().contains("queuedlive1"));
@@ -192,7 +215,7 @@ class YouTubeSubscriptionLifecycleHttpTest {
             }
 
             // Restart against the same PostgreSQL container and verify deterministic recovery + preserved upload cutoff.
-            clock.set(START.plusSeconds(7500));
+            clock.set(START.plusSeconds(13300));
             try (var restarted = startApp(postgres, discord, youtube, clock, gateway, publicPort, adminPort, true)) {
                 restarted.getBean(ConfiguredGuilds.class).membership("111", true);
                 try (var admin = new Browser("http://127.0.0.1:" + adminPort);
@@ -289,6 +312,8 @@ class YouTubeSubscriptionLifecycleHttpTest {
                     assertEquals(0, gateway.content("602").size());
                     assertEquals(404, userA.feed(aTwo, TWO, "removedvid1", aTwo.secret()).statusCode());
                     assertEquals(404, userA.confirmSubscribe(aTwo, 3600).statusCode());
+                    // Unsolicited unsubscribe challenge before any outbound unsubscribe request is rejected.
+                    assertEquals(404, userA.confirmUnsubscribe(aTwo).statusCode());
 
                     youtube.unsubscribeStatus = 503;
                     subscriptions.requestPending();
@@ -336,7 +361,8 @@ class YouTubeSubscriptionLifecycleHttpTest {
                     app.getBean(YouTubeDeliveryWorker.class).processDue();
                     assertEquals(1, gateway.content("701").size());
 
-                    // Clear YouTube API key (disable YouTube): Guild B shows DISABLED, while detached Guild A's
+                    // Clear YouTube API key (disable YouTube): Guild B shows DISABLED, admin health reports SYNCING
+                    // (then DISABLED even after lease expiry, never false DEGRADED), while detached Guild A's
                     // queued hub cleanups STILL drain (Q7).
                     assertEquals(200, admin.json("POST", "/admin/api/configuration/youtube", Map.of("action", "CLEAR")).statusCode());
                     var bDisabled = findFollow(userB.get(GUILD_B_PATH), ONE);
@@ -349,11 +375,36 @@ class YouTubeSubscriptionLifecycleHttpTest {
                     assertEquals(200, userA.confirmUnsubscribe(aOne).statusCode());
                     assertEquals(200, userA.confirmUnsubscribe(aTwoReadded).statusCode());
 
-                    // Re-enable YouTube, complete Guild A departure, re-enroll Guild A, add @two with short lease,
-                    // then perform #88 Guild replacement (111 -> 333) and verify cleanup is scheduled and survives restart.
+                    // Even if Guild B's lease expires while YouTube is disabled, admin health stays DISABLED (not DEGRADED).
+                    Instant beforeDisabledExpiry = clock.instant();
+                    clock.set(beforeDisabledExpiry.plusSeconds(4000));
+                    var healthDisabledExpired = JSON.readTree(admin.get("/admin/api/youtube/subscriptions").body());
+                    assertEquals("DISABLED", healthDisabledExpired.path("status").asString());
+                    assertFalse(healthDisabledExpired.path("retryAvailable").asBoolean());
+                    clock.set(beforeDisabledExpiry);
+
+                    // Administrator guild release on Guild B stops Guild B's delivery immediately and schedules hub cleanup.
                     assertEquals(200, admin.json("POST", "/admin/api/configuration/youtube",
                             Map.of("action", "REPLACE", "value", API_KEY)).statusCode());
-                    // Let GuildProgress finish leaving 111, then simulate re-inviting the bot so 101 can re-enroll 111 and replace it with 333.
+                    discord.guildOwners.put("222", "303");
+                    discord.discovery = "[{\"id\":\"222\",\"name\":\"Second\",\"owner\":true}]";
+                    try (var newOwnerB = new Browser("http://127.0.0.1:" + publicPort)) {
+                        newOwnerB.authenticate("/dashboard/api/sign-in", "303");
+                        var reqRelease = newOwnerB.postForm("/dashboard/api/guilds/request-release", Map.of("id", "222"));
+                        assertEquals(303, reqRelease.statusCode());
+                        String releaseState = parameters(URI.create(reqRelease.headers().firstValue("Location").orElseThrow()).getRawQuery()).get("state");
+                        assertEquals(303, newOwnerB.get("/dashboard/oauth/discord/callback?code=303&state=" + encode(releaseState)).statusCode());
+                    }
+                    var releaseId = JSON.readTree(admin.get("/admin/api/accounts/releases").body()).path(0).path("id").asString();
+                    assertEquals(204, admin.json("POST", "/admin/api/accounts/releases/" + releaseId,
+                            Map.of("approve", true, "password", "isolated test passphrase", "reason", "Owner verified")).statusCode());
+                    assertEquals(404, userB.feed(bOne, ONE, "afterrel001", bOne.secret()).statusCode());
+                    subscriptions.requestPending();
+                    assertTrue(youtube.requests.stream().anyMatch(r -> "unsubscribe".equals(r.mode()) && r.callback().equals(bOne.callback())));
+                    assertEquals(200, userB.confirmUnsubscribe(bOne).statusCode());
+
+                    // Complete Guild A departure, re-enroll Guild A, verify 24h unverified cleanup cap,
+                    // then perform #88 Guild replacement (111 -> 333) and verify cleanup survives restart.
                     invokeGuildProgress(app);
                     discord.guildOwners.put("111", "101");
 
@@ -361,6 +412,19 @@ class YouTubeSubscriptionLifecycleHttpTest {
                     try (var userAReplace = new Browser("http://127.0.0.1:" + publicPort)) {
                         String secondEnrollmentA = userAReplace.enroll("101", "111");
                         routing.membership("111", true);
+
+                        // Remove an unverified source after subscribe POST: cleanup has a 24h cap.
+                        assertEquals(200, userAReplace.add(GUILD_A_PATH, secondEnrollmentA, "@one", "601", "Unverified", null).statusCode());
+                        subscriptions.requestPending();
+                        assertEquals(200, userAReplace.json("DELETE", GUILD_A_PATH + "/" + ONE + "?enrollment=" + secondEnrollmentA, null).statusCode());
+                        Instant unverifiedRemovedAt = clock.instant();
+                        clock.set(unverifiedRemovedAt.plus(Duration.ofHours(23)).plus(Duration.ofMinutes(59)));
+                        assertEquals(1, JSON.readTree(admin.get("/admin/api/youtube/subscriptions").body()).path("pendingCleanups").asInt());
+                        clock.set(unverifiedRemovedAt.plus(Duration.ofHours(24)).plusSeconds(1));
+                        subscriptions.requestPending();
+                        assertEquals(0, JSON.readTree(admin.get("/admin/api/youtube/subscriptions").body()).path("pendingCleanups").asInt());
+                        clock.set(unverifiedRemovedAt);
+
                         assertEquals(200, userAReplace.add(GUILD_A_PATH, secondEnrollmentA, "@two", "602", "Before replace", null).statusCode());
                         subscriptions.requestPending();
                         replaceSub = youtube.requests.stream()
@@ -511,8 +575,10 @@ class YouTubeSubscriptionLifecycleHttpTest {
                 }
             }
 
-            // Restart after origin change: new-origin callbacks remain active and deliver normally.
+            // Restart after origin change: new-origin callbacks remain active, deliver normally,
+            // and clearing then restoring the same public base URL rotates callbacks without colliding with pending cleanups.
             try (var restarted = startApp(postgres, discord, youtube, clock, gateway, publicPort, adminPort, true);
+                 var admin = new Browser("http://127.0.0.1:" + adminPort);
                  var client = new Browser("http://localhost:" + publicPort)) {
                 restarted.getBean(ConfiguredGuilds.class).membership("111", true);
                 youtube.video("afterboot01", ONE, "none", START.plusSeconds(605), null);
@@ -520,6 +586,33 @@ class YouTubeSubscriptionLifecycleHttpTest {
                 restarted.getBean(YouTubeDeliveryWorker.class).processDue();
                 assertEquals(3, gateway.content("601").size());
                 assertTrue(gateway.content("601").getLast().contains("afterboot01"));
+
+                // Clear YouTube key + Discord OAuth, clear publicUrl, then restore the exact same origin2 + YouTube key:
+                // rotated callbacks must differ from newOne/newTwo so pending cleanups cannot collide with new subscriptions.
+                assertEquals(204, admin.postForm("/admin/api/login",
+                        Map.of("username", "test-admin", "password", "isolated test passphrase")).statusCode());
+                assertEquals(200, admin.json("POST", "/admin/api/configuration/youtube", Map.of("action", "CLEAR")).statusCode());
+                assertEquals(200, admin.json("POST", "/admin/api/configuration/discord", JSON.readTree("""
+                        {"botEnabled":true,"botToken":{"action":"KEEP"},
+                         "oauthEnabled":false,"clientId":"test-client","clientSecret":{"action":"KEEP"}}
+                        """)).statusCode());
+                assertEquals(200, admin.json("POST", "/admin/api/configuration/deployment", Map.of("publicUrl", "")).statusCode());
+                assertEquals(200, admin.json("POST", "/admin/api/configuration/deployment",
+                        Map.of("publicUrl", "http://localhost:" + publicPort)).statusCode());
+                assertEquals(200, admin.json("POST", "/admin/api/configuration/youtube",
+                        Map.of("action", "REPLACE", "value", API_KEY)).statusCode());
+
+                youtube.requests.clear();
+                restarted.getBean(YouTubeSubscriptions.class).requestPending();
+                var restoredOne = youtube.requests.stream()
+                        .filter(r -> "subscribe".equals(r.mode()) && r.topic().endsWith(ONE))
+                        .findFirst().orElseThrow();
+                assertNotEquals(newOne.callback(), restoredOne.callback());
+                assertTrue(youtube.requests.stream()
+                        .anyMatch(r -> "unsubscribe".equals(r.mode()) && r.callback().equals(newOne.callback())));
+                assertEquals(200, client.confirmSubscribe(restoredOne, 7200).statusCode());
+                assertEquals(200, client.confirmUnsubscribe(newOne).statusCode());
+                assertEquals(404, client.confirmUnsubscribe(restoredOne).statusCode());
             }
         }
     }
@@ -610,7 +703,7 @@ class YouTubeSubscriptionLifecycleHttpTest {
     }
 
     private static JsonNode findFollow(HttpResponse<String> response, String channel) {
-        assertEquals(200, response.statusCode(), response.body());
+        assertEquals(200, response.statusCode(), response::body);
         for (var item : JSON.readTree(response.body()).path("follows")) {
             if (channel.equals(item.path("channelId").asString())) return item;
         }
