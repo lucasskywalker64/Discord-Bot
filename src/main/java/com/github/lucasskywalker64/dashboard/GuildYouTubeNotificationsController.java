@@ -47,7 +47,7 @@ class GuildYouTubeNotificationsController {
                           @RequestBody AddRequest request) {
         if (request.enrollment() == null || request.source() == null) return invalidRequest();
         return respond(settings.add(access(principal, guildId, request.enrollment()), directory,
-                request.source(), new Fields(request.destinationId(), request.message(), request.roleId())));
+                request.source(), new Fields(request.destinationId(), request.message(), request.roleId(), true)));
     }
 
     @PutMapping("/{channelId}")
@@ -55,8 +55,10 @@ class GuildYouTubeNotificationsController {
                            @PathVariable String guildId, @PathVariable String channelId,
                            @RequestBody EditRequest request) {
         if (request.enrollment() == null || request.version() == null) return invalidRequest();
+        boolean roleSpecified = request.roleId() != null || Boolean.TRUE.equals(request.clearRole());
+        String roleId = Boolean.TRUE.equals(request.clearRole()) ? null : request.roleId();
         return respond(settings.edit(access(principal, guildId, request.enrollment()), directory,
-                channelId, request.version(), new Fields(request.destinationId(), request.message(), request.roleId())));
+                channelId, request.version(), new Fields(request.destinationId(), request.message(), roleId, roleSpecified)));
     }
 
     @DeleteMapping("/{channelId}")
@@ -96,5 +98,5 @@ class GuildYouTubeNotificationsController {
                       @Nullable String message, @Nullable String roleId) {}
 
     record EditRequest(@Nullable UUID enrollment, @Nullable Integer version, @Nullable String destinationId,
-                       @Nullable String message, @Nullable String roleId) {}
+                       @Nullable String message, @Nullable String roleId, @Nullable Boolean clearRole) {}
 }

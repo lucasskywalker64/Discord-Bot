@@ -50,6 +50,40 @@ class JdaTwitchAnnouncementGatewayTest {
         assertEquals("@everyone Hey live!", JdaTwitchAnnouncementGateway.buildLiveContent("111", "111", "Hey live!"));
         assertEquals("<@&5001> Hey live!", JdaTwitchAnnouncementGateway.buildLiveContent("111", "5001", "Hey live!"));
         assertEquals("Hey live!", JdaTwitchAnnouncementGateway.buildLiveContent("111", null, "Hey live!"));
+        assertEquals("@everyone", JdaTwitchAnnouncementGateway.buildLiveContent("111", "111", ""));
+        assertEquals("<@&5001>", JdaTwitchAnnouncementGateway.buildLiveContent("111", "5001", ""));
+        assertEquals("", JdaTwitchAnnouncementGateway.buildLiveContent("111", null, ""));
+    }
+
+    @Test
+    void sendLiveAnnouncementUsesEmbedOnlyWhenMessageAndRoleAreOmitted() {
+        var lifecycle = mock(DiscordLifecycle.class);
+        var guild = mock(Guild.class);
+        var jda = mock(JDA.class);
+        var self = mock(SelfUser.class);
+        var channel = mock(GuildMessageChannel.class);
+        var createAction = mock(MessageCreateAction.class, RETURNS_SELF);
+        var message = mock(Message.class);
+
+        when(lifecycle.guildById("111")).thenReturn(guild);
+        when(guild.getChannelById(GuildMessageChannel.class, "6001")).thenReturn(channel);
+        when(guild.getJDA()).thenReturn(jda);
+        when(jda.getSelfUser()).thenReturn(self);
+        when(self.getName()).thenReturn("DiscordBot");
+        when(channel.sendMessageEmbeds(any(MessageEmbed.class))).thenReturn(createAction);
+        when(createAction.complete()).thenReturn(message);
+        when(message.getId()).thenReturn("msg-empty");
+
+        var gateway = new JdaTwitchAnnouncementGateway(lifecycle);
+        var payload = new LivePayload(
+                "alpha_tv", "AlphaTV", "https://cdn.example/avatar.png",
+                "Speedrun Practice", "Elden Ring", "https://cdn.example/box.jpg",
+                "https://cdn.example/thumb.jpg", "", null,
+                Instant.parse("2026-12-27T12:00:00Z"));
+
+        var result = gateway.sendLiveAnnouncement("111", "6001", payload);
+        assertEquals("msg-empty", assertInstanceOf(SendResult.Sent.class, result).messageId());
+        verify(channel).sendMessageEmbeds(any(MessageEmbed.class));
     }
 
     @Test

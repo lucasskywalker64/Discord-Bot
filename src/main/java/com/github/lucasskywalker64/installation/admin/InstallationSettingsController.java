@@ -9,6 +9,7 @@ import com.github.lucasskywalker64.installation.InstallationConfiguration.Storag
 import com.github.lucasskywalker64.installation.InstallationConfiguration.TwitchUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.InstallationSetup;
+import org.jspecify.annotations.Nullable;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -39,7 +40,7 @@ class InstallationSettingsController {
 
     @PostMapping("/setup/providers")
     Snapshot setupProviders(@RequestBody ProvidersUpdate update) {
-        return setup.saveProviders(update.discord(), update.twitch());
+        return setup.saveProviders(update.discord(), update.twitch(), update.youtube());
     }
 
     @PostMapping("/setup/deployment")
@@ -63,12 +64,8 @@ class InstallationSettingsController {
     }
 
     @PostMapping("/configuration/youtube")
-    ResponseEntity<?> saveYouTube(@RequestBody SecretUpdate update) {
-        var result = configuration.updateYouTube(update);
-        if (!result.errors().isEmpty()) {
-            return ResponseEntity.badRequest().body(new ValidationErrors(result.errors(), Map.of()));
-        }
-        return ResponseEntity.ok(result.configuration());
+    Snapshot saveYouTube(@RequestBody SecretUpdate update) {
+        return setup.updateYouTube(update);
     }
 
     @PostMapping("/configuration/deployment")
@@ -116,7 +113,7 @@ class InstallationSettingsController {
                             Map<String, ProviderCheck> providerChecks) {
     }
 
-    record ProvidersUpdate(DiscordUpdate discord, TwitchUpdate twitch) {
+    record ProvidersUpdate(DiscordUpdate discord, TwitchUpdate twitch, @Nullable SecretUpdate youtube) {
     }
 
     record DeploymentUpdate(String publicUrl) {

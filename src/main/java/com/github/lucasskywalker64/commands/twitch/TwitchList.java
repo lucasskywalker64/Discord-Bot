@@ -91,7 +91,10 @@ public class TwitchList implements SubcommandModule {
             };
             String name = follow.login() + " (" + follow.twitchUserId() + ")";
             String message = follow.message().replace("\\r\\n", "\n").replace("\\n", "\n");
-            String value = "Channel: %s\nRole: %s\nStatus: %s\nMessage:\n%s"
+            String value = message.isEmpty()
+                    ? "Channel: %s\nRole: %s\nStatus: %s\nMessage: None"
+                    .formatted(channelDisplay, roleDisplay, statusDisplay)
+                    : "Channel: %s\nRole: %s\nStatus: %s\nMessage:\n%s"
                     .formatted(channelDisplay, roleDisplay, statusDisplay, message);
             fields.add(new RawField(name, value));
             totalNamesLength += name.length();

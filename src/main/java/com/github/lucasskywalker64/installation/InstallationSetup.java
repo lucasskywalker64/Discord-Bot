@@ -2,11 +2,13 @@ package com.github.lucasskywalker64.installation;
 
 import com.github.lucasskywalker64.installation.InstallationConfiguration.DiscordUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.ProviderCheck;
+import com.github.lucasskywalker64.installation.InstallationConfiguration.SecretUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.SetupStep;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.Snapshot;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.StorageUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.TwitchUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfiguration.UpdateResult;
+import org.jspecify.annotations.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -15,6 +17,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -35,16 +38,19 @@ public class InstallationSetup {
         this.transactions.setTimeout(5);
     }
 
-    public Snapshot saveProviders(DiscordUpdate discord, TwitchUpdate twitch) {
+    public Snapshot saveProviders(DiscordUpdate discord, TwitchUpdate twitch, @Nullable SecretUpdate youtube) {
         if (discord == null || twitch == null) {
             throw new Rejected(Map.of("providers", "Supply the Discord and Twitch settings."));
         }
         if (!discord.botEnabled()) {
             throw new Rejected(Map.of("discord.botEnabled", "Enable the Discord bot to complete setup."));
         }
-        return saveVerified(IN_PROGRESS, discord, twitch, null, () -> {
+        return saveVerified(IN_PROGRESS, discord, twitch, youtube, null, () -> {
             accept(configuration.updateDiscord(discord));
             accept(configuration.updateTwitch(twitch));
+            if (youtube != null) {
+                accept(configuration.updateYouTube(youtube, Instant.now().truncatedTo(ChronoUnit.MILLIS)));
+            }
             return configuration.updateSetupStep(SetupStep.STORAGE).configuration();
         });
     }
@@ -64,11 +70,16 @@ public class InstallationSetup {
     }
 
     public Snapshot updateDiscord(DiscordUpdate update) {
-        return saveVerified(Set.of(SetupStep.COMPLETE), update, null, null, () -> accept(configuration.updateDiscord(update)));
+        return saveVerified(Set.of(SetupStep.COMPLETE), update, null, null, null, () -> accept(configuration.updateDiscord(update)));
     }
 
     public Snapshot updateTwitch(TwitchUpdate update) {
-        return saveVerified(Set.of(SetupStep.COMPLETE), null, update, null, () -> accept(configuration.updateTwitch(update)));
+        return saveVerified(Set.of(SetupStep.COMPLETE), null, update, null, null, () -> accept(configuration.updateTwitch(update)));
+    }
+
+    public Snapshot updateYouTube(SecretUpdate update) {
+        return saveVerified(Set.of(SetupStep.COMPLETE), null, null, update, null, () ->
+                accept(configuration.updateYouTube(update, Instant.now().truncatedTo(ChronoUnit.MILLIS))));
     }
 
     public Snapshot updatePublicUrl(String publicUrl) {
@@ -83,19 +94,19 @@ public class InstallationSetup {
     }
 
     private Snapshot saveStorage(SetupStep step, StorageUpdate update) {
-        return saveVerified(Set.of(step), null, null, update, () -> {
+        return saveVerified(Set.of(step), null, null, null, update, () -> {
             var verifiedAt = update.enabled() ? Instant.now().truncatedTo(ChronoUnit.MILLIS) : null;
             var snapshot = accept(configuration.updateStorage(update, verifiedAt));
             return step == SetupStep.STORAGE ? configuration.updateSetupStep(SetupStep.COMPLETE).configuration() : snapshot;
         });
     }
 
-    private Snapshot saveVerified(Set<SetupStep> allowedSteps, DiscordUpdate discord, TwitchUpdate twitch, StorageUpdate storage,
-                                  Supplier<Snapshot> save) {
+    private Snapshot saveVerified(Set<SetupStep> allowedSteps, DiscordUpdate discord, TwitchUpdate twitch,
+                                  @Nullable SecretUpdate youtube, StorageUpdate storage, Supplier<Snapshot> save) {
         var current = repository.findById(1).orElseThrow();
         requireStep(current, allowedSteps);
         var before = ProviderVersion.from(current);
-        var inputs = providerInputs(current, discord, twitch, storage);
+        var inputs = providerInputs(current, discord, twitch, youtube, storage);
         var verification = providers.verify(inputs);
         if (!verification.errors().isEmpty()) {
             throw new Rejected(verification.errors(), verification.checks());
@@ -105,8 +116,8 @@ public class InstallationSetup {
         return transactions.execute(_ -> {
             var saved = repository.lock();
             requireStep(saved, allowedSteps);
-            if (!before.matches(saved, discord != null, twitch != null)
-                    || !inputs.equals(providerInputs(saved, discord, twitch, storage))) {
+            if (!before.matches(saved, discord != null, twitch != null, youtube != null)
+                    || !inputs.equals(providerInputs(saved, discord, twitch, youtube, storage))) {
                 throw new ChangedDuringVerification();
             }
             return save.get().withProviderChecks(verification.checks());
@@ -114,26 +125,29 @@ public class InstallationSetup {
     }
 
     private record ProviderVersion(SetupStep setupStep, long discordBotRevision, long discordOauthRevision,
-                                   boolean twitchEnabled, long twitchOauthRevision) {
+                                   boolean twitchEnabled, long twitchOauthRevision, @Nullable String youtubeApiKey) {
         private static ProviderVersion from(InstallationConfigurationEntity entity) {
             return new ProviderVersion(entity.setupStep, entity.discordBotRevision, entity.discordOauthRevision,
-                    entity.twitchEnabled, entity.twitchOauthRevision);
+                    entity.twitchEnabled, entity.twitchOauthRevision, entity.youtubeApiKey);
         }
 
-        private boolean matches(InstallationConfigurationEntity saved, boolean checkDiscord, boolean checkTwitch) {
+        private boolean matches(InstallationConfigurationEntity saved, boolean checkDiscord, boolean checkTwitch,
+                                boolean checkYouTube) {
             return setupStep == saved.setupStep
                     && (!checkDiscord || (discordBotRevision == saved.discordBotRevision
                             && discordOauthRevision == saved.discordOauthRevision))
                     && (!checkTwitch || (twitchEnabled == saved.twitchEnabled
-                            && twitchOauthRevision == saved.twitchOauthRevision));
+                            && twitchOauthRevision == saved.twitchOauthRevision))
+                    && (!checkYouTube || Objects.equals(youtubeApiKey, saved.youtubeApiKey));
         }
     }
 
     private static ProviderConfigurationChecks.Inputs providerInputs(InstallationConfigurationEntity saved,
-            DiscordUpdate discord, TwitchUpdate twitch, StorageUpdate storage) {
+            DiscordUpdate discord, TwitchUpdate twitch, @Nullable SecretUpdate youtube, StorageUpdate storage) {
         var errors = new LinkedHashMap<String, String>();
         var discordSecrets = discord == null ? null : InstallationConfigurationService.validateDiscord(saved, discord, errors);
         var twitchSecret = twitch == null ? null : InstallationConfigurationService.validateTwitch(saved, twitch, errors);
+        var youtubeKey = youtube == null ? null : InstallationConfigurationService.validateYouTube(saved, youtube, errors);
         var storageSecrets = storage == null ? null : InstallationConfigurationService.validateStorage(saved, storage, errors);
         check(errors);
         return new ProviderConfigurationChecks.Inputs(
@@ -141,6 +155,7 @@ public class InstallationSetup {
                 discord != null && discord.oauthEnabled()
                         ? new ProviderConfigurationChecks.OAuth(discord.clientId(), discordSecrets.oauthSecret()) : null,
                 twitch != null && twitch.enabled() ? new ProviderConfigurationChecks.OAuth(twitch.clientId(), twitchSecret) : null,
+                youtubeKey != null && youtubeKey.value() != null && !youtubeKey.value().isBlank() ? youtubeKey : null,
                 storage != null && storage.enabled() ? new ProviderConfigurationChecks.Storage(storage.endpoint(),
                         storage.bucket(), storage.region(), storageSecrets.accessKey(), storageSecrets.secretKey()) : null);
     }

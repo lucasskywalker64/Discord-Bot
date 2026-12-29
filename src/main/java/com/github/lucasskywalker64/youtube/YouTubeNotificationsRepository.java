@@ -35,7 +35,7 @@ public class YouTubeNotificationsRepository {
     }
 
     record Source(UUID id, String guildId, UUID enrollment, String channelId, String name, String destinationId,
-                  String message, String roleId, int version, @JsonIgnore String callbackUrl,
+                  String message, @Nullable String roleId, int version, @JsonIgnore String callbackUrl,
                   @JsonIgnore String secret, @Nullable Instant verifiedAt, @Nullable Instant expiresAt,
                   @Nullable String subscriptionError) {
         @Override
@@ -53,7 +53,7 @@ public class YouTubeNotificationsRepository {
     }
 
     record NewSource(UUID id, String guildId, UUID enrollment, String channelId, String name, String destinationId,
-                     String message, String roleId, @JsonIgnore String callbackUrl, @JsonIgnore String secret) {
+                     String message, @Nullable String roleId, @JsonIgnore String callbackUrl, @JsonIgnore String secret) {
         @Override
         public String toString() {
             return "YouTube source " + channelId + " in guild " + guildId;
@@ -94,7 +94,7 @@ public class YouTubeNotificationsRepository {
                 Timestamp.from(now)) == 1;
     }
 
-    boolean edit(UUID id, int version, String destination, String message, String role) {
+    boolean edit(UUID id, int version, String destination, String message, @Nullable String role) {
         return db.update("""
                 UPDATE youtube_notification_source
                 SET destination_id = ?, message = ?, role_id = ?, version = nextval('youtube_source_version')

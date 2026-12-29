@@ -222,7 +222,7 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
       setActionError("Choose a destination Discord channel.");
       return;
     }
-    if (!trimmedMessage || trimmedMessage.length > MAX_MESSAGE_LENGTH) {
+    if (trimmedMessage.length > MAX_MESSAGE_LENGTH) {
       setActionError(`Enter an announcement message up to ${MAX_MESSAGE_LENGTH} characters.`);
       return;
     }
@@ -278,7 +278,7 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
       setActionError("Choose a destination Discord channel.");
       return;
     }
-    if (!trimmedMessage || trimmedMessage.length > MAX_MESSAGE_LENGTH) {
+    if (trimmedMessage.length > MAX_MESSAGE_LENGTH) {
       setActionError(`Enter an announcement message up to ${MAX_MESSAGE_LENGTH} characters.`);
       return;
     }
@@ -475,10 +475,9 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
 
                 <DiscordMessageInput
                   id={`edit-message-${follow.twitchUserId}`}
-                  label="Announcement message"
+                  label="Optional announcement message"
                   rows={3}
                   maxLength={MAX_MESSAGE_LENGTH}
-                  required
                   disabled={busy}
                   value={editMessage}
                   onChange={setEditMessage}
@@ -496,7 +495,7 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
                 </div>
               </form>
             ) : <>
-              <DiscordMessagePreview text={follow.message} className="muted" />
+              {follow.message && <DiscordMessagePreview text={follow.message} className="muted" />}
               <div className="form-actions">
                 <button className="secondary" type="button" disabled={busy}
                   onClick={() => startEdit(follow)}>
@@ -565,10 +564,9 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
         <DiscordMessageInput
           id="twitch-follow-message"
           name="message"
-          label={<>Announcement message <span className="field-required" aria-hidden="true">(required)</span></>}
+          label="Optional announcement message"
           rows={3}
           maxLength={MAX_MESSAGE_LENGTH}
-          required
           placeholder="Streamer is live now! Come watch!"
           disabled={busy || !settings.twitchEnabled}
           value={message}

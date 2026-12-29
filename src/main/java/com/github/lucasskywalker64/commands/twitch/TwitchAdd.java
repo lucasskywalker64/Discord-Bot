@@ -50,7 +50,7 @@ public class TwitchAdd implements SubcommandModule {
                                         "Target Discord text or announcement channel", true)
                                         .setChannelTypes(ChannelType.TEXT, ChannelType.NEWS),
                                 new OptionData(OptionType.STRING, "message",
-                                        "Announcement message (use \\n for newlines)", true)
+                                        "Optional announcement message (use \\n for newlines)", false)
                                         .setMaxLength(TwitchNotificationConstants.MAX_MESSAGE_LENGTH),
                                 new OptionData(OptionType.ROLE, "role", "Optional role to ping", false)));
     }
@@ -60,7 +60,8 @@ public class TwitchAdd implements SubcommandModule {
         var guild = event.getGuild();
         String username = event.getOption("username").getAsString();
         String channelId = sameGuildChannelId(guild.getId(), event.getOption("channel").getAsChannel());
-        String message = event.getOption("message").getAsString();
+        var messageOpt = event.getOption("message");
+        String message = messageOpt == null ? "" : messageOpt.getAsString();
         var roleOpt = event.getOption("role");
         String roleId = roleOpt == null ? null : sameGuildRoleId(guild.getId(), roleOpt.getAsRole());
 

@@ -184,6 +184,8 @@ export function IntegrationStatus({ configuration, busy, retry }: {
       ? { at: overview.discord.oauthVerifiedAt, message: "Authorization test passed on" } : undefined },
     { title: "Twitch", status: overview.twitch.status, verification: overview.twitch.oauthVerifiedAt
       ? { at: overview.twitch.oauthVerifiedAt, message: "Authorization test passed on" } : undefined },
+    { title: "YouTube", status: overview.youtube.status, verification: overview.youtube.verifiedAt
+      ? { at: overview.youtube.verifiedAt, message: "API key check passed on" } : undefined },
     { title: "Attachment storage", status: overview.storage.status, verification: overview.storage.verifiedAt
       ? { at: overview.storage.verifiedAt, message: "Upload, download, and cleanup passed on" } : undefined },
   ];

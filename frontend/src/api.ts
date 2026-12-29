@@ -40,6 +40,8 @@ export type Configuration = {
   youtube: {
     apiKeyConfigured: boolean;
     webhookUrl: string | null;
+    status: Status;
+    verifiedAt: string | null;
   };
   storage: {
     enabled: boolean;

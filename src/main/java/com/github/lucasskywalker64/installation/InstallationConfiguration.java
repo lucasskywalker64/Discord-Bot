@@ -64,7 +64,7 @@ public final class InstallationConfiguration {
                              String webhookUrl, long oauthRevision, Instant oauthVerifiedAt, Status status) {
     }
 
-    public record YouTubeView(boolean apiKeyConfigured, String webhookUrl) {
+    public record YouTubeView(boolean apiKeyConfigured, String webhookUrl, Status status, Instant verifiedAt) {
     }
 
     public record StorageView(boolean enabled, String endpoint, String bucket, String region,
