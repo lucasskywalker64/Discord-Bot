@@ -122,6 +122,18 @@ class YouTubeProvider {
         form.add("hub.topic", source.topic());
         form.add("hub.callback", source.callbackUrl());
         form.add("hub.secret", source.secret());
+        return postHub(form);
+    }
+
+    boolean unsubscribe(YouTubeNotificationsRepository.Cleanup cleanup) {
+        var form = new LinkedMultiValueMap<String, String>();
+        form.add("hub.mode", "unsubscribe");
+        form.add("hub.topic", cleanup.topic());
+        form.add("hub.callback", cleanup.callbackUrl());
+        return postHub(form);
+    }
+
+    private boolean postHub(LinkedMultiValueMap<String, String> form) {
         try {
             return rest.post().uri(hub).contentType(MediaType.APPLICATION_FORM_URLENCODED)
                     .body(form).retrieve().toBodilessEntity().getStatusCode().is2xxSuccessful();

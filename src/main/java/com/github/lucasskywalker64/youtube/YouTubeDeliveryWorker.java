@@ -64,7 +64,7 @@ class YouTubeDeliveryWorker {
             var delivery = repository.claimDelivery(now, now.plus(WORK_LEASE)).orElse(null);
             if (delivery == null) return;
             var source = repository.find(delivery.sourceId()).orElse(null);
-            if (source == null || !source.verified(now)) continue;
+            if (source == null || source.verifiedAt() == null) continue;
             if (delivery.phase() == Phase.SENDING) {
                 settleUncertain(delivery, source.guildId(), delivery.discordChannelId(), delivery.sendStartedAt());
             } else if (delivery.watchUntil() != null && delivery.phase() == Phase.WATCH && now.isAfter(delivery.watchUntil())) {
@@ -116,7 +116,7 @@ class YouTubeDeliveryWorker {
         var source = tx.execute(_ -> {
             if (!lockActive(initialSource)) return null;
             var latest = repository.find(initialSource.id()).orElse(null);
-            if (latest == null || !latest.verified(started)) return null;
+            if (latest == null || latest.verifiedAt() == null) return null;
             return repository.startSend(delivery, latest.destinationId(), started, started.plus(WORK_LEASE)) ? latest : null;
         });
         if (source == null) return;

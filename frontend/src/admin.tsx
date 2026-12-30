@@ -274,6 +274,121 @@ function ProviderAuthorizationTest({ provider, path, csrf, revision, unavailable
   </>;
 }
 
+type YouTubeHealth = {
+  activeSubscriptions: number;
+  syncingSubscriptions: number;
+  failingSubscriptions: number;
+  pendingCleanups: number;
+  failingCleanups: number;
+  retryAvailable: boolean;
+  status: "HEALTHY" | "SYNCING" | "DEGRADED" | "DISABLED";
+  message: string;
+};
+
+function youTubeHealthBadge(status: YouTubeHealth["status"]): { label: string; className: string } {
+  switch (status) {
+    case "HEALTHY": return { label: "Healthy", className: "connected" };
+    case "SYNCING": return { label: "Syncing", className: "configured" };
+    case "DEGRADED": return { label: "Degraded", className: "unavailable" };
+    case "DISABLED": return { label: "Disabled", className: "disabled" };
+  }
+}
+
+function YouTubeSubscriptionsHealth({ csrf, refreshKey }: {
+  csrf: string;
+  refreshKey: string;
+}) {
+  const [health, setHealth] = useState<YouTubeHealth>();
+  const [error, setError] = useState("");
+  const [retryError, setRetryError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [retrying, setRetrying] = useState(false);
+  const requestIdRef = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    setNotice("");
+    setRetryError("");
+
+    async function refresh() {
+      const requestId = ++requestIdRef.current;
+      try {
+        const next = await adminRequest<YouTubeHealth>("youtube/subscriptions");
+        if (!active || requestId !== requestIdRef.current) return;
+        setError("");
+        setHealth(next);
+      } catch {
+        if (active && requestId === requestIdRef.current) {
+          setError("YouTube subscription health could not be loaded.");
+        }
+      } finally {
+        if (active) {
+          timer = window.setTimeout(() => void refresh(), 5000);
+        }
+      }
+    }
+
+    void refresh();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [refreshKey]);
+
+  async function retryNow() {
+    setRetrying(true);
+    setRetryError("");
+    setNotice("");
+    const requestId = ++requestIdRef.current;
+    try {
+      const next = await adminRequest<YouTubeHealth>("youtube/subscriptions/retry", "", csrf);
+      if (requestId === requestIdRef.current) {
+        setError("");
+        setHealth(next);
+        setNotice("YouTube subscription retry triggered.");
+      }
+    } catch {
+      if (requestId === requestIdRef.current) {
+        setRetryError("Could not trigger a YouTube subscription retry. Try again.");
+      }
+    } finally {
+      setRetrying(false);
+    }
+  }
+
+  const badge = health ? youTubeHealthBadge(health.status) : undefined;
+  return <div className="guild-block" aria-label="YouTube subscription health">
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.75rem", flexWrap: "wrap" }}>
+      <h3 style={{ margin: 0 }}>Subscription health</h3>
+      {badge && <span className={`status ${badge.className}`}>{badge.label}</span>}
+    </div>
+    {!health ? (
+      error ? <p role="alert" className="form-error">{error}</p>
+        : <p className="muted" role="status">Loading YouTube subscription health…</p>
+    ) : <>
+      <p className="muted" role="status">{health.message}</p>
+      <dl className="integrations">
+        <div><dt>Active subscriptions</dt><dd>{health.activeSubscriptions}</dd></div>
+        <div><dt>Syncing subscriptions</dt><dd>{health.syncingSubscriptions}</dd></div>
+        <div><dt>Failing subscriptions</dt><dd>{health.failingSubscriptions}</dd></div>
+        <div><dt>Pending hub cleanups</dt><dd>{health.pendingCleanups}</dd></div>
+        <div><dt>Failing hub cleanups</dt><dd>{health.failingCleanups}</dd></div>
+      </dl>
+      {error && <p role="alert" className="form-error">{error}</p>}
+      {retryError && <p role="alert" className="form-error">{retryError}</p>}
+      {notice && <p role="status" className="saved">{notice}</p>}
+      {health.retryAvailable && (
+        <div className="form-actions">
+          <button className="secondary" type="button" disabled={retrying} onClick={() => void retryNow()}>
+            {retrying ? "Retrying…" : "Retry now"}
+          </button>
+        </div>
+      )}
+    </>}
+  </div>;
+}
+
 function Settings({ configuration, save, csrf }: {
   configuration: Configuration;
   save: (route: string, body: object) => Promise<boolean>;
@@ -313,6 +428,8 @@ function Settings({ configuration, save, csrf }: {
         submit={form => save("configuration/youtube", youTubeUpdate(form))}>
         {errors => <YouTubeFields value={configuration.youtube} errors={errors} />}
       </SaveForm>
+      <YouTubeSubscriptionsHealth csrf={csrf}
+        refreshKey={`${configuration.publicUrl ?? ""}|${configuration.youtube.apiKeyConfigured}`} />
     </Panel>
     <Panel title="Attachment storage" description={storageGuide}>
       <SaveForm label="Save storage settings" showSaved requireChanges

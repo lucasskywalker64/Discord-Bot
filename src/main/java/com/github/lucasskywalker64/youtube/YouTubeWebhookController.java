@@ -54,8 +54,16 @@ class YouTubeWebhookController {
                                      @RequestParam("hub.topic") String topic,
                                      @RequestParam(value = "hub.challenge", required = false) @Nullable String challenge,
                                      @RequestParam(value = "hub.lease_seconds", required = false) @Nullable Long lease) {
-        if ("subscribe".equals(mode) && (challenge == null || !CHALLENGE.matcher(challenge).matches()
-                || lease == null || lease < 1 || lease > MAX_LEASE_SECONDS)) {
+        if ("subscribe".equals(mode)) {
+            if (challenge == null || !CHALLENGE.matcher(challenge).matches()
+                    || lease == null || lease < 1 || lease > MAX_LEASE_SECONDS) {
+                return ResponseEntity.badRequest().build();
+            }
+        } else if ("unsubscribe".equals(mode)) {
+            if (challenge == null || !CHALLENGE.matcher(challenge).matches()) {
+                return ResponseEntity.badRequest().build();
+            }
+        } else if (!"denied".equals(mode)) {
             return ResponseEntity.badRequest().build();
         }
         if (!subscriptions.confirm(callbackId, topic, mode, lease)) {
