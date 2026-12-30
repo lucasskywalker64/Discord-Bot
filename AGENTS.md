@@ -55,15 +55,6 @@ and runs the JUnit + Testcontainers PostgreSQL suite plus SpotBugs + FindSecBugs
 Run `./scripts/security-check.sh` for local secret, SAST, and dependency CVE
 checks (also wired into `pre-commit` / `pre-push` hooks and CI).
 
-### Sensitive paths (Tier 3 review)
-
-Any change under these paths requires Tier 3 review (`$code-review` Security
-subagent, `$blast-radius`, and maintainer line-by-line review):
-`src/main/java/**/installation/**`, `src/main/java/**/dashboard/**`,
-`src/main/java/**/transcript/**`, `src/main/java/**/twitch/eventsub/**`,
-`src/main/java/**/youtube/YouTubeWebhook*`, `src/main/resources/db/migration/**`,
-`Dockerfile`, `docker/**`, `deploy/**`, `.github/workflows/**`.
-
 ### Git worktrees
 
 Rules for parallel agent sessions, ports, and untracked build outputs. See `docs/agents/worktrees.md`.
