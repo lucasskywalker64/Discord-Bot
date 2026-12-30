@@ -27,6 +27,8 @@ hs_err_pid*
 
 /target
 /frontend/node_modules/
+/e2e/node_modules/
+/e2e/test-results/
 *.env
 
 /src/main/jte/.jteroot

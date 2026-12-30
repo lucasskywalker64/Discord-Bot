@@ -98,6 +98,8 @@ if [ "$RUN_SEMGREP" -eq 1 ]; then
     --config p/github-actions \
     --exclude target \
     --exclude frontend/node_modules \
+    --exclude e2e/node_modules \
+    --exclude e2e/test-results \
     --exclude .tmp \
     .
 fi
@@ -112,6 +114,8 @@ if [ "$RUN_TRIVY_FS" -eq 1 ]; then
     --exit-code 1
     --skip-dirs target
     --skip-dirs frontend/node_modules
+    --skip-dirs e2e/node_modules
+    --skip-dirs e2e/test-results
     --skip-dirs .tmp
   )
   if [ "$TRIVY_SKIP_POM" -eq 1 ]; then
