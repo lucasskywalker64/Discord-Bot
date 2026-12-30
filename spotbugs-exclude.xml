@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FindBugsFilter xmlns="https://github.com/spotbugs/filter/3.0.0">
+    <!-- Spring constructor DI and Java records intentionally share bean/immutable references. -->
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2,EI_EXPOSE_STATIC_REP2"/>
+    </Match>
+
+    <!-- Spring bean constructors validate configuration and throw by design; JDK 25 has no finalizer attacks. -->
+    <Match>
+        <Bug pattern="CT_CONSTRUCTOR_THROW"/>
+    </Match>
+
+    <!-- SpotBugs does not track JSpecify/Spring Boot 4 @Nullable guards accurately across JDA/Spring return values. -->
+    <Match>
+        <Bug pattern="NP_NULL_ON_SOME_PATH_FROM_RETURN_VALUE"/>
+    </Match>
+
+    <!-- Java 25 unnamed pattern variables (_) compile to synthetic $L* locals that SpotBugs reports as dead stores. -->
+    <Match>
+        <Bug pattern="DLS_DEAD_LOCAL_STORE"/>
+    </Match>
+
+    <!-- Discord embeds and SQL text blocks intentionally use LF (\n), not platform-dependent %n. -->
+    <Match>
+        <Bug pattern="VA_FORMAT_STRING_USES_NEWLINE"/>
+    </Match>
+
+    <!-- Defensive null checks for mocked JDA gateways in unit tests. -->
+    <Match>
+        <Bug pattern="RCN_REDUNDANT_NULLCHECK_OF_NONNULL_VALUE"/>
+    </Match>
+
+    <!-- TranscriptHtmlRenderer escapes every interpolated value via escapeHtml() and TranscriptHtmlSanitizer. -->
+    <Match>
+        <Class name="com.github.lucasskywalker64.guild.ticket.transcript.TranscriptHtmlRenderer"/>
+        <Bug pattern="POTENTIAL_XML_INJECTION"/>
+    </Match>
+
+    <!-- Dynamic placeholder string contains only '?' characters, never user input. -->
+    <Match>
+        <Class name="com.github.lucasskywalker64.twitch.eventsub.EventSubSubscriptionRepository"/>
+        <Method name="findByBroadcasterIds"/>
+        <Bug pattern="SQL_INJECTION_SPRING_JDBC"/>
+    </Match>
+
+    <!-- Logged identifiers are validated before logging (digits-only Discord snowflake / YouTube UC channel ID). -->
+    <Match>
+        <Class name="com.github.lucasskywalker64.guild.ticket.transcript.TicketAttachmentService"/>
+        <Method name="presignSingleAttachment"/>
+        <Bug pattern="CRLF_INJECTION_LOGS"/>
+    </Match>
+    <Match>
+        <Class name="com.github.lucasskywalker64.youtube.YouTubeSubscriptions"/>
+        <Method name="confirm"/>
+        <Bug pattern="CRLF_INJECTION_LOGS"/>
+    </Match>
+
+    <!-- Single-node embedded Tomcat holds in-memory AdminTest session handles; sessions are not serialized/clustered. -->
+    <Match>
+        <Class name="~com\.github\.lucasskywalker64\.installation\.admin\.(Discord|Twitch)AuthorizationTestController"/>
+        <Bug pattern="J2EE_STORE_OF_NON_SERIALIZABLE_OBJECT_INTO_SESSION"/>
+    </Match>
+
+    <!-- Both generation counters are mutated exclusively under their owning monitor and read volatilely. -->
+    <Match>
+        <Class name="com.github.lucasskywalker64.discord.DiscordLifecycle"/>
+        <Bug pattern="VO_VOLATILE_INCREMENT"/>
+    </Match>
+    <Match>
+        <Class name="com.github.lucasskywalker64.guild.general.MemberCountService$GuildSlot"/>
+        <Bug pattern="AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE"/>
+    </Match>
+
+    <!-- JPA entity column persisted for SQL session-expiry queries. -->
+    <Match>
+        <Class name="com.github.lucasskywalker64.dashboard.DashboardSession"/>
+        <Field name="expiresAt"/>
+        <Bug pattern="URF_UNREAD_FIELD"/>
+    </Match>
+</FindBugsFilter>

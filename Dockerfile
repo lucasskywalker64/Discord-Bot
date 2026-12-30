@@ -28,7 +28,8 @@ LABEL org.opencontainers.image.title="Discord-Bot" \
       org.opencontainers.image.version="${OCI_VERSION}" \
       org.opencontainers.image.created="${OCI_CREATED}"
 
-RUN addgroup -g 10001 -S discordbot \
+RUN apk upgrade --no-cache \
+    && addgroup -g 10001 -S discordbot \
     && adduser -u 10001 -S -G discordbot -h /var/lib/discord-bot -s /sbin/nologin discordbot \
     && mkdir -p /app /var/lib/discord-bot/config \
     && chown -R 10001:10001 /app /var/lib/discord-bot \

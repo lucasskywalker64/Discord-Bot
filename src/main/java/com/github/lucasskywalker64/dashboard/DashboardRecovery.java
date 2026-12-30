@@ -8,6 +8,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -128,10 +130,16 @@ public class DashboardRecovery {
 
     private boolean matches(CredentialKind kind, String hash, DashboardAccount account) {
         return switch (kind) {
-            case SAVED_CODE -> hash.equals(account.recoveryCodeHash);
-            case ISSUED_LINK -> hash.equals(account.recoveryLinkHash)
+            case SAVED_CODE -> constantTimeEquals(hash, account.recoveryCodeHash);
+            case ISSUED_LINK -> constantTimeEquals(hash, account.recoveryLinkHash)
                     && account.recoveryLinkExpiresAt != null && clock.instant().isBefore(account.recoveryLinkExpiresAt);
         };
+    }
+
+    private static boolean constantTimeEquals(String provided, @Nullable String stored) {
+        return stored != null && MessageDigest.isEqual(
+                provided.getBytes(StandardCharsets.UTF_8),
+                stored.getBytes(StandardCharsets.UTF_8));
     }
 
     private void audit(UUID accountId, String action, @Nullable String actor, @Nullable String reason,

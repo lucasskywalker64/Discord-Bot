@@ -307,6 +307,8 @@ public class TicketRepository {
                 """, userIds, userIds.size(), (ps, userId) -> {
             ps.setObject(1, ticketId);
             ps.setString(2, userId);
+            // Parameterized PreparedStatement placeholder; false positive in Semgrep spring-sqli rule.
+            // nosemgrep: java.spring.security.audit.spring-sqli.spring-sqli
             ps.setString(3, addedById);
             ps.setTimestamp(4, Timestamp.from(addedAt));
         });
