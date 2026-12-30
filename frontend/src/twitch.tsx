@@ -211,7 +211,10 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
   const initialOutcomeRef = useRef(initialOutcome);
   const clearOutcomeRef = useRef(onClearOutcome);
   const confirmationEpochRef = useRef(0);
-  clearOutcomeRef.current = onClearOutcome;
+
+  useEffect(() => {
+    clearOutcomeRef.current = onClearOutcome;
+  }, [onClearOutcome]);
 
   const inTransition = Boolean(
     overview && (overview.current?.state === "DEACTIVATING" || overview.pending !== null)

@@ -7,6 +7,8 @@ description: "Live E2E verification workflow for Discord-Bot: build the executab
 
 End-to-end verification runbook for exercising the real packaged JAR against an ephemeral PostgreSQL 17 container with no production credentials.
 
+For the committed baseline regression suite (listener isolation, first-run admin claim/login/CSRF, public dashboard OAuth error states, transcript boundary), run `./scripts/run-e2e.sh` after `./mvnw -B -ntp -DskipTests package`.
+
 ## Launch
 
 1. Package the executable JAR (including both React dashboards):

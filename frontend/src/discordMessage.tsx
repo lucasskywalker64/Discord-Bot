@@ -20,20 +20,18 @@ export function formatEmojiTag(emoji: GuildEmoji): string {
 }
 
 function hasCustomEmojiTag(text: string): boolean {
-  CUSTOM_EMOJI_PATTERN.lastIndex = 0;
-  return CUSTOM_EMOJI_PATTERN.test(text);
+  return new RegExp(CUSTOM_EMOJI_PATTERN.source).test(text);
 }
 
 export function DiscordMessagePreview({ text, className }: { text: string; className?: string }) {
   const nodes: ReactNode[] = [];
-  CUSTOM_EMOJI_PATTERN.lastIndex = 0;
   let lastIndex = 0;
-  let match: RegExpExecArray | null;
   let key = 0;
 
-  while ((match = CUSTOM_EMOJI_PATTERN.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index));
+  for (const match of text.matchAll(CUSTOM_EMOJI_PATTERN)) {
+    const index = match.index ?? 0;
+    if (index > lastIndex) {
+      nodes.push(text.slice(lastIndex, index));
     }
     const animated = match[1] === "a";
     const name = match[2];
@@ -48,7 +46,7 @@ export function DiscordMessagePreview({ text, className }: { text: string; class
         loading="lazy"
       />
     );
-    lastIndex = match.index + match[0].length;
+    lastIndex = index + match[0].length;
   }
 
   if (lastIndex < text.length) {
