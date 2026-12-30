@@ -68,6 +68,7 @@ class YouTubeSubscriptionLifecycleHttpTest {
     private static final String GUILD_A_PATH = "/dashboard/api/guilds/111/settings/youtube/notifications";
     private static final String GUILD_B_PATH = "/dashboard/api/guilds/222/settings/youtube/notifications";
     private static final String API_KEY = "isolated-youtube-lifecycle-key";
+    private static final String API_KEY_ROTATED = "isolated-youtube-rotated-key";
     private static final Instant START = Instant.parse("2026-11-20T19:00:00Z");
 
     @Test
@@ -617,6 +618,113 @@ class YouTubeSubscriptionLifecycleHttpTest {
         }
     }
 
+    @Test
+    void preservesInFlightRequestsAcrossRetryConfigChangeTimeoutsAndOriginClear() throws Exception {
+        var clock = new TestClock();
+        var gateway = new FakeDiscord();
+        try (var postgres = new PostgreSQLContainer("postgres:17-alpine");
+             var discord = new ProviderTestServer();
+             var youtube = new FakeYouTube()) {
+            postgres.start();
+            seedDiscord(discord);
+
+            try (var app = startApp(postgres, discord, youtube, clock, gateway, 0, 0, false)) {
+                int publicPort = publicPort(app);
+                int adminPort = adminPort(app);
+                try (var admin = new Browser("http://127.0.0.1:" + adminPort);
+                     var userA = new Browser("http://127.0.0.1:" + publicPort)) {
+                    configureInstallation(admin, userA.origin);
+                    String enrollmentA = userA.enroll("101", "111");
+                    app.getBean(ConfiguredGuilds.class).membership("111", true);
+                    var subscriptions = app.getBean(YouTubeSubscriptions.class);
+                    var repository = app.getBean(YouTubeNotificationsRepository.class);
+
+                    // 1. Add @one with hub returning 503 (failed), then add @two with hub returning 202 (healthy in-flight).
+                    assertEquals(200, userA.add(GUILD_A_PATH, enrollmentA, "@one", "601", "One", null).statusCode());
+                    youtube.subscribeStatus = 503;
+                    subscriptions.requestPending();
+                    var failedOne = youtube.requests.getLast();
+
+                    // Timed-out/failed subscribe POST keeps requested_at so a late verification callback still succeeds,
+                    // without waiting for backoff. Verify that path on a fresh channel later; here check Retry now first.
+                    assertEquals(200, userA.add(GUILD_A_PATH, enrollmentA, "@two", "602", "Two", null).statusCode());
+                    youtube.subscribeStatus = 202;
+                    subscriptions.requestPending();
+                    var inFlightTwo = youtube.requests.getLast();
+                    assertTrue(inFlightTwo.topic().endsWith(TWO));
+                    assertEquals("PENDING", findFollow(userA.get(GUILD_A_PATH), TWO).path("status").asString());
+
+                    // Admin clicks "Retry now" while @two is healthy in-flight:
+                    // @one retries immediately, while @two is NOT prematurely marked FAILED/Paused.
+                    int beforeRetry = youtube.requests.size();
+                    youtube.subscribeStatus = 503;
+                    var retryResp = admin.json("POST", "/admin/api/youtube/subscriptions/retry", Map.of());
+                    assertEquals(200, retryResp.statusCode(), retryResp::body);
+                    assertEquals(beforeRetry + 1, youtube.requests.size());
+                    assertTrue(youtube.requests.getLast().topic().endsWith(ONE));
+                    assertEquals("PENDING", findFollow(userA.get(GUILD_A_PATH), TWO).path("status").asString());
+                    assertTrue(findFollow(userA.get(GUILD_A_PATH), TWO).path("problem").isNull());
+
+                    // 2. Rotate YouTube API key while @two is healthy in-flight and @one is FAILED:
+                    // @one clears subscription_error and failure_count so admin (SYNCING) and guild (PENDING) agree,
+                    // while @two stays untouched and healthy in-flight.
+                    assertEquals(200, admin.json("POST", "/admin/api/configuration/youtube",
+                            Map.of("action", "REPLACE", "value", API_KEY_ROTATED)).statusCode());
+                    assertEquals("PENDING", findFollow(userA.get(GUILD_A_PATH), ONE).path("status").asString());
+                    assertTrue(findFollow(userA.get(GUILD_A_PATH), ONE).path("problem").isNull());
+                    assertEquals("PENDING", findFollow(userA.get(GUILD_A_PATH), TWO).path("status").asString());
+                    var healthAfterRotate = JSON.readTree(admin.get("/admin/api/youtube/subscriptions").body());
+                    assertEquals("SYNCING", healthAfterRotate.path("status").asString());
+                    assertEquals(0, healthAfterRotate.path("failingSubscriptions").asInt());
+
+                    // Next tick re-sends @one only; @two stays PENDING and its original in-flight challenge verifies cleanly.
+                    int beforeTick = youtube.requests.size();
+                    youtube.subscribeStatus = 503;
+                    subscriptions.requestPending();
+                    assertEquals(beforeTick + 1, youtube.requests.size());
+                    assertTrue(youtube.requests.getLast().topic().endsWith(ONE));
+                    assertEquals("PENDING", findFollow(userA.get(GUILD_A_PATH), TWO).path("status").asString());
+                    assertEquals(200, userA.confirmSubscribe(inFlightTwo, 7200).statusCode());
+
+                    // 3. Even though @one's subscribe POST returned 503 (simulating a client timeout after hub accepted),
+                    // a verification callback arriving before the next retry still verifies @one (200 OK).
+                    assertEquals(200, userA.confirmSubscribe(failedOne, 7200).statusCode());
+                    assertEquals("ACTIVE", findFollow(userA.get(GUILD_A_PATH), ONE).path("status").asString());
+
+                    // Same guarantee for unsubscribe cleanup: if unsubscribe POST fails/times out (503),
+                    // an unsubscribe verification callback arriving before retry still completes cleanup (200 OK).
+                    assertEquals(200, userA.json("DELETE", GUILD_A_PATH + "/" + TWO + "?enrollment=" + enrollmentA, null).statusCode());
+                    youtube.unsubscribeStatus = 503;
+                    subscriptions.requestPending();
+                    assertEquals(1, JSON.readTree(admin.get("/admin/api/youtube/subscriptions").body()).path("failingCleanups").asInt());
+                    assertEquals(200, userA.confirmUnsubscribe(inFlightTwo).statusCode());
+                    assertEquals(0, JSON.readTree(admin.get("/admin/api/youtube/subscriptions").body()).path("failingCleanups").asInt());
+
+                    // 4. Clearing publicUrl leaves callbacks as pending: and rebindOriginToCurrentConfiguration / requestPending
+                    // cannot restore the cleared origin or emit subscribe requests for it.
+                    assertEquals(200, admin.json("POST", "/admin/api/configuration/youtube", Map.of("action", "CLEAR")).statusCode());
+                    assertEquals(200, admin.json("POST", "/admin/api/configuration/discord", JSON.readTree("""
+                            {"botEnabled":true,"botToken":{"action":"KEEP"},
+                             "oauthEnabled":false,"clientId":"test-client","clientSecret":{"action":"KEEP"}}
+                            """)).statusCode());
+                    assertEquals(200, admin.json("POST", "/admin/api/configuration/deployment", Map.of("publicUrl", "")).statusCode());
+
+                    youtube.requests.clear();
+                    var rebindWhenCleared = repository.rebindOriginToCurrentConfiguration(
+                            clock.instant(), java.util.UUID::randomUUID, YouTubeSubscriptions::newSecret);
+                    assertFalse(rebindWhenCleared.ready());
+                    assertEquals(0, rebindWhenCleared.rebound());
+                    assertTrue(repository.claimDueSubscriptions(clock.instant(), YouTubeSubscriptions.VERIFY_WAIT,
+                            YouTubeSubscriptions.MAX_BACKOFF_SECONDS, 8).isEmpty());
+                    subscriptions.requestPending();
+                    assertTrue(youtube.requests.stream().noneMatch(r -> "subscribe".equals(r.mode())));
+                    var remainingOne = repository.list("111", java.util.UUID.fromString(enrollmentA)).getFirst();
+                    assertTrue(remainingOne.callbackUrl().startsWith("pending:"));
+                }
+            }
+        }
+    }
+
     private static void invokeGuildProgress(ConfigurableApplicationContext app) throws Exception {
         var progress = app.getBean("guildProgress");
         var resume = progress.getClass().getDeclaredMethod("resume");
@@ -893,7 +1001,8 @@ class YouTubeSubscriptionLifecycleHttpTest {
 
         private static void respond(HttpExchange exchange, Object body) throws IOException {
             try (exchange) {
-                if (!API_KEY.equals(exchange.getRequestHeaders().getFirst("X-Goog-Api-Key"))) {
+                String key = exchange.getRequestHeaders().getFirst("X-Goog-Api-Key");
+                if (!API_KEY.equals(key) && !API_KEY_ROTATED.equals(key)) {
                     exchange.sendResponseHeaders(403, -1);
                     return;
                 }

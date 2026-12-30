@@ -2,7 +2,8 @@ ALTER TABLE youtube_notification_source
     ADD COLUMN callback_id uuid,
     ADD COLUMN pending_action text NOT NULL DEFAULT 'SUBSCRIBE',
     ADD COLUMN renew_at timestamptz,
-    ADD COLUMN failure_count integer NOT NULL DEFAULT 0;
+    ADD COLUMN failure_count integer NOT NULL DEFAULT 0,
+    ADD COLUMN challenge_pending boolean NOT NULL DEFAULT false;
 
 UPDATE youtube_notification_source
 SET callback_id = id,
@@ -43,6 +44,7 @@ CREATE TABLE youtube_subscription_cleanup (
     requested_at timestamptz,
     next_request_at timestamptz NOT NULL,
     failure_count integer NOT NULL DEFAULT 0,
+    challenge_pending boolean NOT NULL DEFAULT false,
     last_error text
 );
 

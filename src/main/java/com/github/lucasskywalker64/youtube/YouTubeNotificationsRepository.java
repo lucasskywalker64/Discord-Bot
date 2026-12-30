@@ -1,6 +1,7 @@
 package com.github.lucasskywalker64.youtube;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.github.lucasskywalker64.installation.OAuthCallbackUrls;
 import org.jspecify.annotations.Nullable;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -23,6 +24,7 @@ public class YouTubeNotificationsRepository {
     static final Duration UNVERIFIED_CLEANUP_TTL = Duration.ofHours(24);
     private static final String TOPIC_PREFIX = "https://www.youtube.com/xml/feeds/videos.xml?channel_id=";
     private static final String PENDING_CALLBACK_PREFIX = "pending:";
+    private static final String WEBSUB_CALLBACK_PATH_PREFIX = OAuthCallbackUrls.YOUTUBE_WEBSUB_PATH + "/";
 
     private static final String ACTIVE_SOURCE = """
             FROM youtube_notification_source s JOIN guild_claim c USING (guild_id, enrollment)
@@ -140,6 +142,8 @@ public class YouTubeNotificationsRepository {
                         int waitingRetrySubscriptions, int pendingCleanups, int failingCleanups,
                         int waitingRetryCleanups) {}
 
+    record RebindResult(boolean ready, int rebound) {}
+
     record Delivery(UUID sourceId, String videoId, Phase phase, UUID attemptId, @Nullable Instant watchUntil,
                     @Nullable Instant sendStartedAt, @Nullable String discordChannelId) {}
 
@@ -217,6 +221,23 @@ public class YouTubeNotificationsRepository {
     }
 
     @Transactional(timeout = 5)
+    RebindResult rebindOriginToCurrentConfiguration(Instant now, Supplier<UUID> callbackIds, Supplier<String> secrets) {
+        var config = db.queryForObject("""
+                SELECT public_url, youtube_api_key
+                FROM installation_configuration
+                WHERE id = 1
+                FOR SHARE
+                """, (rs, _) -> new String[] { rs.getString("public_url"), rs.getString("youtube_api_key") });
+        String publicUrl = config[0];
+        String apiKey = config[1];
+        if (publicUrl == null || publicUrl.isBlank() || apiKey == null || apiKey.isBlank()) {
+            return new RebindResult(false, 0);
+        }
+        int rebound = rebindOrigin(publicUrl + OAuthCallbackUrls.YOUTUBE_WEBSUB_PATH, now, callbackIds, secrets);
+        return new RebindResult(true, rebound);
+    }
+
+    @Transactional(timeout = 5)
     int rebindOrigin(String webhookBaseUrl, Instant now, Supplier<UUID> callbackIds, Supplier<String> secrets) {
         String prefix = webhookBaseUrl + "/";
         if (!Boolean.TRUE.equals(db.queryForObject(
@@ -244,6 +265,7 @@ public class YouTubeNotificationsRepository {
                         lease_expires_at = NULL,
                         renew_at = NULL,
                         requested_at = NULL,
+                        challenge_pending = FALSE,
                         next_request_at = ?,
                         failure_count = 0,
                         subscription_error = NULL
@@ -274,6 +296,7 @@ public class YouTubeNotificationsRepository {
                         lease_expires_at = NULL,
                         renew_at = NULL,
                         requested_at = NULL,
+                        challenge_pending = FALSE,
                         next_request_at = ?,
                         failure_count = 0,
                         subscription_error = NULL
@@ -301,7 +324,11 @@ public class YouTubeNotificationsRepository {
                 WITH due AS (
                     SELECT s.id FROM youtube_notification_source s
                     JOIN guild_claim c USING (guild_id, enrollment)
+                    JOIN installation_configuration ic ON ic.id = 1
                     WHERE c.state = 'ACTIVE'
+                      AND ic.youtube_api_key IS NOT NULL AND btrim(ic.youtube_api_key) <> ''
+                      AND ic.public_url IS NOT NULL AND btrim(ic.public_url) <> ''
+                      AND left(s.callback_url, length(ic.public_url) + length(?)) = ic.public_url || ?
                       AND (
                           (s.pending_action <> 'NONE' AND s.next_request_at <= ?)
                           OR (s.pending_action = 'NONE' AND (
@@ -319,23 +346,25 @@ public class YouTubeNotificationsRepository {
                         ELSE s.pending_action
                     END,
                     failure_count = CASE
-                        WHEN s.pending_action <> 'NONE' AND s.requested_at IS NOT NULL THEN s.failure_count + 1
+                        WHEN s.pending_action <> 'NONE' AND s.challenge_pending THEN s.failure_count + 1
                         ELSE s.failure_count
                     END,
                     subscription_error = CASE
-                        WHEN s.pending_action <> 'NONE' AND s.requested_at IS NOT NULL THEN 'YouTube has not verified the subscription. Retrying.'
+                        WHEN s.pending_action <> 'NONE' AND s.challenge_pending THEN 'YouTube has not verified the subscription. Retrying.'
                         ELSE s.subscription_error
                     END,
                     requested_at = ?,
+                    challenge_pending = TRUE,
                     next_request_at = CASE
-                        WHEN s.pending_action <> 'NONE' AND s.requested_at IS NOT NULL THEN
+                        WHEN s.pending_action <> 'NONE' AND s.challenge_pending THEN
                             CAST(? AS timestamptz) + make_interval(secs => LEAST(?, GREATEST(?, (2 * POWER(2, LEAST(s.failure_count + 1, 8)))::int)))
                         ELSE CAST(? AS timestamptz)
                     END
                 FROM due
                 WHERE due.id = s.id
                 RETURNING s.*
-                """, SOURCE, nowTs, nowTs, nowTs, nowTs, limit, nowTs, nowTs, maxBackoffSeconds, waitSeconds, waitTs);
+                """, SOURCE, WEBSUB_CALLBACK_PATH_PREFIX, WEBSUB_CALLBACK_PATH_PREFIX,
+                nowTs, nowTs, nowTs, nowTs, limit, nowTs, nowTs, maxBackoffSeconds, waitSeconds, waitTs);
     }
 
     boolean verify(UUID callbackId, String channelId, Instant now, Instant expiresAt, Instant renewAt) {
@@ -346,6 +375,7 @@ public class YouTubeNotificationsRepository {
                     renew_at = ?,
                     pending_action = 'NONE',
                     requested_at = NULL,
+                    challenge_pending = FALSE,
                     failure_count = 0,
                     subscription_error = NULL
                 FROM guild_claim c
@@ -362,7 +392,7 @@ public class YouTubeNotificationsRepository {
                 SET failure_count = failure_count + 1,
                     subscription_error = ?,
                     next_request_at = ?,
-                    requested_at = NULL
+                    challenge_pending = FALSE
                 WHERE id = ? AND requested_at = ? AND pending_action <> 'NONE'
                 """, error, Timestamp.from(retryAt), id, Timestamp.from(expectedRequestedAt)) == 1;
     }
@@ -388,7 +418,8 @@ public class YouTubeNotificationsRepository {
                 SET failure_count = ?,
                     subscription_error = 'YouTube denied the subscription request. Retrying.',
                     next_request_at = ?,
-                    requested_at = NULL
+                    requested_at = NULL,
+                    challenge_pending = FALSE
                 WHERE id = ?
                 """, nextFailures, Timestamp.from(nextRetry), row.id()) == 1;
     }
@@ -411,16 +442,17 @@ public class YouTubeNotificationsRepository {
                 )
                 UPDATE youtube_subscription_cleanup c
                 SET failure_count = CASE
-                        WHEN c.requested_at IS NOT NULL THEN c.failure_count + 1
+                        WHEN c.challenge_pending THEN c.failure_count + 1
                         ELSE c.failure_count
                     END,
                     last_error = CASE
-                        WHEN c.requested_at IS NOT NULL THEN 'YouTube has not confirmed unsubscribe. Retrying.'
+                        WHEN c.challenge_pending THEN 'YouTube has not confirmed unsubscribe. Retrying.'
                         ELSE c.last_error
                     END,
                     requested_at = ?,
+                    challenge_pending = TRUE,
                     next_request_at = CASE
-                        WHEN c.requested_at IS NOT NULL THEN
+                        WHEN c.challenge_pending THEN
                             CAST(? AS timestamptz) + make_interval(secs => LEAST(?, GREATEST(?, (2 * POWER(2, LEAST(c.failure_count + 1, 8)))::int)))
                         ELSE CAST(? AS timestamptz)
                     END
@@ -436,7 +468,7 @@ public class YouTubeNotificationsRepository {
                 SET failure_count = failure_count + 1,
                     last_error = ?,
                     next_request_at = ?,
-                    requested_at = NULL
+                    challenge_pending = FALSE
                 WHERE callback_id = ? AND requested_at = ?
                 """, error, Timestamp.from(retryAt), callbackId, Timestamp.from(expectedRequestedAt)) == 1;
     }
@@ -467,7 +499,8 @@ public class YouTubeNotificationsRepository {
                 SET failure_count = ?,
                     last_error = 'YouTube denied the unsubscribe request. Retrying.',
                     next_request_at = ?,
-                    requested_at = NULL
+                    requested_at = NULL,
+                    challenge_pending = FALSE
                 WHERE callback_id = ?
                 """, nextFailures, Timestamp.from(nextRetry), row.id()) == 1;
     }
@@ -478,13 +511,15 @@ public class YouTubeNotificationsRepository {
         db.update("""
                 WITH locked AS (
                     SELECT id FROM youtube_notification_source
-                    WHERE pending_action <> 'NONE'
+                    WHERE pending_action <> 'NONE' AND failure_count > 0
                     ORDER BY id
                     FOR UPDATE
                 )
                 UPDATE youtube_notification_source s
                 SET next_request_at = ?,
-                    failure_count = 0
+                    challenge_pending = FALSE,
+                    failure_count = 0,
+                    subscription_error = NULL
                 FROM locked
                 WHERE locked.id = s.id
                 """, ts);
@@ -498,28 +533,28 @@ public class YouTubeNotificationsRepository {
                     SELECT id FROM youtube_notification_source
                     WHERE failure_count > 0
                        OR (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-                       OR (pending_action <> 'NONE' AND next_request_at > ?)
                     ORDER BY id
                     FOR UPDATE
                 )
                 UPDATE youtube_notification_source s
-                SET next_request_at = ?
+                SET next_request_at = ?,
+                    challenge_pending = FALSE
                 FROM locked
                 WHERE locked.id = s.id
-                """, ts, ts, ts);
+                """, ts, ts);
         db.update("""
                 WITH locked AS (
                     SELECT callback_id FROM youtube_subscription_cleanup
-                    WHERE expires_at > ?
-                      AND (failure_count > 0 OR next_request_at > ?)
+                    WHERE expires_at > ? AND failure_count > 0
                     ORDER BY callback_id
                     FOR UPDATE
                 )
                 UPDATE youtube_subscription_cleanup c
-                SET next_request_at = ?
+                SET next_request_at = ?,
+                    challenge_pending = FALSE
                 FROM locked
                 WHERE locked.callback_id = c.callback_id
-                """, ts, ts, ts);
+                """, ts, ts);
     }
 
     HealthCounts healthCounts(Instant now) {

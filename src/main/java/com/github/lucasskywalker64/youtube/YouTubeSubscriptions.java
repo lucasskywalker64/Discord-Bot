@@ -123,11 +123,10 @@ public class YouTubeSubscriptions {
     void requestPending() {
         var now = clock.instant();
         reconcileCleanups(now);
-        var settings = installation.youTubeSettings();
-        if (!settings.ready()) return;
-        int rebound = repository.rebindOrigin(settings.webhookUrl(), now, UUID::randomUUID, YouTubeSubscriptions::newSecret);
-        if (rebound > 0) {
-            log.info("Rebound {} YouTube subscription(s) with mismatched callback origin", rebound);
+        var rebind = repository.rebindOriginToCurrentConfiguration(now, UUID::randomUUID, YouTubeSubscriptions::newSecret);
+        if (!rebind.ready()) return;
+        if (rebind.rebound() > 0) {
+            log.info("Rebound {} YouTube subscription(s) with mismatched callback origin", rebind.rebound());
         }
         reconcileSubscriptions(now);
     }

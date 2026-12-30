@@ -303,6 +303,7 @@ function YouTubeSubscriptionsHealth({ csrf, refreshKey }: {
   const [retryError, setRetryError] = useState("");
   const [notice, setNotice] = useState("");
   const [retrying, setRetrying] = useState(false);
+  const requestIdRef = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -311,16 +312,20 @@ function YouTubeSubscriptionsHealth({ csrf, refreshKey }: {
     setRetryError("");
 
     async function refresh() {
+      const requestId = ++requestIdRef.current;
       try {
         const next = await adminRequest<YouTubeHealth>("youtube/subscriptions");
-        if (!active) return;
+        if (!active || requestId !== requestIdRef.current) return;
         setError("");
         setHealth(next);
-        if (next.status === "SYNCING" || next.status === "DEGRADED") {
+      } catch {
+        if (active && requestId === requestIdRef.current) {
+          setError("YouTube subscription health could not be loaded.");
+        }
+      } finally {
+        if (active) {
           timer = window.setTimeout(() => void refresh(), 5000);
         }
-      } catch {
-        if (active) setError("YouTube subscription health could not be loaded.");
       }
     }
 
@@ -335,12 +340,18 @@ function YouTubeSubscriptionsHealth({ csrf, refreshKey }: {
     setRetrying(true);
     setRetryError("");
     setNotice("");
+    const requestId = ++requestIdRef.current;
     try {
       const next = await adminRequest<YouTubeHealth>("youtube/subscriptions/retry", "", csrf);
-      setHealth(next);
-      setNotice("YouTube subscription retry triggered.");
+      if (requestId === requestIdRef.current) {
+        setError("");
+        setHealth(next);
+        setNotice("YouTube subscription retry triggered.");
+      }
     } catch {
-      setRetryError("Could not trigger a YouTube subscription retry. Try again.");
+      if (requestId === requestIdRef.current) {
+        setRetryError("Could not trigger a YouTube subscription retry. Try again.");
+      }
     } finally {
       setRetrying(false);
     }
