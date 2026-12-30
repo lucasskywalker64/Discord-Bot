@@ -13,6 +13,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -60,7 +61,21 @@ class YouTubeWebhookSecurityTest {
         assertEquals(HttpStatus.CONTENT_TOO_LARGE,
                 controller.receive(CALLBACK_ID, postRequest(oversized, signSha256(oversized))).getStatusCode());
 
-        // Properly HMAC-signed XXE payload -> 400 (DOCTYPE blocked)
+        // Properly HMAC-signed internal-entity DOCTYPE (would yield a valid video ID if DOCTYPE were allowed) -> 400
+        byte[] internalEntity = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!DOCTYPE feed [<!ENTITY xxe "dQw4w9WgXcQ">]>
+                <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+                  <entry>
+                    <yt:videoId>&xxe;</yt:videoId>
+                    <yt:channelId>UC1234567890123456789012</yt:channelId>
+                  </entry>
+                </feed>
+                """.getBytes(StandardCharsets.UTF_8);
+        assertEquals(HttpStatus.BAD_REQUEST,
+                controller.receive(CALLBACK_ID, postRequest(internalEntity, signSha256(internalEntity))).getStatusCode());
+
+        // Properly HMAC-signed external-entity XXE payload -> 400 (DOCTYPE blocked)
         byte[] xxe = """
                 <?xml version="1.0" encoding="UTF-8"?>
                 <!DOCTYPE feed [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
@@ -75,6 +90,11 @@ class YouTubeWebhookSecurityTest {
                 controller.receive(CALLBACK_ID, postRequest(xxe, signSha256(xxe))).getStatusCode());
 
         verify(subscriptions, never()).receive(any(), any());
+
+        // Positive control: identical valid feed with valid signature succeeds -> 204 and invokes receive
+        assertEquals(HttpStatus.NO_CONTENT,
+                controller.receive(CALLBACK_ID, postRequest(validFeed, signSha256(validFeed))).getStatusCode());
+        verify(subscriptions).receive(source, Set.of("dQw4w9WgXcQ"));
     }
 
     private static HttpServletRequest postRequest(byte[] body, String signature) throws IOException {

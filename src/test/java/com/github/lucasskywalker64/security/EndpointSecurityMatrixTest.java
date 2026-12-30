@@ -414,7 +414,12 @@ class EndpointSecurityMatrixTest {
                     .map(Enum::name)
                     .collect(java.util.stream.Collectors.toSet());
             if (methods.isEmpty()) {
-                methods = Set.of(HttpMethod.GET.name());
+                methods = Set.of(
+                        HttpMethod.GET.name(),
+                        HttpMethod.POST.name(),
+                        HttpMethod.PUT.name(),
+                        HttpMethod.DELETE.name(),
+                        HttpMethod.PATCH.name());
             }
             for (String pattern : patterns) {
                 for (String method : methods) {
