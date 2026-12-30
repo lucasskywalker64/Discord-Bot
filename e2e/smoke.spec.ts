@@ -106,9 +106,15 @@ test.describe.serial("Discord-Bot E2E regression suite", () => {
     await page.getByRole("button", { name: "Sign in" }).click();
     await expect(page.getByRole("heading", { name: "Installation setup" })).toBeVisible();
 
-    await page.route("**/admin/api/setup/deployment", route =>
-      route.fulfill({ status: 403, contentType: "application/json", body: "{}" }),
-    );
+    await page.route("**/admin/api/setup/deployment", route => {
+      const headers = { ...route.request().headers() };
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase().includes("csrf") || key.toLowerCase().includes("xsrf")) {
+          delete headers[key];
+        }
+      }
+      return route.continue({ headers });
+    });
     await page.getByRole("button", { name: "Server" }).click();
     await page.getByRole("button", { name: "Save and continue" }).first().click();
 

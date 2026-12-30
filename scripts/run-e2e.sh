@@ -46,6 +46,8 @@ cleanup() {
   rm -f "$LOG_FILE"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 PG_CID="$(docker run -d --rm --tmpfs /var/lib/postgresql/data:rw \
   -p 127.0.0.1:0:5432 \
@@ -56,10 +58,10 @@ PG_CID="$(docker run -d --rm --tmpfs /var/lib/postgresql/data:rw \
 
 PG_PORT="$(docker port "$PG_CID" 5432/tcp | awk -F: '{print $NF}')"
 for ((i = 0; i < 60; i++)); do
-  docker exec "$PG_CID" pg_isready -U discord_e2e -d discord_bot_e2e >/dev/null 2>&1 && break
+  docker exec "$PG_CID" pg_isready -h 127.0.0.1 -p 5432 -U discord_e2e -d discord_bot_e2e >/dev/null 2>&1 && break
   sleep 0.5
 done
-docker exec "$PG_CID" pg_isready -U discord_e2e -d discord_bot_e2e >/dev/null 2>&1
+docker exec "$PG_CID" pg_isready -h 127.0.0.1 -p 5432 -U discord_e2e -d discord_bot_e2e >/dev/null 2>&1
 
 SERVER_ADDRESS=127.0.0.1 \
 SERVER_PORT="$PUBLIC_PORT" \
