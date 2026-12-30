@@ -51,7 +51,6 @@ jobs:
 
           ignored_root_files = {
               '.pr_agent.toml',
-              '.pre-commit-config.yaml',
               '.gitignore',
               '.gitattributes',
           }
@@ -61,7 +60,11 @@ jobs:
           else:
               verify = False
               for path in files:
-                  if path in ('.github/workflows/verify.yml', '.github/workflows/container-release.yml'):
+                  if path in (
+                      '.github/workflows/verify.yml',
+                      '.github/workflows/container-release.yml',
+                      '.github/workflows/pr-agent.yml',
+                  ):
                       verify = True
                       break
                   matched_ignored = (
@@ -75,6 +78,31 @@ jobs:
 
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
               out.write(f"verify={'true' if verify else 'false'}\n")
+
+  security-scan:
+    name: Security scan
+    needs: changes
+    if: needs.changes.outputs.verify == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks and semgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" \
+            | sudo tar -C /usr/local/bin -xzf - gitleaks
+          python3 -m venv /tmp/semgrep-venv
+          /tmp/semgrep-venv/bin/pip install --quiet --no-cache-dir semgrep==1.190.0
+          sudo ln -sf /tmp/semgrep-venv/bin/semgrep /usr/local/bin/semgrep
+      - name: Run secret and SAST checks
+        run: ./scripts/security-check.sh --gitleaks --semgrep
 
   release-scripts-test:
     name: Release script tests
@@ -109,6 +137,13 @@ jobs:
           java-version: '25.0.5+8'
           cache: maven
       - run: ./mvnw -B -ntp verify
+      - name: Scan dependencies and Dockerfile with Trivy
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz" \
+            | sudo tar -C /usr/local/bin -xzf - trivy
+          ./scripts/security-check.sh --trivy-fs
       - name: Stage verified application JAR
         run: |
           set -euo pipefail
@@ -161,6 +196,13 @@ jobs:
             OCI_CREATED=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max,ignore-error=true
+      - name: Scan candidate image for fixable HIGH/CRITICAL CVEs
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz" \
+            | sudo tar -C /usr/local/bin -xzf - trivy
+          ./scripts/security-check.sh --image "discord-bot:candidate-${GITHUB_SHA}"
       - name: Build static deploy bundle
         run: ./scripts/build-release-bundle.sh "candidate-${GITHUB_SHA}" dist
       - name: Verify Compose stack and docker run contract
@@ -174,13 +216,14 @@ jobs:
 
   ci-passed:
     name: ci-passed
-    needs: [changes, release-scripts-test, verify, container-verify]
+    needs: [changes, security-scan, release-scripts-test, verify, container-verify]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       CHANGES_RESULT: ${{ needs.changes.result }}
       VERIFY_REQUIRED: ${{ needs.changes.outputs.verify }}
+      SECURITY_SCAN_RESULT: ${{ needs.security-scan.result }}
       SCRIPTS_TEST_RESULT: ${{ needs.release-scripts-test.result }}
       VERIFY_RESULT: ${{ needs.verify.result }}
       CONTAINER_VERIFY_RESULT: ${{ needs.container-verify.result }}
@@ -194,6 +237,10 @@ jobs:
             exit 1
           fi
           if [ "$VERIFY_REQUIRED" = "true" ]; then
+            if [ "$SECURITY_SCAN_RESULT" != "success" ]; then
+              echo "security-scan job did not pass: $SECURITY_SCAN_RESULT" >&2
+              exit 1
+            fi
             if [ "$SCRIPTS_TEST_RESULT" != "success" ]; then
               echo "release-scripts-test job did not pass: $SCRIPTS_TEST_RESULT" >&2
               exit 1
@@ -207,8 +254,8 @@ jobs:
               exit 1
             fi
           else
-            if [ "$SCRIPTS_TEST_RESULT" != "skipped" ] || [ "$VERIFY_RESULT" != "skipped" ] || [ "$CONTAINER_VERIFY_RESULT" != "skipped" ]; then
-              echo "unexpected job state when verify=false: scripts=$SCRIPTS_TEST_RESULT verify=$VERIFY_RESULT container-verify=$CONTAINER_VERIFY_RESULT" >&2
+            if [ "$SECURITY_SCAN_RESULT" != "skipped" ] || [ "$SCRIPTS_TEST_RESULT" != "skipped" ] || [ "$VERIFY_RESULT" != "skipped" ] || [ "$CONTAINER_VERIFY_RESULT" != "skipped" ]; then
+              echo "unexpected job state when verify=false: security=$SECURITY_SCAN_RESULT scripts=$SCRIPTS_TEST_RESULT verify=$VERIFY_RESULT container-verify=$CONTAINER_VERIFY_RESULT" >&2
               exit 1
             fi
           fi

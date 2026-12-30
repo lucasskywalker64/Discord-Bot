@@ -1,0 +1,21 @@
+title = "Discord-Bot gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic EventSub HMAC test vector"
+paths = [
+  '''^src/test/java/com/github/lucasskywalker64/twitch/eventsub/EventSubSignatureVerifierTest\.java$''',
+]
+regexes = [
+  '''0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef''',
+]
+
+[[allowlists]]
+description = "Generated build artifacts"
+paths = [
+  '''^target/''',
+  '''^frontend/node_modules/''',
+  '''^\.tmp/''',
+]
