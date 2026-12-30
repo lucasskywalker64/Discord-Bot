@@ -5,6 +5,7 @@ useDefault = true
 
 [[allowlists]]
 description = "Synthetic EventSub HMAC test vector"
+condition = "AND"
 paths = [
   '''^src/test/java/com/github/lucasskywalker64/twitch/eventsub/EventSubSignatureVerifierTest\.java$''',
 ]
