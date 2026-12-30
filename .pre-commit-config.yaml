@@ -7,3 +7,17 @@ repos:
       - id: check-yaml
       - id: check-xml
       - id: check-added-large-files
+  - repo: local
+    hooks:
+      - id: gitleaks-staged
+        name: gitleaks (staged secrets)
+        entry: ./scripts/security-check.sh --staged
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+      - id: security-check
+        name: security checks (gitleaks, semgrep, trivy)
+        entry: ./scripts/security-check.sh --pre-push
+        language: system
+        pass_filenames: false
+        stages: [pre-push]

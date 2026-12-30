@@ -51,7 +51,9 @@ Single-context layout (`GLOSSARY.md`, `docs/adr/`, and `#36`). See `docs/agents/
 
 Run full verification through the Maven Wrapper (`./mvnw -B -ntp verify` on Unix
 or `.\mvnw.cmd -B -ntp verify` on Windows), which builds both React dashboards
-and runs the JUnit + Testcontainers PostgreSQL suite.
+and runs the JUnit + Testcontainers PostgreSQL suite plus SpotBugs + FindSecBugs.
+Run `./scripts/security-check.sh` for local secret, SAST, and dependency CVE
+checks (also wired into `pre-commit` / `pre-push` hooks and CI).
 
 ### Git worktrees
 

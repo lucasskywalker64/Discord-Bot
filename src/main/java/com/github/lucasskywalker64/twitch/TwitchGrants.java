@@ -114,10 +114,13 @@ public class TwitchGrants {
                 return new TokenResult.TemporarilyUnavailable();
             }
         } finally {
-            if (missing && !lock.hasQueuedThreads()) {
-                grantLocks.remove(grantId, lock);
+            try {
+                if (missing && !lock.hasQueuedThreads()) {
+                    grantLocks.remove(grantId, lock);
+                }
+            } finally {
+                lock.unlock();
             }
-            lock.unlock();
         }
     }
 
@@ -155,10 +158,13 @@ public class TwitchGrants {
             }
             return refreshLocked(settings, grant);
         } finally {
-            if (missing && !lock.hasQueuedThreads()) {
-                grantLocks.remove(grantId, lock);
+            try {
+                if (missing && !lock.hasQueuedThreads()) {
+                    grantLocks.remove(grantId, lock);
+                }
+            } finally {
+                lock.unlock();
             }
-            lock.unlock();
         }
     }
 
@@ -350,10 +356,13 @@ public class TwitchGrants {
             }
             return true;
         } finally {
-            if (missing && !lock.hasQueuedThreads()) {
-                grantLocks.remove(grantId, lock);
+            try {
+                if (missing && !lock.hasQueuedThreads()) {
+                    grantLocks.remove(grantId, lock);
+                }
+            } finally {
+                lock.unlock();
             }
-            lock.unlock();
         }
     }
 
