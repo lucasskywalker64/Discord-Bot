@@ -14,8 +14,8 @@ import java.util.Optional;
 @Repository
 public class ReactionRoleRepository {
 
-    private static final int MAX_GUILD_MAPPINGS = 500;
-    private static final int MAX_MESSAGE_MAPPINGS = 250;
+    public static final int MAX_GUILD_MAPPINGS = 500;
+    public static final int MAX_MESSAGE_MAPPINGS = 250;
 
     private final JdbcTemplate db;
 
@@ -85,11 +85,26 @@ public class ReactionRoleRepository {
                 """, ReactionRoleRepository::mapRow, guildId, pattern, pattern, limit);
     }
 
-    public void insert(ReactionRoleMapping mapping) {
-        db.update("""
+    public int countByGuild(String guildId) {
+        Integer count = db.queryForObject(
+                "SELECT COUNT(*) FROM reaction_role_mapping WHERE guild_id = ?",
+                Integer.class, guildId);
+        return count == null ? 0 : count;
+    }
+
+    public int countByMessage(String guildId, String channelId, String messageId) {
+        Integer count = db.queryForObject(
+                "SELECT COUNT(*) FROM reaction_role_mapping WHERE guild_id = ? AND channel_id = ? AND message_id = ?",
+                Integer.class, guildId, channelId, messageId);
+        return count == null ? 0 : count;
+    }
+
+    public boolean insert(ReactionRoleMapping mapping) {
+        return db.update("""
                 INSERT INTO reaction_role_mapping (
                     guild_id, role_id, role_name, channel_id, message_id, emoji, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT DO NOTHING
                 """,
                 mapping.guildId(),
                 mapping.roleId(),
@@ -97,7 +112,7 @@ public class ReactionRoleRepository {
                 mapping.channelId(),
                 mapping.messageId(),
                 mapping.emoji(),
-                Timestamp.from(mapping.createdAt()));
+                Timestamp.from(mapping.createdAt())) == 1;
     }
 
     public Optional<ReactionRoleMapping> deleteByGuildAndRole(String guildId, String roleId) {

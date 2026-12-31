@@ -3,6 +3,7 @@ package com.github.lucasskywalker64.commands.reaction;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleMapping;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleOperations;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleRepository;
+import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.MessageEmbed;
@@ -33,8 +34,10 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -93,6 +96,7 @@ class ReactionRoleEventHandlerTest {
         when(guild.getId()).thenReturn(GUILD_ID);
         when(guild.getRoleById(ROLE_ID)).thenReturn(role);
         when(guild.getSelfMember()).thenReturn(self);
+        when(self.hasPermission(Permission.MANAGE_ROLES)).thenReturn(true);
         when(self.canInteract(role)).thenReturn(true);
         when(guild.addRoleToMember(user, role)).thenReturn(addRole);
 
@@ -127,6 +131,7 @@ class ReactionRoleEventHandlerTest {
         when(guild.getId()).thenReturn(GUILD_ID);
         when(guild.getRoleById(ROLE_ID)).thenReturn(role);
         when(guild.getSelfMember()).thenReturn(self);
+        when(self.hasPermission(Permission.MANAGE_ROLES)).thenReturn(true);
         when(self.canInteract(role)).thenReturn(true);
         when(guild.removeRoleFromMember(user, role)).thenReturn(removeRole);
 
@@ -201,6 +206,7 @@ class ReactionRoleEventHandlerTest {
         when(failingAdd.submit()).thenReturn(CompletableFuture.failedFuture(new IllegalStateException("Unknown Member")));
         when(guild.getRoleById(ROLE_ID)).thenReturn(liveRole);
         when(guild.getSelfMember()).thenReturn(self);
+        when(self.hasPermission(Permission.MANAGE_ROLES)).thenReturn(true);
         when(self.canInteract(liveRole)).thenReturn(true);
         when(guild.addRoleToMember(user, liveRole)).thenReturn(failingAdd);
 
@@ -222,6 +228,7 @@ class ReactionRoleEventHandlerTest {
         when(guild.getId()).thenReturn(GUILD_ID);
         when(guild.getRoleById(ROLE_ID)).thenReturn(role);
         when(guild.getSelfMember()).thenReturn(self);
+        when(self.hasPermission(Permission.MANAGE_ROLES)).thenReturn(true);
         when(self.canInteract(role)).thenReturn(true);
 
         var order = Collections.synchronizedList(new ArrayList<String>());
@@ -290,6 +297,45 @@ class ReactionRoleEventHandlerTest {
         var lastFooter = embeds.getLast().getFooter();
         assertTrue(lastFooter != null && lastFooter.getText() != null
                 && lastFooter.getText().contains("Open the dashboard to view all mappings."));
+    }
+
+    @Test
+    void recoversWhenExecutorRejectsDispatchSoSubsequentEventsDoNotStall() {
+        var mapping = new ReactionRoleMapping(
+                GUILD_ID, ROLE_ID, "Gamer", CHANNEL_ID, MESSAGE_ID, "👍", Instant.parse("2026-12-30T00:00:00Z"));
+        when(repository.findActiveMatch(GUILD_ID, CHANNEL_ID, MESSAGE_ID, "👍", null))
+                .thenReturn(Optional.of(mapping));
+
+        var guild = mock(Guild.class);
+        var role = role(ROLE_ID, "Gamer");
+        var self = mock(SelfMember.class);
+        var user = user(USER_ID, false);
+        when(guild.getId()).thenReturn(GUILD_ID);
+        when(guild.getRoleById(ROLE_ID)).thenReturn(role);
+        when(guild.getSelfMember()).thenReturn(self);
+        when(self.hasPermission(Permission.MANAGE_ROLES)).thenReturn(true);
+        when(self.canInteract(role)).thenReturn(true);
+
+        AuditableRestAction<Void> removeRole = mock();
+        when(removeRole.submit()).thenReturn(CompletableFuture.completedFuture(null));
+        when(guild.removeRoleFromMember(user, role)).thenReturn(removeRole);
+        CacheRestAction<PrivateChannel> openDm = mock();
+        when(user.openPrivateChannel()).thenReturn(openDm);
+        when(openDm.submit()).thenReturn(CompletableFuture.failedFuture(new IllegalStateException("DM disabled")));
+
+        var attempts = new AtomicInteger();
+        var resilientHandler = new ReactionRoleEventHandler(repository, task -> {
+            if (attempts.incrementAndGet() == 1) {
+                throw new RejectedExecutionException("executor saturated");
+            }
+            task.run();
+        });
+
+        resilientHandler.handleReactionAdd(addEvent(guild, CHANNEL_ID, MESSAGE_ID, user, unicodeEmoji("👍")));
+        resilientHandler.handleReactionRemove(removeEvent(guild, CHANNEL_ID, MESSAGE_ID, user, unicodeEmoji("👍")));
+
+        verify(guild, never()).addRoleToMember(any(), any());
+        verify(guild).removeRoleFromMember(user, role);
     }
 
     private static MessageReactionAddEvent addEvent(Guild guild, String channelId, String messageId,

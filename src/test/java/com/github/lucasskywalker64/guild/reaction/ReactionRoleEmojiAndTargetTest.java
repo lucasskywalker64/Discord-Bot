@@ -105,6 +105,14 @@ class ReactionRoleEmojiAndTargetTest {
         var badInput = assertInstanceOf(ReactionRoleMessageTarget.Resolution.Error.class,
                 ReactionRoleMessageTarget.resolve("111", "222", "https://example.com/channels/111/222/333"));
         assertEquals("invalid_message_id", badInput.code());
+
+        var foreignChannel = assertInstanceOf(ReactionRoleMessageTarget.Resolution.Error.class,
+                ReactionRoleMessageTarget.resolve("111", "foreign:9001", "333"));
+        assertEquals("invalid_channel", foreignChannel.code());
+
+        var nonNumericChannel = assertInstanceOf(ReactionRoleMessageTarget.Resolution.Error.class,
+                ReactionRoleMessageTarget.resolve("111", "abc", "333"));
+        assertEquals("invalid_channel", nonNumericChannel.code());
     }
 
     @Test

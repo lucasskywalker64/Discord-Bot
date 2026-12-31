@@ -161,7 +161,7 @@ public class ReactionRoleDisplay implements SubcommandModule {
         if (mapping.roleMissing()) {
             rolePart = mapping.roleName() + " (`" + mapping.roleId() + "`, deleted role)";
         } else if (mapping.roleUnassignable()) {
-            rolePart = "<@&" + mapping.roleId() + "> (cannot assign: above bot role)";
+            rolePart = "<@&" + mapping.roleId() + "> (cannot assign: missing Manage Roles permission or above bot role)";
         } else {
             rolePart = "<@&" + mapping.roleId() + ">";
         }

@@ -32,6 +32,7 @@ public final class ProviderTestServer implements AutoCloseable {
             """;
     public volatile boolean failLeave;
     public volatile Consumer<String> onGuildLookup = _ -> {};
+    public volatile Runnable onReactionPut = () -> {};
     public volatile Runnable onTwitchRefresh = () -> {};
     public final Map<String, String> guildOwners = new ConcurrentHashMap<>();
     public final Map<String, String> guildChannels = new ConcurrentHashMap<>();
@@ -371,6 +372,9 @@ public final class ProviderTestServer implements AutoCloseable {
             if (!channelMessages.containsKey(channelId + ":" + messageId)) {
                 send(request, "{\"code\":10008,\"message\":\"Unknown Message\"}", 404);
                 return;
+            }
+            if ("PUT".equals(received.method())) {
+                onReactionPut.run();
             }
             send(request, "", 204);
         }

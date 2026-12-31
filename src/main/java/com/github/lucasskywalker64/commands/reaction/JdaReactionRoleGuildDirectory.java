@@ -210,6 +210,12 @@ public final class JdaReactionRoleGuildDirectory implements ReactionRoleGuildDir
         }
 
         @Override
+        public boolean botCanManageRoles() {
+            Member self = guild.getSelfMember();
+            return self != null && self.hasPermission(Permission.MANAGE_ROLES);
+        }
+
+        @Override
         public boolean hasAssignableRole(String roleId) {
             Role role = guild.getRoleById(roleId);
             return role != null && isAssignableByBot(guild, role);

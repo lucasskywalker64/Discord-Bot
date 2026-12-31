@@ -77,6 +77,8 @@ function errorMessage(status: number, body: ErrorBody, fallback: string): string
       return "That role is already configured as a reaction role in this guild.";
     case "emoji_already_mapped":
       return "That emoji is already mapped on the target message.";
+    case "mapping_limit_reached":
+      return body.message || "This guild or message has reached the reaction-role mapping limit.";
     case "mapping_not_found":
       return "That reaction-role mapping has already been removed.";
     case "discord_permission_denied":
@@ -482,7 +484,7 @@ export function ReactionRolesPanel({ csrf, onManageGuild, onBusyChange }: {
             )}
             {!mapping.roleMissing && mapping.roleUnassignable && (
               <p role="alert" className="form-error">
-                Role @{mapping.roleName} is currently at or above the bot's highest role and cannot be granted until role hierarchy is adjusted.
+                Role @{mapping.roleName} cannot currently be granted because the bot lacks Manage Roles or the role is at or above the bot's highest role.
               </p>
             )}
             {mapping.channelMissing && (

@@ -141,6 +141,7 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
     private static final String ROLE_A2 = "8011";
     private static final String ROLE_A3 = "8012";
     private static final String ROLE_B1 = "8099";
+    private static final String ROLE_B2 = "8098";
 
     private static final String CUSTOM_EMOJI_A_ID = "555555555555555555";
     private static final String ANIMATED_EMOJI_A_ID = "555555555555555556";
@@ -178,13 +179,13 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
                 """);
         providers.guildRoles.put(GUILD_A, """
                 [
-                  {"id":"111","name":"@everyone","position":0,"managed":false},
-                  {"id":"8001","name":"AboveBot","position":20,"managed":false},
-                  {"id":"8000","name":"BotHighest","position":10,"managed":true},
-                  {"id":"8002","name":"ManagedIntegration","position":5,"managed":true},
-                  {"id":"8010","name":"Gamer","position":5,"managed":false},
-                  {"id":"8011","name":"Artist","position":4,"managed":false},
-                  {"id":"8012","name":"Streamer","position":3,"managed":false}
+                  {"id":"111","name":"@everyone","position":0,"managed":false,"permissions":"0"},
+                  {"id":"8001","name":"AboveBot","position":20,"managed":false,"permissions":"0"},
+                  {"id":"8000","name":"BotHighest","position":10,"managed":true,"permissions":"268435456"},
+                  {"id":"8002","name":"ManagedIntegration","position":5,"managed":true,"permissions":"0"},
+                  {"id":"8010","name":"Gamer","position":5,"managed":false,"permissions":"0"},
+                  {"id":"8011","name":"Artist","position":4,"managed":false,"permissions":"0"},
+                  {"id":"8012","name":"Streamer","position":3,"managed":false,"permissions":"0"}
                 ]
                 """);
         providers.guildBotMembers.put(GUILD_A, "{\"roles\":[\"8000\"]}");
@@ -203,9 +204,10 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
                 """);
         providers.guildRoles.put(GUILD_B, """
                 [
-                  {"id":"333","name":"@everyone","position":0,"managed":false},
-                  {"id":"8090","name":"BotB","position":10,"managed":true},
-                  {"id":"8099","name":"OtherRole","position":5,"managed":false}
+                  {"id":"333","name":"@everyone","position":0,"managed":false,"permissions":"0"},
+                  {"id":"8090","name":"BotB","position":10,"managed":true,"permissions":"268435456"},
+                  {"id":"8099","name":"OtherRole","position":5,"managed":false,"permissions":"0"},
+                  {"id":"8098","name":"SecondOtherRole","position":4,"managed":false,"permissions":"0"}
                 ]
                 """);
         providers.guildBotMembers.put(GUILD_B, "{\"roles\":[\"8090\"]}");
@@ -334,9 +336,9 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             // Simulate deleted role and deleted channel in Discord -> stale indicators returned, removal still works!
             providers.guildRoles.put(GUILD_A, """
                     [
-                      {"id":"111","name":"@everyone","position":0,"managed":false},
-                      {"id":"8000","name":"BotHighest","position":10,"managed":true},
-                      {"id":"8011","name":"Artist","position":4,"managed":false}
+                      {"id":"111","name":"@everyone","position":0,"managed":false,"permissions":"0"},
+                      {"id":"8000","name":"BotHighest","position":10,"managed":true,"permissions":"268435456"},
+                      {"id":"8011","name":"Artist","position":4,"managed":false,"permissions":"0"}
                     ]
                     """);
             providers.guildChannels.put(GUILD_A, """
@@ -444,6 +446,35 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             assertEquals(409, permFail.statusCode());
             assertEquals("discord_permission_denied", JSON.readTree(permFail.body()).path("code").asString());
 
+            // Bot lacking Manage Roles permission is rejected on both dashboard and Discord without persisting,
+            // and marks existing mappings as unassignable.
+            String originalRolesA = providers.guildRoles.get(GUILD_A);
+            providers.guildRoles.put(GUILD_A, originalRolesA.replace("\"268435456\"", "\"0\""));
+            var noManageRolesAdd = ownerA.postJson("/dashboard/api/guilds/" + GUILD_A + "/settings/reaction-roles", """
+                    {"enrollment":"%s","channelId":"%s","messageInput":"%s","roleId":"%s","emoji":"🔥"}
+                    """.formatted(enrollmentA, NEWS_A, MSG_A2, ROLE_A2));
+            assertEquals(409, noManageRolesAdd.statusCode());
+            assertEquals("discord_permission_denied", JSON.readTree(noManageRolesAdd.body()).path("code").asString());
+            var noManageRolesList = ownerA.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/reaction-roles");
+            assertEquals(200, noManageRolesList.statusCode());
+            assertTrue(JSON.readTree(noManageRolesList.body()).path("mappings").get(0).path("roleUnassignable").asBoolean());
+            providers.guildRoles.put(GUILD_A, originalRolesA);
+
+            var jdaNoPerm = jdaGuildA();
+            when(jdaNoPerm.getSelfMember().hasPermission(Permission.MANAGE_ROLES)).thenReturn(false);
+            String jdaNoManageRoles = invokeReactionAdd(gateway.jda(), listener, jdaNoPerm, OWNER_A, true, true,
+                    NEWS_A, ChannelType.NEWS, MSG_A2, ROLE_A2, "🔥");
+            assertEquals("The bot lacks the Manage Roles permission in this guild.", jdaNoManageRoles);
+
+            // Transient Discord emoji lookup 503 returns 503 discord_unavailable instead of 400 invalid_emoji.
+            providers.status("/discord/guilds/" + GUILD_A + "/emojis", 503);
+            var emojiUnavailable = ownerA.postJson("/dashboard/api/guilds/" + GUILD_A + "/settings/reaction-roles", """
+                    {"enrollment":"%s","channelId":"%s","messageInput":"%s","roleId":"%s","emoji":"<:wave:%s>"}
+                    """.formatted(enrollmentA, TEXT_A, MSG_A1, ROLE_A2, CUSTOM_EMOJI_A_ID));
+            providers.status("/discord/guilds/" + GUILD_A + "/emojis", 200);
+            assertEquals(503, emojiUnavailable.statusCode());
+            assertEquals("discord_unavailable", JSON.readTree(emojiUnavailable.body()).path("code").asString());
+
             // Cross-guild authorization isolation: ownerB cannot read, add, or delete Guild A's mappings.
             assertEquals(403, ownerB.getJson("/dashboard/api/guilds/" + GUILD_A + "/settings/reaction-roles").statusCode());
             assertEquals(403, ownerB.postJson("/dashboard/api/guilds/" + GUILD_A + "/settings/reaction-roles", """
@@ -485,18 +516,23 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             assertEquals(0, repo.findByGuild(GUILD_A).size());
             assertEquals(1, repo.findByGuild(GUILD_B).size());
 
-            // Mid-flight session revocation during add rolls back bot reaction and leaves no stored row.
+            // Mid-flight session revocation after reaction PUT rolls back bot reaction and leaves no stored row.
             providers.clearDiscordMutations();
             var jdbc = application.getBean(JdbcTemplate.class);
-            providers.onGuildLookup = _ -> jdbc.update("DELETE FROM dashboard_session WHERE account_id=("
+            providers.onReactionPut = () -> jdbc.update("DELETE FROM dashboard_session WHERE account_id=("
                     + "SELECT id FROM dashboard_account WHERE discord_id=?)", OWNER_B);
             var midFlight = ownerB.postJson("/dashboard/api/guilds/" + GUILD_B + "/settings/reaction-roles", """
                     {"enrollment":"%s","channelId":"%s","messageInput":"%s","roleId":"%s","emoji":"🔥"}
-                    """.formatted(enrollmentB, TEXT_B, MSG_B1, ROLE_B1));
-            providers.onGuildLookup = _ -> {};
+                    """.formatted(enrollmentB, TEXT_B, MSG_B1, ROLE_B2));
+            providers.onReactionPut = () -> {};
             assertEquals(401, midFlight.statusCode());
             assertEquals("stale_session", JSON.readTree(midFlight.body()).path("code").asString());
             assertEquals(1, repo.findByGuild(GUILD_B).size());
+            var reactionOps = providers.discordMutations().stream()
+                    .filter(m -> m.path().contains("/channels/" + TEXT_B + "/messages/" + MSG_B1 + "/reactions/"))
+                    .map(ProviderTestServer.Received::method)
+                    .toList();
+            assertEquals(List.of("PUT", "DELETE"), reactionOps);
         }
     }
 
@@ -508,9 +544,9 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
         providers.guildChannels.put(guildC, "[{\"id\":\"9444\",\"guild_id\":\"444\",\"type\":0,\"name\":\"new-guild\",\"position\":0}]");
         providers.guildRoles.put(guildC, """
                 [
-                  {"id":"444","name":"@everyone","position":0,"managed":false},
-                  {"id":"8440","name":"BotC","position":10,"managed":true},
-                  {"id":"8441","name":"NewRole","position":5,"managed":false}
+                  {"id":"444","name":"@everyone","position":0,"managed":false,"permissions":"0"},
+                  {"id":"8440","name":"BotC","position":10,"managed":true,"permissions":"268435456"},
+                  {"id":"8441","name":"NewRole","position":5,"managed":false,"permissions":"0"}
                 ]
                 """);
         providers.guildBotMembers.put(guildC, "{\"roles\":[\"8440\"]}");
@@ -592,6 +628,7 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
         when(guild.updateCommands()).thenReturn(mock(CommandListUpdateAction.class, RETURNS_SELF));
 
         var self = mock(SelfMember.class);
+        when(self.hasPermission(Permission.MANAGE_ROLES)).thenReturn(true);
         when(guild.getSelfMember()).thenReturn(self);
 
         var text = mock(TextChannel.class);

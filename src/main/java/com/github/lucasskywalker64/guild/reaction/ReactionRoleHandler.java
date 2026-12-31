@@ -18,7 +18,6 @@ import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionException;
@@ -30,6 +29,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 @Service
@@ -38,6 +38,7 @@ public class ReactionRoleHandler {
     private static final Logger log = LoggerFactory.getLogger(ReactionRoleHandler.class);
     private static final int TRANSACTION_TIMEOUT_SECONDS = 5;
     private static final int MAX_ROLE_NAME_LENGTH = 100;
+    private static final int GUILD_LOCK_STRIPES = 64;
 
     private final GuildConfigurationRepository configurations;
     private final ReactionRoleRepository repository;
@@ -45,6 +46,7 @@ public class ReactionRoleHandler {
     private final TransactionTemplate readTransactions;
     private final TransactionTemplate writeTransactions;
     private final Clock clock;
+    private final ReentrantLock[] guildLocks;
 
     public ReactionRoleHandler(GuildConfigurationRepository configurations,
                                ReactionRoleRepository repository,
@@ -60,6 +62,10 @@ public class ReactionRoleHandler {
         this.writeTransactions = new TransactionTemplate(transactionManager);
         this.writeTransactions.setTimeout(TRANSACTION_TIMEOUT_SECONDS);
         this.clock = clock;
+        this.guildLocks = new ReentrantLock[GUILD_LOCK_STRIPES];
+        for (int i = 0; i < GUILD_LOCK_STRIPES; i++) {
+            this.guildLocks[i] = new ReentrantLock();
+        }
     }
 
     public GuildOperationOutcome<SettingsView> list(ListQuery query, ReactionRoleGuildDirectory directory) {
@@ -124,6 +130,13 @@ public class ReactionRoleHandler {
                     "Choose an existing text channel, announcement channel, or active public thread in this guild.");
         }
 
+        if (!guildView.botCanManageRoles()) {
+            return new GuildOperationOutcome.Conflict<>(
+                    GuildOperationOutcome.Conflict.Reason.DISCORD_PERMISSION_DENIED,
+                    "discord_permission_denied",
+                    "The bot lacks the Manage Roles permission in this guild.");
+        }
+
         if (!guildView.hasAssignableRole(roleId)) {
             if (command.guildId().equals(roleId) || guildView.hasRole(roleId)) {
                 return new GuildOperationOutcome.ValidationFailed<>(
@@ -165,140 +178,141 @@ public class ReactionRoleHandler {
             }
         }
 
-        // Check existing duplicates before adding a reaction in Discord.
-        Optional<GuildOperationOutcome<Void>> preDuplicateCheck = runBounded(readTransactions, () -> {
-            TxAuth verified = verifyInTransaction(
-                    command.actor(), command.guildId(), command.expectedEnrollment(), false);
-            if (verified instanceof TxAuth.Rejected(var outcome)) {
-                return Optional.of(propagateFailure(outcome));
-            }
-            return Optional.ofNullable(checkDuplicate(
-                    command.guildId(), roleId, target.channelId(), target.messageId(),
-                    canonicalEmoji, customEmojiId));
-        }, () -> Optional.of(storageUnavailable()));
-        if (preDuplicateCheck.isPresent()) {
-            return propagateFailure(preDuplicateCheck.get());
-        }
-
-        ReactionRoleGuildDirectory.MessageCheckResult messageCheck;
-        try {
-            messageCheck = directory.verifyMessage(
-                    command.guildId(), expectedAppId, target.channelId(), target.messageId());
-        } catch (DataAccessException | TransactionException | PersistenceException failure) {
-            log.warn("Reaction role storage failure during message verification", failure);
-            return storageUnavailable();
-        }
-        switch (messageCheck) {
-            case ReactionRoleGuildDirectory.MessageCheckResult.Exists _ -> {}
-            case ReactionRoleGuildDirectory.MessageCheckResult.NotFound _ -> {
-                return new GuildOperationOutcome.ValidationFailed<>(
-                        "message_not_found", "The target message was not found in the selected channel.");
-            }
-            case ReactionRoleGuildDirectory.MessageCheckResult.MissingPermissions _ -> {
-                return new GuildOperationOutcome.Conflict<>(
-                        GuildOperationOutcome.Conflict.Reason.DISCORD_PERMISSION_DENIED,
-                        "discord_permission_denied",
-                        "The bot lacks Discord permissions to read messages in that channel.");
-            }
-            case ReactionRoleGuildDirectory.MessageCheckResult.Absent _ -> {
-                return botAbsent();
-            }
-            case ReactionRoleGuildDirectory.MessageCheckResult.Unavailable _ -> {
-                return discordUnavailable();
-            }
-        }
-
-        ReactionRoleGuildDirectory.ReactionResult reactionResult;
-        try {
-            reactionResult = directory.addReaction(
-                    command.guildId(), expectedAppId, target.channelId(), target.messageId(), canonicalEmoji);
-        } catch (DataAccessException | TransactionException | PersistenceException failure) {
-            log.warn("Reaction role storage failure during Discord reaction add", failure);
-            return storageUnavailable();
-        }
-        switch (reactionResult) {
-            case ReactionRoleGuildDirectory.ReactionResult.Succeeded _ -> {}
-            case ReactionRoleGuildDirectory.ReactionResult.NotFound _ -> {
-                return new GuildOperationOutcome.ValidationFailed<>(
-                        "message_not_found", "The target message was not found in the selected channel.");
-            }
-            case ReactionRoleGuildDirectory.ReactionResult.InvalidEmoji _ -> {
-                return new GuildOperationOutcome.ValidationFailed<>(
-                        "invalid_emoji", "That emoji could not be used as a reaction on the target message.");
-            }
-            case ReactionRoleGuildDirectory.ReactionResult.MissingPermissions _ -> {
-                return new GuildOperationOutcome.Conflict<>(
-                        GuildOperationOutcome.Conflict.Reason.DISCORD_PERMISSION_DENIED,
-                        "discord_permission_denied",
-                        "The bot lacks Discord permissions to add reactions in that channel.");
-            }
-            case ReactionRoleGuildDirectory.ReactionResult.Absent _ -> {
-                return botAbsent();
-            }
-            case ReactionRoleGuildDirectory.ReactionResult.Unavailable _ -> {
-                return discordUnavailable();
-            }
-        }
-
-        String roleName = truncateRoleName(guildView.findRoleName(roleId).orElse(roleId));
-        var mapping = new ReactionRoleMapping(
-                command.guildId(),
-                roleId,
-                roleName,
-                target.channelId(),
-                target.messageId(),
-                canonicalEmoji,
-                clock.instant());
-
-        AddCommit commit = runBounded(writeTransactions, () -> {
-            TxAuth verified = verifyInTransaction(
-                    command.actor(), command.guildId(), command.expectedEnrollment(), true);
-            if (verified instanceof TxAuth.Rejected(var rejected)) {
-                return new AddCommit.Failed(propagateFailure(rejected), true);
-            }
-            UUID enrollment = ((TxAuth.Valid) verified).enrollment();
-
-            GuildOperationOutcome<Void> duplicate = checkDuplicate(
-                    command.guildId(), roleId, target.channelId(), target.messageId(),
-                    canonicalEmoji, customEmojiId);
-            if (duplicate != null) {
-                boolean emojiAlreadyOwned = hasMatchingEmojiMapping(
-                        command.guildId(), target.channelId(), target.messageId(), canonicalEmoji, customEmojiId);
-                return new AddCommit.Failed(propagateFailure(duplicate), !emojiAlreadyOwned);
-            }
-
-            try {
-                repository.insert(mapping);
-            } catch (DuplicateKeyException _) {
-                boolean emojiAlreadyOwned = hasMatchingEmojiMapping(
-                        command.guildId(), target.channelId(), target.messageId(), canonicalEmoji, customEmojiId);
-                return new AddCommit.Failed(roleOrEmojiConflict(command.guildId(), roleId), !emojiAlreadyOwned);
-            }
-
-            var all = repository.findByGuild(command.guildId());
-            var view = buildView(command.guildId(), enrollment, all, guildView);
-            var addedView = view.mappings().stream()
-                    .filter(m -> m.roleId().equals(roleId))
-                    .findFirst()
-                    .orElseGet(() -> toMappingView(mapping, guildView));
-            return new AddCommit.Succeeded(new AddResult(addedView, view));
-        }, AddCommit.StorageFailure::new);
-
-        return switch (commit) {
-            case AddCommit.Succeeded(var result) -> new GuildOperationOutcome.Success<>(result);
-            case AddCommit.Failed(var outcome, var revertReaction) -> {
-                if (revertReaction) {
-                    bestEffortRemoveReaction(directory, command.guildId(), expectedAppId,
-                            target.channelId(), target.messageId(), canonicalEmoji);
+        // Serialize Discord reaction mutations, DB commits, and cleanup per guild so concurrent
+        // removes cannot strip the seed reaction of a newly added mapping.
+        return withGuildLock(command.guildId(), () -> {
+            Optional<GuildOperationOutcome<Void>> preDuplicateCheck = runBounded(readTransactions, () -> {
+                TxAuth verified = verifyInTransaction(
+                        command.actor(), command.guildId(), command.expectedEnrollment(), false);
+                if (verified instanceof TxAuth.Rejected(var outcome)) {
+                    return Optional.of(propagateFailure(outcome));
                 }
-                yield outcome;
+                return Optional.ofNullable(checkDuplicateOrLimits(
+                        command.guildId(), roleId, target.channelId(), target.messageId(),
+                        canonicalEmoji, customEmojiId));
+            }, () -> Optional.of(storageUnavailable()));
+            if (preDuplicateCheck.isPresent()) {
+                return propagateFailure(preDuplicateCheck.get());
             }
-            case AddCommit.StorageFailure _ -> {
-                cleanupReactionAfterStorageFailure(directory, command.guildId(), expectedAppId,
-                        target.channelId(), target.messageId(), canonicalEmoji, customEmojiId);
-                yield storageUnavailable();
+
+            ReactionRoleGuildDirectory.MessageCheckResult messageCheck;
+            try {
+                messageCheck = directory.verifyMessage(
+                        command.guildId(), expectedAppId, target.channelId(), target.messageId());
+            } catch (DataAccessException | TransactionException | PersistenceException failure) {
+                log.warn("Reaction role storage failure during message verification", failure);
+                return storageUnavailable();
             }
-        };
+            switch (messageCheck) {
+                case ReactionRoleGuildDirectory.MessageCheckResult.Exists _ -> {}
+                case ReactionRoleGuildDirectory.MessageCheckResult.NotFound _ -> {
+                    return new GuildOperationOutcome.ValidationFailed<>(
+                            "message_not_found", "The target message was not found in the selected channel.");
+                }
+                case ReactionRoleGuildDirectory.MessageCheckResult.MissingPermissions _ -> {
+                    return new GuildOperationOutcome.Conflict<>(
+                            GuildOperationOutcome.Conflict.Reason.DISCORD_PERMISSION_DENIED,
+                            "discord_permission_denied",
+                            "The bot lacks Discord permissions to read messages in that channel.");
+                }
+                case ReactionRoleGuildDirectory.MessageCheckResult.Absent _ -> {
+                    return botAbsent();
+                }
+                case ReactionRoleGuildDirectory.MessageCheckResult.Unavailable _ -> {
+                    return discordUnavailable();
+                }
+            }
+
+            ReactionRoleGuildDirectory.ReactionResult reactionResult;
+            try {
+                reactionResult = directory.addReaction(
+                        command.guildId(), expectedAppId, target.channelId(), target.messageId(), canonicalEmoji);
+            } catch (DataAccessException | TransactionException | PersistenceException failure) {
+                log.warn("Reaction role storage failure during Discord reaction add", failure);
+                return storageUnavailable();
+            }
+            switch (reactionResult) {
+                case ReactionRoleGuildDirectory.ReactionResult.Succeeded _ -> {}
+                case ReactionRoleGuildDirectory.ReactionResult.NotFound _ -> {
+                    return new GuildOperationOutcome.ValidationFailed<>(
+                            "message_not_found", "The target message was not found in the selected channel.");
+                }
+                case ReactionRoleGuildDirectory.ReactionResult.InvalidEmoji _ -> {
+                    return new GuildOperationOutcome.ValidationFailed<>(
+                            "invalid_emoji", "That emoji could not be used as a reaction on the target message.");
+                }
+                case ReactionRoleGuildDirectory.ReactionResult.MissingPermissions _ -> {
+                    return new GuildOperationOutcome.Conflict<>(
+                            GuildOperationOutcome.Conflict.Reason.DISCORD_PERMISSION_DENIED,
+                            "discord_permission_denied",
+                            "The bot lacks Discord permissions to add reactions in that channel.");
+                }
+                case ReactionRoleGuildDirectory.ReactionResult.Absent _ -> {
+                    return botAbsent();
+                }
+                case ReactionRoleGuildDirectory.ReactionResult.Unavailable _ -> {
+                    return discordUnavailable();
+                }
+            }
+
+            String roleName = truncateRoleName(guildView.findRoleName(roleId).orElse(roleId));
+            var mapping = new ReactionRoleMapping(
+                    command.guildId(),
+                    roleId,
+                    roleName,
+                    target.channelId(),
+                    target.messageId(),
+                    canonicalEmoji,
+                    clock.instant());
+
+            AddCommit commit = runBounded(writeTransactions, () -> {
+                TxAuth verified = verifyInTransaction(
+                        command.actor(), command.guildId(), command.expectedEnrollment(), true);
+                if (verified instanceof TxAuth.Rejected(var rejected)) {
+                    return new AddCommit.Failed(propagateFailure(rejected), true);
+                }
+                UUID enrollment = ((TxAuth.Valid) verified).enrollment();
+
+                GuildOperationOutcome<Void> duplicate = checkDuplicateOrLimits(
+                        command.guildId(), roleId, target.channelId(), target.messageId(),
+                        canonicalEmoji, customEmojiId);
+                if (duplicate != null) {
+                    boolean emojiAlreadyOwned = hasMatchingEmojiMapping(
+                            command.guildId(), target.channelId(), target.messageId(), canonicalEmoji, customEmojiId);
+                    return new AddCommit.Failed(propagateFailure(duplicate), !emojiAlreadyOwned);
+                }
+
+                if (!repository.insert(mapping)) {
+                    boolean emojiAlreadyOwned = hasMatchingEmojiMapping(
+                            command.guildId(), target.channelId(), target.messageId(), canonicalEmoji, customEmojiId);
+                    return new AddCommit.Failed(roleOrEmojiConflict(command.guildId(), roleId), !emojiAlreadyOwned);
+                }
+
+                var all = repository.findByGuild(command.guildId());
+                var view = buildView(command.guildId(), enrollment, all, guildView);
+                var addedView = view.mappings().stream()
+                        .filter(m -> m.roleId().equals(roleId))
+                        .findFirst()
+                        .orElseGet(() -> toMappingView(mapping, guildView));
+                return new AddCommit.Succeeded(new AddResult(addedView, view));
+            }, AddCommit.StorageFailure::new);
+
+            return switch (commit) {
+                case AddCommit.Succeeded(var result) -> new GuildOperationOutcome.Success<>(result);
+                case AddCommit.Failed(var outcome, var revertReaction) -> {
+                    if (revertReaction) {
+                        bestEffortRemoveReaction(directory, command.guildId(), expectedAppId,
+                                target.channelId(), target.messageId(), canonicalEmoji);
+                    }
+                    yield outcome;
+                }
+                case AddCommit.StorageFailure _ -> {
+                    cleanupReactionAfterStorageFailure(directory, command.guildId(), expectedAppId,
+                            target.channelId(), target.messageId(), canonicalEmoji, customEmojiId);
+                    yield storageUnavailable();
+                }
+            };
+        });
     }
 
     public GuildOperationOutcome<RemoveResult> remove(RemoveCommand command, ReactionRoleGuildDirectory directory) {
@@ -323,32 +337,34 @@ public class ReactionRoleHandler {
                     "invalid_role", "Specify a valid role ID to remove.");
         }
 
-        RemoveCommit commit = runBounded(writeTransactions, () -> {
-            TxAuth verified = verifyInTransaction(
-                    command.actor(), command.guildId(), command.expectedEnrollment(), true);
-            if (verified instanceof TxAuth.Rejected(var rejected)) {
-                return new RemoveCommit.Failed(propagateFailure(rejected));
-            }
-            UUID enrollment = ((TxAuth.Valid) verified).enrollment();
+        return withGuildLock(command.guildId(), () -> {
+            RemoveCommit commit = runBounded(writeTransactions, () -> {
+                TxAuth verified = verifyInTransaction(
+                        command.actor(), command.guildId(), command.expectedEnrollment(), true);
+                if (verified instanceof TxAuth.Rejected(var rejected)) {
+                    return new RemoveCommit.Failed(propagateFailure(rejected));
+                }
+                UUID enrollment = ((TxAuth.Valid) verified).enrollment();
 
-            var deletedOpt = repository.deleteByGuildAndRole(command.guildId(), roleId);
-            if (deletedOpt.isEmpty()) {
-                return new RemoveCommit.Failed(mappingNotFound());
-            }
-            var remaining = repository.findByGuild(command.guildId());
-            return new RemoveCommit.Succeeded(
-                    deletedOpt.get(),
-                    buildView(command.guildId(), enrollment, remaining, guildView));
-        }, RemoveCommit.StorageFailure::new);
+                var deletedOpt = repository.deleteByGuildAndRole(command.guildId(), roleId);
+                if (deletedOpt.isEmpty()) {
+                    return new RemoveCommit.Failed(mappingNotFound());
+                }
+                var remaining = repository.findByGuild(command.guildId());
+                return new RemoveCommit.Succeeded(
+                        deletedOpt.get(),
+                        buildView(command.guildId(), enrollment, remaining, guildView));
+            }, RemoveCommit.StorageFailure::new);
 
-        return switch (commit) {
-            case RemoveCommit.Failed(var outcome) -> outcome;
-            case RemoveCommit.StorageFailure _ -> storageUnavailable();
-            case RemoveCommit.Succeeded(var removed, var updatedView) -> {
-                String warning = cleanupRemovedReaction(directory, command.guildId(), expectedAppId, removed);
-                yield new GuildOperationOutcome.Success<>(new RemoveResult(removed, warning, updatedView));
-            }
-        };
+            return switch (commit) {
+                case RemoveCommit.Failed(var outcome) -> outcome;
+                case RemoveCommit.StorageFailure _ -> storageUnavailable();
+                case RemoveCommit.Succeeded(var removed, var updatedView) -> {
+                    String warning = cleanupRemovedReaction(directory, command.guildId(), expectedAppId, removed);
+                    yield new GuildOperationOutcome.Success<>(new RemoveResult(removed, warning, updatedView));
+                }
+            };
+        });
     }
 
     public GuildOperationOutcome<BulkRemoveResult> removeByMessage(RemoveByMessageCommand command,
@@ -375,36 +391,38 @@ public class ReactionRoleHandler {
                     "invalid_message_id", "Provide a valid channel ID and message ID.");
         }
 
-        BulkRemoveCommit commit = runBounded(writeTransactions, () -> {
-            TxAuth verified = verifyInTransaction(
-                    command.actor(), command.guildId(), command.expectedEnrollment(), true);
-            if (verified instanceof TxAuth.Rejected(var rejected)) {
-                return new BulkRemoveCommit.Failed(propagateFailure(rejected));
-            }
-            UUID enrollment = ((TxAuth.Valid) verified).enrollment();
-            var deleted = repository.deleteByMessage(command.guildId(), channelId, messageId);
-            var remaining = repository.findByGuild(command.guildId());
-            return new BulkRemoveCommit.Succeeded(
-                    deleted,
-                    buildView(command.guildId(), enrollment, remaining, guildView));
-        }, BulkRemoveCommit.StorageFailure::new);
+        return withGuildLock(command.guildId(), () -> {
+            BulkRemoveCommit commit = runBounded(writeTransactions, () -> {
+                TxAuth verified = verifyInTransaction(
+                        command.actor(), command.guildId(), command.expectedEnrollment(), true);
+                if (verified instanceof TxAuth.Rejected(var rejected)) {
+                    return new BulkRemoveCommit.Failed(propagateFailure(rejected));
+                }
+                UUID enrollment = ((TxAuth.Valid) verified).enrollment();
+                var deleted = repository.deleteByMessage(command.guildId(), channelId, messageId);
+                var remaining = repository.findByGuild(command.guildId());
+                return new BulkRemoveCommit.Succeeded(
+                        deleted,
+                        buildView(command.guildId(), enrollment, remaining, guildView));
+            }, BulkRemoveCommit.StorageFailure::new);
 
-        return switch (commit) {
-            case BulkRemoveCommit.Failed(var outcome) -> outcome;
-            case BulkRemoveCommit.StorageFailure _ -> storageUnavailable();
-            case BulkRemoveCommit.Succeeded(var removed, var updatedView) -> {
-                List<String> warnings = new ArrayList<>();
-                if (command.removeReactions()) {
-                    for (ReactionRoleMapping mapping : removed) {
-                        String warning = cleanupRemovedReaction(directory, command.guildId(), expectedAppId, mapping);
-                        if (warning != null) {
-                            warnings.add(warning);
+            return switch (commit) {
+                case BulkRemoveCommit.Failed(var outcome) -> outcome;
+                case BulkRemoveCommit.StorageFailure _ -> storageUnavailable();
+                case BulkRemoveCommit.Succeeded(var removed, var updatedView) -> {
+                    List<String> warnings = new ArrayList<>();
+                    if (command.removeReactions()) {
+                        for (ReactionRoleMapping mapping : removed) {
+                            String warning = cleanupRemovedReaction(directory, command.guildId(), expectedAppId, mapping);
+                            if (warning != null) {
+                                warnings.add(warning);
+                            }
                         }
                     }
+                    yield new GuildOperationOutcome.Success<>(new BulkRemoveResult(removed, warnings, updatedView));
                 }
-                yield new GuildOperationOutcome.Success<>(new BulkRemoveResult(removed, warnings, updatedView));
-            }
-        };
+            };
+        });
     }
 
     public List<ReactionRoleMapping> autocompleteMappings(GuildActor actor, String guildId, String query,
@@ -430,10 +448,20 @@ public class ReactionRoleHandler {
         }
     }
 
-    private @Nullable GuildOperationOutcome<Void> checkDuplicate(String guildId, String roleId,
-                                                                 String channelId, String messageId,
-                                                                 String canonicalEmoji,
-                                                                 @Nullable String customEmojiId) {
+    private <T> T withGuildLock(String guildId, Supplier<T> action) {
+        ReentrantLock lock = guildLocks[Math.floorMod(guildId.hashCode(), GUILD_LOCK_STRIPES)];
+        lock.lock();
+        try {
+            return action.get();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private @Nullable GuildOperationOutcome<Void> checkDuplicateOrLimits(String guildId, String roleId,
+                                                                         String channelId, String messageId,
+                                                                         String canonicalEmoji,
+                                                                         @Nullable String customEmojiId) {
         if (repository.findByGuildAndRole(guildId, roleId).isPresent()) {
             return new GuildOperationOutcome.Conflict<>(
                     GuildOperationOutcome.Conflict.Reason.ALREADY_CONFIGURED,
@@ -445,6 +473,20 @@ public class ReactionRoleHandler {
                     GuildOperationOutcome.Conflict.Reason.ALREADY_CONFIGURED,
                     "emoji_already_mapped",
                     "That emoji is already mapped on the target message.");
+        }
+        if (repository.countByGuild(guildId) >= ReactionRoleRepository.MAX_GUILD_MAPPINGS) {
+            return new GuildOperationOutcome.Conflict<>(
+                    GuildOperationOutcome.Conflict.Reason.ALREADY_CONFIGURED,
+                    "mapping_limit_reached",
+                    "This guild has reached the maximum of " + ReactionRoleRepository.MAX_GUILD_MAPPINGS
+                            + " reaction-role mappings. Remove unused mappings before adding more.");
+        }
+        if (repository.countByMessage(guildId, channelId, messageId) >= ReactionRoleRepository.MAX_MESSAGE_MAPPINGS) {
+            return new GuildOperationOutcome.Conflict<>(
+                    GuildOperationOutcome.Conflict.Reason.ALREADY_CONFIGURED,
+                    "mapping_limit_reached",
+                    "This message has reached the maximum of " + ReactionRoleRepository.MAX_MESSAGE_MAPPINGS
+                            + " reaction-role mappings. Remove unused mappings before adding more.");
         }
         return null;
     }
@@ -663,7 +705,8 @@ public class ReactionRoleHandler {
         boolean channelMissing = !guildView.hasTargetChannel(mapping.channelId());
         boolean roleExists = guildView.hasRole(mapping.roleId());
         boolean roleMissing = !roleExists;
-        boolean roleUnassignable = roleExists && !guildView.hasAssignableRole(mapping.roleId());
+        boolean roleUnassignable = roleExists
+                && (!guildView.botCanManageRoles() || !guildView.hasAssignableRole(mapping.roleId()));
         String roleName = guildView.findRoleName(mapping.roleId()).orElse(mapping.roleName());
         String channelName = guildView.findChannelName(mapping.channelId()).orElse(null);
         return new MappingView(

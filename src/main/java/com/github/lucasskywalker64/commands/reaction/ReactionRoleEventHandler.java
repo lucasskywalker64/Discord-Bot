@@ -2,6 +2,7 @@ package com.github.lucasskywalker64.commands.reaction;
 
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleMapping;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleRepository;
+import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Role;
@@ -80,9 +81,20 @@ public class ReactionRoleEventHandler {
         };
 
         if (previous == null) {
-            executor.execute(work);
+            schedule(key, next, work);
         } else {
-            previous.whenComplete((_, _) -> executor.execute(work));
+            previous.whenComplete((_, _) -> schedule(key, next, work));
+        }
+    }
+
+    private void schedule(ReactionKey key, CompletableFuture<Void> next, Runnable work) {
+        try {
+            executor.execute(work);
+        } catch (RuntimeException failure) {
+            log.warn("reaction_role_dispatch_rejected guildId={} channelId={} messageId={} userId={}",
+                    key.guildId(), key.channelId(), key.messageId(), key.userId(), failure);
+            next.complete(null);
+            inFlight.computeIfPresent(key, (_, current) -> current == next ? null : current);
         }
     }
 
@@ -114,6 +126,11 @@ public class ReactionRoleEventHandler {
                 return;
             }
             Member self = ctx.guild().getSelfMember();
+            if (self != null && !self.hasPermission(Permission.MANAGE_ROLES)) {
+                log.warn("reaction_role_missing_manage_roles guildId={} roleId={} userId={}",
+                        ctx.guildId(), role.getId(), ctx.userId());
+                return;
+            }
             if (self != null && !self.canInteract(role)) {
                 log.warn("reaction_role_hierarchy_blocked guildId={} roleId={} userId={}",
                         ctx.guildId(), role.getId(), ctx.userId());

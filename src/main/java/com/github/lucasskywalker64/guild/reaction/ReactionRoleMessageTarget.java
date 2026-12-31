@@ -47,7 +47,7 @@ public final class ReactionRoleMessageTarget {
             return new Resolution.Error("invalid_message_id",
                     "Enter a valid Discord message ID or message link from this guild.");
         }
-        if (trimmedChannel.isEmpty()) {
+        if (!isSnowflake(trimmedChannel)) {
             return new Resolution.Error("invalid_channel",
                     "Choose an existing text channel, announcement channel, or active public thread in this guild.");
         }

@@ -58,6 +58,8 @@ public interface ReactionRoleGuildDirectory {
 
         boolean hasRole(String roleId);
 
+        boolean botCanManageRoles();
+
         boolean hasAssignableRole(String roleId);
 
         boolean canActorManageRole(String actorDiscordId, String roleId);

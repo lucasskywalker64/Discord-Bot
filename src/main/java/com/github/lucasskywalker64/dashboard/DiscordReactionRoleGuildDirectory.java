@@ -4,13 +4,12 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleEmoji;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleGuildDirectory;
 import org.jspecify.annotations.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClientException;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -22,10 +21,11 @@ import java.util.Optional;
 @Component
 class DiscordReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
 
-    private static final Logger log = LoggerFactory.getLogger(DiscordReactionRoleGuildDirectory.class);
     private static final int GUILD_TEXT_TYPE = 0;
     private static final int GUILD_NEWS_TYPE = 5;
     private static final int PUBLIC_THREAD_TYPE = 11;
+    private static final int PERMISSION_ADMINISTRATOR_BIT = 3;
+    private static final int PERMISSION_MANAGE_ROLES_BIT = 28;
     private static final int DISCORD_ERR_UNKNOWN_CHANNEL = 10003;
     private static final int DISCORD_ERR_UNKNOWN_GUILD = 10004;
     private static final int DISCORD_ERR_UNKNOWN_MESSAGE = 10008;
@@ -73,6 +73,9 @@ class DiscordReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
                 return new LookupResult.Absent();
             }
             var emojis = fetchEmojis(guildId, token);
+            if (emojis == null) {
+                return new LookupResult.Absent();
+            }
             return new LookupResult.Present(buildView(owner, guildId, allChannels, allRoles, botRoleIds, emojis));
         } catch (RestClientException _) {
             return new LookupResult.Unavailable();
@@ -261,13 +264,13 @@ class DiscordReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
         }
     }
 
-    private List<GuildEmoji> fetchEmojis(String guildId, String token) {
+    private @Nullable List<GuildEmoji> fetchEmojis(String guildId, String token) {
         try {
             var result = discord.api().get().uri("/guilds/{id}/emojis", guildId)
                     .header("Authorization", token)
                     .retrieve().body(DiscordEmoji[].class);
             if (result == null) {
-                return List.of();
+                throw new RestClientException("Invalid Discord emojis response");
             }
             return Arrays.stream(result)
                     .filter(e -> e != null
@@ -278,10 +281,9 @@ class DiscordReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
                     .sorted(Comparator.comparing(GuildEmoji::name, String.CASE_INSENSITIVE_ORDER)
                             .thenComparing(GuildEmoji::id))
                     .toList();
-        } catch (RestClientException failure) {
-            log.warn("Could not load custom emojis for guildId={}; continuing without custom emoji list",
-                    guildId, failure);
-            return List.of();
+        } catch (HttpClientErrorException failure) {
+            if (DiscordGuilds.isAbsent(failure)) return null;
+            throw failure;
         }
     }
 
@@ -293,13 +295,24 @@ class DiscordReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
             roleById.put(role.id(), role);
         }
 
+        BigInteger botPermissions = BigInteger.ZERO;
+        DiscordRole everyoneRole = roleById.get(guildId);
+        if (everyoneRole != null) {
+            botPermissions = botPermissions.or(parsePermissions(everyoneRole.permissions()));
+        }
+
         DiscordRole highestBotRole = null;
         for (String botRoleId : botRoleIds) {
             DiscordRole candidate = roleById.get(botRoleId);
-            if (candidate != null && (highestBotRole == null || isStrictlyHigher(candidate, highestBotRole))) {
-                highestBotRole = candidate;
+            if (candidate != null) {
+                botPermissions = botPermissions.or(parsePermissions(candidate.permissions()));
+                if (highestBotRole == null || isStrictlyHigher(candidate, highestBotRole)) {
+                    highestBotRole = candidate;
+                }
             }
         }
+        boolean botCanManageRoles = botPermissions.testBit(PERMISSION_ADMINISTRATOR_BIT)
+                || botPermissions.testBit(PERMISSION_MANAGE_ROLES_BIT);
 
         DiscordRole finalHighestBotRole = highestBotRole;
         List<AssignableRole> assignableRoles = allRoles.stream()
@@ -320,7 +333,19 @@ class DiscordReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
         for (DiscordRole role : allRoles) {
             allRoleNames.put(role.id(), role.name() == null || role.name().isBlank() ? role.id() : role.name());
         }
-        return new RemoteGuildView(ownerId, List.copyOf(channels), assignableRoles, Map.copyOf(allRoleNames), emojis);
+        return new RemoteGuildView(ownerId, botCanManageRoles, List.copyOf(channels), assignableRoles,
+                Map.copyOf(allRoleNames), emojis);
+    }
+
+    private static BigInteger parsePermissions(@Nullable String raw) {
+        if (raw == null || raw.isBlank()) {
+            return BigInteger.ZERO;
+        }
+        try {
+            return new BigInteger(raw.trim());
+        } catch (NumberFormatException _) {
+            return BigInteger.ZERO;
+        }
     }
 
     static boolean isStrictlyHigher(DiscordRole a, DiscordRole b) {
@@ -386,6 +411,7 @@ class DiscordReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
 
     private record RemoteGuildView(
             String ownerId,
+            boolean botCanManageRoles,
             List<TargetChannel> channels,
             List<AssignableRole> roles,
             Map<String, String> allRoleNames,
@@ -443,7 +469,8 @@ class DiscordReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
                                   @JsonProperty("thread_metadata") @Nullable ThreadMetadata threadMetadata) {}
     private record ActiveThreads(@Nullable List<DiscordChannel> threads) {}
     record DiscordRole(@Nullable String id, @Nullable String name,
-                       @Nullable Integer position, @Nullable Boolean managed) {}
+                       @Nullable Integer position, @Nullable Boolean managed,
+                       @Nullable String permissions) {}
     private record DiscordMember(@Nullable List<String> roles) {}
     private record DiscordEmoji(@Nullable String id, @Nullable String name,
                                 @Nullable Boolean animated, @Nullable Boolean available) {}
