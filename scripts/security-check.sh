@@ -82,7 +82,7 @@ fi
 if [ "$RUN_GITLEAKS" -eq 1 ]; then
   require_cmd gitleaks
   if [ -d .git ] || [ -f .git ]; then
-    gitleaks detect --source . --redact --no-banner
+    gitleaks detect --source . --log-opts="--branches --tags HEAD" --redact --no-banner
   else
     gitleaks detect --no-git --source . --redact --no-banner
   fi
