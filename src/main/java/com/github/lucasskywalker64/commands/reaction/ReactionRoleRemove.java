@@ -9,9 +9,7 @@ import com.github.lucasskywalker64.guild.reaction.ReactionRoleHandler;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleMapping;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleOperations.RemoveCommand;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleOperations.RemoveResult;
-import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
-import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.interactions.commands.Command;
@@ -88,25 +86,16 @@ public class ReactionRoleRemove implements SubcommandModule {
             return event.replyChoices(List.of()).submit();
         }
         Guild guild = event.getGuild();
-        if (guild == null || !isAuthorized(guild, context.actorId(), event.getMember())) {
+        if (guild == null) {
             return event.replyChoices(List.of()).submit();
         }
+        var actor = new GuildActor.Discord(context.actorId(), context.enrollment());
+        var directory = new JdaReactionRoleGuildDirectory(guild, event.getMember());
         String typed = event.getFocusedOption().getValue();
         return CompletableFuture
-                .supplyAsync(() -> handler.autocompleteMappings(context.guildId(), typed, 25), executor)
+                .supplyAsync(() -> handler.autocompleteMappings(actor, context.guildId(), typed, 25, directory), executor)
                 .thenCompose(mappings -> event.replyChoices(
                         mappings.stream().map(m -> toChoice(guild, m)).toList()).submit());
-    }
-
-    private static boolean isAuthorized(Guild guild, String actorId, Member member) {
-        if (Long.toUnsignedString(guild.getOwnerIdLong()).equals(actorId)) {
-            return true;
-        }
-        if (member != null && actorId.equals(member.getId())) {
-            return member.hasPermission(Permission.ADMINISTRATOR);
-        }
-        Member cached = guild.getMemberById(actorId);
-        return cached != null && cached.hasPermission(Permission.ADMINISTRATOR);
     }
 
     private static Command.Choice toChoice(Guild guild, ReactionRoleMapping mapping) {

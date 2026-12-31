@@ -60,6 +60,8 @@ public interface ReactionRoleGuildDirectory {
 
         boolean hasAssignableRole(String roleId);
 
+        boolean canActorManageRole(String actorDiscordId, String roleId);
+
         Optional<String> findRoleName(String roleId);
 
         Optional<GuildEmoji> findEmojiById(String emojiId);

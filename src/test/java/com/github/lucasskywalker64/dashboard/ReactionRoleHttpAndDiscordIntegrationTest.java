@@ -261,14 +261,20 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
 
             // Discord administrator (not owner) adds mapping on selected thread channel (honoring selected channel)
             // using animated guild custom emoji.
-            String discordAddReply = invokeReactionAdd(gateway.jda(), listener, jdaGuildA, ADMIN_A, true,
+            String discordAddReply = invokeReactionAdd(gateway.jda(), listener, jdaGuildA, ADMIN_A, true, true,
                     THREAD_A, ChannelType.GUILD_PUBLIC_THREAD, MSG_A2, ROLE_A2,
                     "<a:party:" + ANIMATED_EMOJI_A_ID + ">");
             assertTrue(discordAddReply.contains("Reaction role added"), discordAddReply);
             assertTrue(discordAddReply.contains("<#" + THREAD_A + ">"), discordAddReply);
 
+            // Non-owner Discord administrator cannot configure a role at or above their own highest role.
+            String hierarchyReply = invokeReactionAdd(gateway.jda(), listener, jdaGuildA, ADMIN_A, true, false,
+                    NEWS_A, ChannelType.NEWS, MSG_A2, ROLE_A3, "🔥");
+            assertEquals("You cannot configure a reaction role for a role at or above your highest role.",
+                    hierarchyReply);
+
             // Regular non-admin member is rejected on Discord.
-            String nonAdminReply = invokeReactionAdd(gateway.jda(), listener, jdaGuildA, MEMBER_A, false,
+            String nonAdminReply = invokeReactionAdd(gateway.jda(), listener, jdaGuildA, MEMBER_A, false, false,
                     NEWS_A, ChannelType.NEWS, MSG_A2, ROLE_A3, "🔥");
             assertEquals("Only the guild owner or a Discord administrator can manage reaction roles.", nonAdminReply);
 
@@ -536,17 +542,13 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
 
             // Add a mapping on Guild C (after replacement finishes), then simulate administrator release.
             providers.channelMessages.put("9444:700444", "{\"id\":\"700444\",\"channel_id\":\"9444\"}");
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            String enrollmentC = null;
-            while (System.nanoTime() < deadline) {
-                var current = JSON.readTree(ownerA.getJson("/dashboard/api/guilds").body()).path("current");
-                if (guildC.equals(current.path("id").asString()) && "ACTIVE".equals(current.path("state").asString())) {
-                    enrollmentC = current.path("enrollment").asString();
-                    break;
-                }
-                Thread.sleep(50);
-            }
-            assertNotNull(enrollmentC, "Expected Guild C replacement to become ACTIVE");
+            var progress = application.getBean(GuildProgress.class);
+            progress.resume();
+            progress.resume();
+            var currentGuild = JSON.readTree(ownerA.getJson("/dashboard/api/guilds").body()).path("current");
+            assertEquals(guildC, currentGuild.path("id").asString());
+            assertEquals("ACTIVE", currentGuild.path("state").asString());
+            String enrollmentC = currentGuild.path("enrollment").asString();
             assertEquals(200, ownerA.postJson("/dashboard/api/guilds/" + guildC + "/settings/reaction-roles", """
                     {"enrollment":"%s","channelId":"9444","messageInput":"700444","roleId":"8441","emoji":"⭐"}
                     """.formatted(enrollmentC)).statusCode());
@@ -668,9 +670,13 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
     }
 
     private static String invokeReactionAdd(JDA jda, EventListener listener, Guild guild, String actorId,
-                                            boolean isAdmin, String channelId, ChannelType channelType,
-                                            String messageId, String roleId, String emoji) throws Exception {
+                                            boolean isAdmin, boolean canInteractRole, String channelId,
+                                            ChannelType channelType, String messageId, String roleId,
+                                            String emoji) throws Exception {
         var interaction = baseSlash(guild, "add", actorId, isAdmin);
+        var role = guild.getRoleById(roleId);
+        assertNotNull(role);
+        when(interaction.getMember().canInteract(role)).thenReturn(canInteractRole);
         var channelUnion = mock(GuildChannelUnion.class);
         when(channelUnion.getId()).thenReturn(channelId);
         when(channelUnion.getType()).thenReturn(channelType);
@@ -685,8 +691,6 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
 
         var roleOpt = mock(OptionMapping.class);
         when(roleOpt.getName()).thenReturn("role");
-        var role = guild.getRoleById(roleId);
-        assertNotNull(role);
         when(roleOpt.getAsRole()).thenReturn(role);
 
         var emojiOpt = mock(OptionMapping.class);

@@ -134,6 +134,13 @@ public class ReactionRoleHandler {
                     "invalid_role", "Choose an existing assignable role in this guild.");
         }
 
+        if (!guildView.canActorManageRole(command.actor().discordId(), roleId)) {
+            return new GuildOperationOutcome.Forbidden<>(
+                    GuildOperationOutcome.Forbidden.Reason.NOT_AUTHORIZED,
+                    "role_above_actor",
+                    "You cannot configure a reaction role for a role at or above your highest role.");
+        }
+
         var parsedEmoji = ReactionRoleEmoji.parse(command.emoji());
         String canonicalEmoji;
         String customEmojiId;
@@ -400,7 +407,20 @@ public class ReactionRoleHandler {
         };
     }
 
-    public List<ReactionRoleMapping> autocompleteMappings(String guildId, String query, int limit) {
+    public List<ReactionRoleMapping> autocompleteMappings(GuildActor actor, String guildId, String query,
+                                                          int limit, ReactionRoleGuildDirectory directory) {
+        Objects.requireNonNull(actor, "actor");
+        Objects.requireNonNull(guildId, "guildId");
+        Objects.requireNonNull(directory, "directory");
+        Precheck precheck = precheck(actor, guildId, null);
+        if (precheck instanceof Precheck.Rejected) {
+            return List.of();
+        }
+        String expectedAppId = ((Precheck.Valid) precheck).expectedApplicationId();
+        Inspection inspected = inspectAndAuthorize(actor, guildId, expectedAppId, directory);
+        if (inspected instanceof Inspection.Rejected) {
+            return List.of();
+        }
         try {
             return Objects.requireNonNull(readTransactions.execute(_ ->
                     repository.findAutocompleteMappings(guildId, query == null ? "" : query, limit)));
@@ -433,14 +453,8 @@ public class ReactionRoleHandler {
                                             String canonicalEmoji, @Nullable String customEmojiId) {
         var existing = repository.findByMessage(guildId, channelId, messageId);
         for (ReactionRoleMapping mapping : existing) {
-            if (mapping.emoji().equals(canonicalEmoji)) {
+            if (ReactionRoleEmoji.matches(mapping.emoji(), canonicalEmoji, customEmojiId)) {
                 return true;
-            }
-            if (customEmojiId != null) {
-                var storedId = ReactionRoleEmoji.extractCustomId(mapping.emoji());
-                if (storedId.isPresent() && storedId.get().equals(customEmojiId)) {
-                    return true;
-                }
             }
         }
         return false;

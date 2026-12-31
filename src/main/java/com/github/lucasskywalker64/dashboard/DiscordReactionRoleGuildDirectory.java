@@ -420,6 +420,11 @@ class DiscordReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
         }
 
         @Override
+        public boolean canActorManageRole(String actorDiscordId, String roleId) {
+            return ownerId.equals(actorDiscordId);
+        }
+
+        @Override
         public Optional<String> findRoleName(String roleId) {
             return Optional.ofNullable(allRoleNames.get(roleId));
         }

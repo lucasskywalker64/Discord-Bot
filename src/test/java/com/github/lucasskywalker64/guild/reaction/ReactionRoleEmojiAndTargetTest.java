@@ -5,6 +5,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -104,5 +105,16 @@ class ReactionRoleEmojiAndTargetTest {
         var badInput = assertInstanceOf(ReactionRoleMessageTarget.Resolution.Error.class,
                 ReactionRoleMessageTarget.resolve("111", "222", "https://example.com/channels/111/222/333"));
         assertEquals("invalid_message_id", badInput.code());
+    }
+
+    @Test
+    void matchesUnicodeVariationSelectorsAndRenamedCustomEmojiIds() {
+        assertTrue(ReactionRoleEmoji.matches("❤️", "❤", null));
+        assertTrue(ReactionRoleEmoji.matches("❤", "❤️", null));
+        assertTrue(ReactionRoleEmoji.matches("<:old_name:555555555555555555>",
+                "<:new_name:555555555555555555>", "555555555555555555"));
+        assertFalse(ReactionRoleEmoji.matches("<:wave:555555555555555555>",
+                "<:wave:555555555555555556>", "555555555555555556"));
+        assertFalse(ReactionRoleEmoji.matches("👍", "🔥", null));
     }
 }

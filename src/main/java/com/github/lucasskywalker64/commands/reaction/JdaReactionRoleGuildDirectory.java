@@ -216,6 +216,21 @@ public final class JdaReactionRoleGuildDirectory implements ReactionRoleGuildDir
         }
 
         @Override
+        public boolean canActorManageRole(String actorDiscordId, String roleId) {
+            if (ownerId().equals(actorDiscordId)) {
+                return true;
+            }
+            Role role = guild.getRoleById(roleId);
+            if (role == null) {
+                return false;
+            }
+            Member actorMember = invokingMember != null && actorDiscordId.equals(invokingMember.getId())
+                    ? invokingMember
+                    : guild.getMemberById(actorDiscordId);
+            return actorMember != null && actorMember.canInteract(role);
+        }
+
+        @Override
         public Optional<String> findRoleName(String roleId) {
             Role role = guild.getRoleById(roleId);
             return role == null ? Optional.empty() : Optional.of(role.getName());

@@ -14,6 +14,9 @@ import java.util.Optional;
 @Repository
 public class ReactionRoleRepository {
 
+    private static final int MAX_GUILD_MAPPINGS = 500;
+    private static final int MAX_MESSAGE_MAPPINGS = 250;
+
     private final JdbcTemplate db;
 
     public ReactionRoleRepository(JdbcTemplate db) {
@@ -26,7 +29,8 @@ public class ReactionRoleRepository {
                 FROM reaction_role_mapping
                 WHERE guild_id = ?
                 ORDER BY LOWER(role_name) ASC, role_id ASC
-                """, ReactionRoleRepository::mapRow, guildId);
+                LIMIT ?
+                """, ReactionRoleRepository::mapRow, guildId, MAX_GUILD_MAPPINGS);
     }
 
     public Optional<ReactionRoleMapping> findByGuildAndRole(String guildId, String roleId) {
@@ -43,7 +47,8 @@ public class ReactionRoleRepository {
                 FROM reaction_role_mapping
                 WHERE guild_id = ? AND channel_id = ? AND message_id = ?
                 ORDER BY LOWER(role_name) ASC, role_id ASC
-                """, ReactionRoleRepository::mapRow, guildId, channelId, messageId);
+                LIMIT ?
+                """, ReactionRoleRepository::mapRow, guildId, channelId, messageId, MAX_MESSAGE_MAPPINGS);
     }
 
     public Optional<ReactionRoleMapping> findActiveMatch(String guildId, String channelId, String messageId,
@@ -56,18 +61,12 @@ public class ReactionRoleRepository {
                   AND m.channel_id = ?
                   AND m.message_id = ?
                   AND c.state = 'ACTIVE'
-                """, ReactionRoleRepository::mapRow, guildId, channelId, messageId);
+                ORDER BY m.role_id ASC
+                LIMIT ?
+                """, ReactionRoleRepository::mapRow, guildId, channelId, messageId, MAX_MESSAGE_MAPPINGS);
         for (ReactionRoleMapping candidate : candidates) {
-            if (candidate.emoji().equals(formattedEmoji)) {
+            if (ReactionRoleEmoji.matches(candidate.emoji(), formattedEmoji, customEmojiId)) {
                 return Optional.of(candidate);
-            }
-        }
-        if (customEmojiId != null) {
-            for (ReactionRoleMapping candidate : candidates) {
-                var storedCustomId = ReactionRoleEmoji.extractCustomId(candidate.emoji());
-                if (storedCustomId.isPresent() && storedCustomId.get().equals(customEmojiId)) {
-                    return Optional.of(candidate);
-                }
             }
         }
         return Optional.empty();

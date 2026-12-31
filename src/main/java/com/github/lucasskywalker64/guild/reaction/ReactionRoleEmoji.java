@@ -1,5 +1,7 @@
 package com.github.lucasskywalker64.guild.reaction;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -68,6 +70,24 @@ public final class ReactionRoleEmoji {
             return matcher.group(2) + ":" + matcher.group(3);
         }
         return formatted.trim();
+    }
+
+    public static boolean matches(String storedEmoji, String candidateFormatted, @Nullable String candidateCustomId) {
+        if (storedEmoji.equals(candidateFormatted)) {
+            return true;
+        }
+        Optional<String> storedCustomId = extractCustomId(storedEmoji);
+        String resolvedCandidateCustomId = candidateCustomId != null
+                ? candidateCustomId
+                : extractCustomId(candidateFormatted).orElse(null);
+        if (storedCustomId.isPresent() || resolvedCandidateCustomId != null) {
+            return storedCustomId.isPresent() && storedCustomId.get().equals(resolvedCandidateCustomId);
+        }
+        return stripVariationSelector16(storedEmoji).equals(stripVariationSelector16(candidateFormatted));
+    }
+
+    private static String stripVariationSelector16(String value) {
+        return value.indexOf('\uFE0F') < 0 ? value : value.replace("\uFE0F", "");
     }
 
     private static boolean isValidSingleUnicodeEmoji(String input) {

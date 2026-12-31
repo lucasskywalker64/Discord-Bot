@@ -16,6 +16,9 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 
 public class ReactionRoleEventHandler {
@@ -24,6 +27,7 @@ public class ReactionRoleEventHandler {
 
     private final ReactionRoleRepository repository;
     private final Executor executor;
+    private final ConcurrentHashMap<ReactionKey, CompletableFuture<Void>> inFlight = new ConcurrentHashMap<>();
 
     public ReactionRoleEventHandler(ReactionRoleRepository repository, Executor executor) {
         this.repository = Objects.requireNonNull(repository, "repository");
@@ -47,73 +51,95 @@ public class ReactionRoleEventHandler {
             return;
         }
         Guild guild = event.getGuild();
-        String guildId = guild.getId();
-        String channelId = event.getChannel().getId();
-        String messageId = event.getMessageId();
-        String userId = event.getUserId();
         var emoji = event.getEmoji();
-        String formattedEmoji = emoji.getFormatted();
-        String customEmojiId = emoji instanceof CustomEmoji custom ? custom.getId() : null;
+        var context = new ReactionEventContext(
+                event,
+                guild,
+                guild.getId(),
+                event.getChannel().getId(),
+                event.getMessageId(),
+                event.getUserId(),
+                cachedUser,
+                emoji.getFormatted(),
+                emoji instanceof CustomEmoji custom ? custom.getId() : null,
+                adding);
 
-        executor.execute(() -> processReaction(
-                event, guild, guildId, channelId, messageId, userId, cachedUser,
-                formattedEmoji, customEmojiId, adding));
+        // Preserve gateway arrival order per (guild, channel, message, user) so rapid add/remove
+        // toggles never complete out of order while still running completely off the gateway thread.
+        var key = new ReactionKey(context.guildId(), context.channelId(), context.messageId(), context.userId());
+        CompletableFuture<Void> next = new CompletableFuture<>();
+        CompletableFuture<Void> previous = inFlight.put(key, next);
+
+        Runnable work = () -> {
+            try {
+                processReaction(context);
+            } finally {
+                next.complete(null);
+                inFlight.computeIfPresent(key, (_, current) -> current == next ? null : current);
+            }
+        };
+
+        if (previous == null) {
+            executor.execute(work);
+        } else {
+            previous.whenComplete((_, _) -> executor.execute(work));
+        }
     }
 
-    private void processReaction(GenericMessageReactionEvent event, Guild guild,
-                                 String guildId, String channelId, String messageId,
-                                 String userId, @Nullable User cachedUser,
-                                 String formattedEmoji, @Nullable String customEmojiId,
-                                 boolean adding) {
+    private void processReaction(ReactionEventContext ctx) {
         try {
             Optional<ReactionRoleMapping> match = repository.findActiveMatch(
-                    guildId, channelId, messageId, formattedEmoji, customEmojiId);
+                    ctx.guildId(), ctx.channelId(), ctx.messageId(), ctx.formattedEmoji(), ctx.customEmojiId());
             if (match.isEmpty()) {
                 return;
             }
             ReactionRoleMapping mapping = match.get();
 
-            User user = cachedUser != null ? cachedUser : retrieveUserSafely(event, guildId, userId);
+            User user = ctx.cachedUser() != null
+                    ? ctx.cachedUser()
+                    : retrieveUserSafely(ctx.event(), ctx.guildId(), ctx.userId());
             if (user == null || user.isBot()) {
                 return;
             }
 
-            Role role = guild.getRoleById(mapping.roleId());
+            Role role = ctx.guild().getRoleById(mapping.roleId());
             if (role == null) {
                 log.warn("reaction_role_missing_role guildId={} channelId={} messageId={} roleId={} userId={}",
-                        guildId, channelId, messageId, mapping.roleId(), userId);
+                        ctx.guildId(), ctx.channelId(), ctx.messageId(), mapping.roleId(), ctx.userId());
                 return;
             }
             if (role.isPublicRole() || role.isManaged()) {
                 log.warn("reaction_role_unassignable_role guildId={} roleId={} userId={}",
-                        guildId, role.getId(), userId);
+                        ctx.guildId(), role.getId(), ctx.userId());
                 return;
             }
-            Member self = guild.getSelfMember();
+            Member self = ctx.guild().getSelfMember();
             if (self != null && !self.canInteract(role)) {
                 log.warn("reaction_role_hierarchy_blocked guildId={} roleId={} userId={}",
-                        guildId, role.getId(), userId);
+                        ctx.guildId(), role.getId(), ctx.userId());
                 return;
             }
 
             String roleName = role.getName();
-            var roleAction = adding
-                    ? guild.addRoleToMember(user, role)
-                    : guild.removeRoleFromMember(user, role);
-            roleAction.submit().whenComplete((_, roleError) -> {
-                if (roleError != null) {
-                    log.warn("reaction_role_mutation_failed action={} guildId={} channelId={} messageId={} roleId={} userId={} reason={}",
-                            adding ? "add" : "remove", guildId, channelId, messageId,
-                            role.getId(), userId, roleError.getMessage());
-                    return;
-                }
-                log.info("reaction_role_mutation_succeeded action={} guildId={} roleId={} userId={}",
-                        adding ? "add" : "remove", guildId, role.getId(), userId);
-                sendConfirmationDm(user, guildId, role.getId(), roleName, adding);
-            });
+            var roleAction = ctx.adding()
+                    ? ctx.guild().addRoleToMember(user, role)
+                    : ctx.guild().removeRoleFromMember(user, role);
+            try {
+                roleAction.submit().join();
+            } catch (CompletionException failure) {
+                Throwable cause = failure.getCause() != null ? failure.getCause() : failure;
+                log.warn("reaction_role_mutation_failed action={} guildId={} channelId={} messageId={} roleId={} userId={} reason={}",
+                        ctx.adding() ? "add" : "remove", ctx.guildId(), ctx.channelId(), ctx.messageId(),
+                        role.getId(), ctx.userId(), cause.getMessage());
+                return;
+            }
+            log.info("reaction_role_mutation_succeeded action={} guildId={} roleId={} userId={}",
+                    ctx.adding() ? "add" : "remove", ctx.guildId(), role.getId(), ctx.userId());
+            sendConfirmationDm(user, ctx.guildId(), role.getId(), roleName, ctx.adding());
         } catch (RuntimeException failure) {
             log.warn("reaction_role_event_failed action={} guildId={} channelId={} messageId={} userId={}",
-                    adding ? "add" : "remove", guildId, channelId, messageId, userId, failure);
+                    ctx.adding() ? "add" : "remove", ctx.guildId(), ctx.channelId(), ctx.messageId(),
+                    ctx.userId(), failure);
         }
     }
 
@@ -149,4 +175,19 @@ public class ReactionRoleEventHandler {
                     guildId, roleId, user.getId(), dmError.getMessage());
         }
     }
+
+    private record ReactionKey(String guildId, String channelId, String messageId, String userId) {}
+
+    private record ReactionEventContext(
+            GenericMessageReactionEvent event,
+            Guild guild,
+            String guildId,
+            String channelId,
+            String messageId,
+            String userId,
+            @Nullable User cachedUser,
+            String formattedEmoji,
+            @Nullable String customEmojiId,
+            boolean adding
+    ) {}
 }
