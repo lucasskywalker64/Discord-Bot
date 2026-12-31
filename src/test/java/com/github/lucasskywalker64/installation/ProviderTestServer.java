@@ -50,6 +50,8 @@ public final class ProviderTestServer implements AutoCloseable {
     private final List<Received> twitchTokenRequests = new CopyOnWriteArrayList<>();
     private final List<Received> twitchRevokeRequests = new CopyOnWriteArrayList<>();
     private final List<ChatReceived> twitchChatRequests = new CopyOnWriteArrayList<>();
+    public final List<Received> twitchShoutoutRequests = new CopyOnWriteArrayList<>();
+    public volatile Function<Received, Integer> twitchShoutoutStatus = _ -> 204;
     private final AtomicInteger chatMessageSequence = new AtomicInteger();
     public volatile Function<ChatReceived, ChatResponse> twitchChatHandler;
     public final Map<String, String> twitchUsersByLogin = new ConcurrentHashMap<>();
@@ -185,6 +187,14 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/twitch/oauth2/validate", this::twitchValidate);
         server.createContext("/twitch/oauth2/revoke", this::twitchRevoke);
         server.createContext("/twitch/helix/chat/messages", this::twitchChatMessages);
+        server.createContext("/twitch/helix/chat/shoutouts", request -> {
+            try (request) {
+                var received = receive(request);
+                twitchShoutoutRequests.add(received);
+                int status = twitchShoutoutStatus.apply(received);
+                send(request, status == 204 ? "" : "{\"message\":\"Test shoutout failure\"}", status);
+            }
+        });
         server.createContext("/twitch/helix/users", this::twitchHelixUsers);
         server.createContext("/twitch/helix/streams", this::twitchHelixStreams);
         server.createContext("/twitch/helix/games", this::twitchHelixGames);

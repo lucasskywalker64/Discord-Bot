@@ -68,6 +68,9 @@ public class EventSubSubscriptionRepository {
                     subscription_version = excluded.subscription_version,
                     condition_json = excluded.condition_json,
                     state = CASE
+                        WHEN twitch_eventsub_subscription.state = 'DELETING'
+                            AND twitch_eventsub_subscription.remote_subscription_id IS NOT NULL
+                        THEN 'REVOKED'
                         WHEN twitch_eventsub_subscription.state IN ('DELETING', 'REVOKED', 'FAILED')
                         THEN 'PENDING'
                         ELSE twitch_eventsub_subscription.state
@@ -90,6 +93,42 @@ public class EventSubSubscriptionRepository {
                     updated_at = excluded.updated_at
                 """, UUID.randomUUID(), subscriptionType, subscriptionVersion, key, condJson,
                 broadcasterUserId, Timestamp.from(now));
+    }
+
+    /** Both follow changes and streamer-link changes hold the identity row while reconciling these consumers. */
+    public void reconcileStreamSubscriptions(String broadcasterId, Instant now) {
+        db.query("SELECT twitch_user_id FROM twitch_identity WHERE twitch_user_id = ? FOR UPDATE",
+                (rs, _) -> rs.getString(1), broadcasterId);
+        boolean desired = Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM twitch_notification_source WHERE twitch_user_id = ?)
+                    OR EXISTS (SELECT 1 FROM streamer_link WHERE twitch_user_id = ? AND state = 'ACTIVE')
+                """, Boolean.class, broadcasterId, broadcasterId));
+        var condition = Map.of("broadcaster_user_id", broadcasterId);
+        reconcileDesired("stream.online", broadcasterId, condition, desired, now);
+        reconcileDesired("stream.offline", broadcasterId, condition, desired, now);
+    }
+
+    public void reconcileDesired(String type, String broadcasterId, Map<String, String> condition,
+                                 boolean desired, Instant now) {
+        boolean currentlyDesired = Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM twitch_eventsub_subscription
+                    WHERE subscription_type = ? AND condition_key = ? AND desired)
+                """, Boolean.class, type, conditionKey(condition)));
+        if (desired && !currentlyDesired) {
+            ensureDesired(type, "1", broadcasterId, condition, now);
+        } else if (!desired && currentlyDesired) {
+            markUndesired(type, condition, now);
+        }
+    }
+
+    public boolean acceptsNotification(EventSubNotification notification, String clientId, String callbackUrl) {
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM twitch_eventsub_subscription
+                    WHERE subscription_type = ? AND subscription_version = ? AND condition_key = ?
+                      AND desired AND state = 'ENABLED' AND remote_subscription_id = ?
+                      AND twitch_client_id = ? AND callback_url = ?)
+                """, Boolean.class, notification.subscriptionType(), notification.subscriptionVersion(),
+                conditionKey(notification.condition()), notification.subscriptionId(), clientId, callbackUrl));
     }
 
     public void markUndesired(String subscriptionType, Map<String, String> condition, Instant now) {
@@ -125,7 +164,7 @@ public class EventSubSubscriptionRepository {
                     updated_at = ?
                 WHERE desired = TRUE
                   AND (remote_subscription_id = ?
-                       OR (subscription_type = ? AND condition_key = ?))
+                       OR (remote_subscription_id IS NULL AND subscription_type = ? AND condition_key = ?))
                 """, remoteSubscriptionId, clientId, callbackUrl, Timestamp.from(now),
                 remoteSubscriptionId, subscriptionType, key);
         return updated > 0;

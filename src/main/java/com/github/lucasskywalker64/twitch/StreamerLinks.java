@@ -56,11 +56,15 @@ public class StreamerLinks {
     }
 
     public StreamerOverview overview(TwitchActor actor) {
+        return overview(actor.accountId());
+    }
+
+    public StreamerOverview overview(UUID accountId) {
         var settings = installation.twitchOAuthSettings();
         boolean available = settings.enabled() && settings.callbackUrl() != null;
         String activeClientId = settings.enabled() ? settings.clientId() : null;
         return Objects.requireNonNull(readTx.execute(_ -> {
-            var rows = loadDetails(actor.accountId());
+            var rows = loadDetails(accountId);
             var current = rows.stream()
                     .filter(row -> row.state() == StreamerProgress.LinkState.ACTIVE
                             || row.state() == StreamerProgress.LinkState.DEACTIVATING)
@@ -74,7 +78,7 @@ public class StreamerLinks {
                     .map(row -> toLinkView(row, activeClientId))
                     .orElse(null);
             CancellationView lastCancellation = current == null && pending == null
-                    ? loadLatestCancellation(actor.accountId()) : null;
+                    ? loadLatestCancellation(accountId) : null;
             return new StreamerOverview(available, current, pending, lastCancellation);
         }));
     }

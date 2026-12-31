@@ -104,6 +104,11 @@ A Twitch channel a **Guild** follows for live and offline announcements. A **Gui
 **Check-in reward**:
 A **Streamer**-scoped Twitch Channel Points custom reward tracked for cumulative per-user redemptions with a positive redemption threshold and VIP duration in days. Removing it stops future counting while retaining historical totals under the original streamer identity.
 
+**Auto-shoutout list**:
+A **Dashboard account**'s list of Twitch logins eligible for one chat-triggered
+`!so` per stream session through its configured **Chat account**. The list
+carries over when the account replaces its **Streamer link**.
+
 **Chat account**:
 The Twitch account used to send chat messages for a streamer's integration.
 It may be the streamer's own account or a separate account.

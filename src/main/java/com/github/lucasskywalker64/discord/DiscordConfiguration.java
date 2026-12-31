@@ -20,6 +20,7 @@ import com.github.lucasskywalker64.commands.ticket.TicketList;
 import com.github.lucasskywalker64.commands.ticket.TicketModAddMembers;
 import com.github.lucasskywalker64.commands.ticket.TicketModRemoveMembers;
 import com.github.lucasskywalker64.commands.twitch.TwitchAdd;
+import com.github.lucasskywalker64.commands.twitch.ShoutoutCommand;
 import com.github.lucasskywalker64.commands.twitch.TwitchCheckInAdd;
 import com.github.lucasskywalker64.commands.twitch.TwitchCheckInEdit;
 import com.github.lucasskywalker64.commands.twitch.TwitchCheckInInteractionHandler;
@@ -42,6 +43,7 @@ import com.github.lucasskywalker64.guild.twitch.TwitchNotificationHandler;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import net.dv8tion.jda.api.JDABuilder;
 import net.dv8tion.jda.api.requests.GatewayIntent;
+import com.github.lucasskywalker64.twitch.shoutout.ShoutoutSettings;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.ApplicationEventPublisher;
@@ -202,6 +204,26 @@ public class DiscordConfiguration {
     @Bean
     TwitchCheckInList twitchCheckInList(CheckInRewardHandler handler, SimpleAsyncTaskExecutor guildSettingsExecutor) {
         return new TwitchCheckInList(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    ShoutoutCommand shoutoutAdd(ShoutoutSettings settings, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new ShoutoutCommand(ShoutoutSettings.Operation.ADD, settings, guildSettingsExecutor);
+    }
+
+    @Bean
+    ShoutoutCommand shoutoutRemove(ShoutoutSettings settings, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new ShoutoutCommand(ShoutoutSettings.Operation.REMOVE, settings, guildSettingsExecutor);
+    }
+
+    @Bean
+    ShoutoutCommand shoutoutDisplay(ShoutoutSettings settings, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new ShoutoutCommand(ShoutoutSettings.Operation.DISPLAY, settings, guildSettingsExecutor);
+    }
+
+    @Bean
+    ShoutoutCommand shoutoutRemoveAll(ShoutoutSettings settings, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new ShoutoutCommand(ShoutoutSettings.Operation.REMOVE_ALL, settings, guildSettingsExecutor);
     }
 
     @Bean

@@ -195,6 +195,10 @@ class EndpointSecurityMatrixTest {
         put(m, "POST", "/dashboard/api/guilds/{guildId}/settings/twitch/notifications", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
         put(m, "PUT", "/dashboard/api/guilds/{guildId}/settings/twitch/notifications/{twitchUserId}", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
         put(m, "DELETE", "/dashboard/api/guilds/{guildId}/settings/twitch/notifications/{twitchUserId}", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
+        put(m, "GET", "/dashboard/api/guilds/{guildId}/settings/twitch/shoutouts", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.NOT_APPLICABLE);
+        put(m, "POST", "/dashboard/api/guilds/{guildId}/settings/twitch/shoutouts/add", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
+        put(m, "POST", "/dashboard/api/guilds/{guildId}/settings/twitch/shoutouts/remove", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
+        put(m, "POST", "/dashboard/api/guilds/{guildId}/settings/twitch/shoutouts/removeall", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
         put(m, "GET", "/dashboard/api/guilds/{guildId}/settings/twitch/check-in", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.NOT_APPLICABLE);
         put(m, "POST", "/dashboard/api/guilds/{guildId}/settings/twitch/check-in", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
         put(m, "PUT", "/dashboard/api/guilds/{guildId}/settings/twitch/check-in/{rewardId}", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
@@ -361,6 +365,9 @@ class EndpointSecurityMatrixTest {
                                     + "\"rewardId\":\"reward-1\",\"requiredCount\":5,\"durationDays\":7}";
                             default -> null;
                         };
+                        if ("POST".equals(route.method()) && path.contains("/shoutouts/")) {
+                            body = path.endsWith("/removeall") ? "{\"confirmed\":true}" : "{\"names\":[\"streamer\"]}";
+                        }
                         var resp = intruderClient.send(route.method(), idorPath, dashboardCsrf(intruderClient), body);
                         assertTrue(resp.statusCode() == 403 || resp.statusCode() == 404 || resp.statusCode() == 409,
                                 "Cross-guild IDOR check failed for " + route + ": got " + resp.statusCode()

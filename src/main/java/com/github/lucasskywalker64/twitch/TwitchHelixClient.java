@@ -3,6 +3,7 @@ package com.github.lucasskywalker64.twitch;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService.TwitchEventSubSettings;
+import com.github.lucasskywalker64.twitch.TwitchGrants.TokenResult;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -11,10 +12,14 @@ import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import java.net.ConnectException;
 import java.net.http.HttpClient;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
@@ -346,6 +351,46 @@ public class TwitchHelixClient {
         }
     }
 
+    public ShoutoutResult sendShoutout(TokenResult token, String broadcasterId, String raiderId, Clock clock) {
+        if (token instanceof TokenResult.TemporarilyUnavailable) {
+            return new ShoutoutResult.TransientFailure();
+        }
+        if (!(token instanceof TokenResult.Available(var clientId, var accessToken, var scopes))
+                || !TwitchCapability.RAID_SHOUTOUTS.isSatisfiedBy(scopes)) {
+            return new ShoutoutResult.ReauthorizationRequired();
+        }
+        try {
+            var response = api.post()
+                    .uri(uri -> uri.path("/chat/shoutouts")
+                            .queryParam("from_broadcaster_id", broadcasterId)
+                            .queryParam("to_broadcaster_id", raiderId)
+                            .queryParam("moderator_id", broadcasterId)
+                            .build())
+                    .header("Authorization", "Bearer " + accessToken)
+                    .header("Client-Id", clientId)
+                    .retrieve()
+                    .toBodilessEntity();
+            return response.getStatusCode().value() == 204
+                    ? new ShoutoutResult.Delivered() : new ShoutoutResult.DeliveryUnconfirmed();
+        } catch (HttpClientErrorException error) {
+            return switch (error.getStatusCode().value()) {
+                case 400 -> new ShoutoutResult.OfflineOrBadRequest();
+                case 401 -> new ShoutoutResult.Unauthorized();
+                case 429 -> new ShoutoutResult.RateLimited(
+                        TwitchChatClient.parseRetryAfter(error.getResponseHeaders(), clock),
+                        TwitchChatClient.parseReset(error.getResponseHeaders()));
+                default -> new ShoutoutResult.Rejected();
+            };
+        } catch (HttpServerErrorException.ServiceUnavailable _) {
+            return new ShoutoutResult.TransientFailure();
+        } catch (ResourceAccessException failure) {
+            return failure.getCause() instanceof ConnectException
+                    ? new ShoutoutResult.TransientFailure() : new ShoutoutResult.DeliveryUnconfirmed();
+        } catch (RestClientException _) {
+            return new ShoutoutResult.DeliveryUnconfirmed();
+        }
+    }
+
     public CustomRewardsHttpResult listCustomRewards(String clientId, String accessToken, String broadcasterId) {
         try {
             var response = api.get()
@@ -474,6 +519,17 @@ public class TwitchHelixClient {
                              @Nullable String thumbnailUrl, @Nullable String duration, @Nullable Instant createdAt) {}
 
     public record HelixCustomReward(String id, String title, int cost, boolean enabled, boolean paused) {}
+
+    public sealed interface ShoutoutResult {
+        record Delivered() implements ShoutoutResult {}
+        record RateLimited(@Nullable Duration retryAfter, @Nullable Instant resetAt) implements ShoutoutResult {}
+        record OfflineOrBadRequest() implements ShoutoutResult {}
+        record Unauthorized() implements ShoutoutResult {}
+        record ReauthorizationRequired() implements ShoutoutResult {}
+        record TransientFailure() implements ShoutoutResult {}
+        record DeliveryUnconfirmed() implements ShoutoutResult {}
+        record Rejected() implements ShoutoutResult {}
+    }
 
     public sealed interface CustomRewardsHttpResult {
         record Ok(List<HelixCustomReward> rewards) implements CustomRewardsHttpResult {}

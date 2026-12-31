@@ -15,6 +15,8 @@ import com.github.lucasskywalker64.twitch.checkin.TwitchChatOutboxWorker;
 import com.github.lucasskywalker64.twitch.checkin.TwitchRedemptionRepository;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubReconciler;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubSignatureVerifier;
+import com.github.lucasskywalker64.twitch.shoutout.ShoutoutLifecycle;
+import com.github.lucasskywalker64.twitch.shoutout.ShoutoutWorker;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
 import net.dv8tion.jda.api.Permission;
@@ -28,6 +30,7 @@ import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
 import net.dv8tion.jda.api.interactions.InteractionHook;
+import net.dv8tion.jda.api.interactions.commands.OptionMapping;
 import net.dv8tion.jda.api.interactions.modals.ModalMapping;
 import net.dv8tion.jda.api.modals.Modal;
 import net.dv8tion.jda.api.requests.restaction.WebhookMessageEditAction;
@@ -139,6 +142,230 @@ class TwitchCheckInIntegrationTest {
     void tearDown() {
         if (providers != null) {
             providers.close();
+        }
+    }
+
+    @Test
+    void shoutoutsUseSelectedChatSenderAndShareRateLimitsAcrossStreamers() throws Exception {
+        registerShoutoutStreamer("streamer-a", "5001");
+        registerShoutoutStreamer("streamer-b", "6001");
+        providers.registerTwitchCode("private-so", "access-private", "refresh-private", 14400,
+                TWITCH_CLIENT_ID, "8001", "private_so", CHAT_SCOPES);
+        providers.registerTwitchCode("shared-so", "access-shared", "refresh-shared", 14400,
+                TWITCH_CLIENT_ID, "9001", "shared_so", CHAT_SCOPES);
+
+        try (var app = startApp()) {
+            var admin = configureInstallation(app);
+            var ownerA = signIn(app, OWNER_A);
+            var ownerB = signIn(app, OWNER_B);
+            enrollGuild(app, ownerA, GUILD_A);
+            enrollGuild(app, ownerB, GUILD_B);
+            UUID a = linkAndConfirm(app, ownerA, "link", "streamer-a");
+            UUID b = linkAndConfirm(app, ownerB, "link", "streamer-b");
+            assignChatAndConfirm(app, ownerA, "chat/streamer", "streamer-a");
+            addShoutoutNames(app, ownerA, GUILD_A, "alice", "bob");
+            addShoutoutNames(app, ownerB, GUILD_B, "alice");
+            var subscriptionsA = verifyShoutoutSubscriptions(app, "5001");
+            var subscriptionsB = verifyShoutoutSubscriptions(app, "6001");
+            var worker = app.context.getBean(ShoutoutWorker.class);
+
+            clock.advance(Duration.ofSeconds(1));
+            streamOnline(app, subscriptionsA, "5001", "stream-a1");
+            streamOnline(app, subscriptionsB, "6001", "stream-b1");
+            chatEvent(app, subscriptionsA, "mirror", "5001", "alice", "6001");
+            worker.processDue();
+            assertEquals(0, providers.twitchChatRequests().size());
+
+            chatEvent(app, subscriptionsA, "first", "5001", "Alice", "");
+            chatEvent(app, subscriptionsA, "first", "5001", "Alice", "");
+            chatEvent(app, subscriptionsA, "second-message", "5001", "alice", "");
+            worker.processDue();
+            assertEquals(1, providers.twitchChatRequests().size());
+            assertChatShoutout(0, "5001", "5001", "!so alice");
+
+            assignChatAndConfirm(app, ownerA, "chat/private", "private-so");
+            clock.advance(Duration.ofSeconds(1));
+            streamOnline(app, subscriptionsA, "5001", "stream-a2");
+            chatEvent(app, subscriptionsA, "next-stream", "5001", "alice", "");
+            worker.processDue();
+            assertChatShoutout(1, "5001", "8001", "!so alice");
+
+            provisionSharedChat(app, admin, "shared-so");
+            selectSharedShoutoutChat(app, ownerA, a);
+            selectSharedShoutoutChat(app, ownerB, b);
+            clock.advance(Duration.ofSeconds(1));
+            streamOnline(app, subscriptionsA, "5001", "stream-a3");
+            providers.twitchChatHandler = _ -> new ChatResponse(429, "{}", Map.of("Retry-After", "5"));
+            chatEvent(app, subscriptionsA, "shared-a", "5001", "alice", "");
+            worker.processDue();
+            assertChatShoutout(2, "5001", "9001", "!so alice");
+            providers.twitchChatHandler = null;
+
+            chatEvent(app, subscriptionsB, "shared-b", "6001", "alice", "");
+            worker.processDue();
+            assertEquals(3, providers.twitchChatRequests().size());
+            clock.advance(Duration.ofSeconds(6));
+            worker.processDue();
+            assertEquals(5, providers.twitchChatRequests().size());
+            var deliveryChannels = providers.twitchChatRequests().subList(3, 5).stream()
+                    .map(request -> JSON.readTree(request.body()).path("broadcaster_id").asString())
+                    .collect(Collectors.toSet());
+            assertEquals(java.util.Set.of("5001", "6001"), deliveryChannels);
+
+            providers.twitchChatHandler = _ -> new ChatResponse(429, "{}", Map.of("Retry-After", "5"));
+            chatEvent(app, subscriptionsA, "pending-pause", "5001", "bob", "");
+            worker.processDue();
+            assertEquals(6, providers.twitchChatRequests().size());
+            for (String action : List.of("disable", "enable")) {
+                assertEquals(200, admin.postJson(app.adminUri("/admin/api/twitch/shared-chat/" + action),
+                        Map.of("expectedUserId", "9001")).statusCode());
+            }
+            providers.twitchChatHandler = null;
+            clock.advance(Duration.ofSeconds(6));
+            worker.processDue();
+            assertEquals(6, providers.twitchChatRequests().size());
+        }
+    }
+
+    @Test
+    void raidsUseStreamerGrantAndReplacementCancelsOldShoutouts() throws Exception {
+        registerShoutoutStreamer("first-streamer", "5001");
+        registerShoutoutStreamer("replacement", "7001");
+        providers.twitchUsersByLogin.put("streamer_5001", "{\"id\":\"5001\",\"login\":\"streamer_5001\"}");
+        providers.guildChannels.put(GUILD_A, "[{\"id\":\"6001\",\"guild_id\":\"111\",\"type\":0,\"name\":\"live\"}]");
+        try (var app = startApp()) {
+            configureInstallation(app);
+            var owner = signIn(app, OWNER_A);
+            String enrollment = enrollGuild(app, owner, GUILD_A);
+            var binding = linkAndConfirm(app, owner, "link", "first-streamer");
+            assignChatAndConfirm(app, owner, "chat/streamer", "first-streamer");
+            addShoutoutNames(app, owner, GUILD_A, "alice");
+            var subscriptions = verifyShoutoutSubscriptions(app, "5001");
+            var worker = app.context.getBean(ShoutoutWorker.class);
+            String followsPath = "/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/notifications";
+            var follow = Map.of("enrollment", enrollment, "username", "streamer_5001", "channelId", "6001");
+            assertEquals(200, owner.postJson(app.publicUri(followsPath), follow).statusCode());
+            String onlineId = subscriptions.get("stream.online").path("id").asString();
+            assertEquals(200, owner.delete(app.publicUri(followsPath + "/5001?enrollment=" + enrollment)).statusCode());
+            app.context.getBean(EventSubReconciler.class).reconcileNow();
+            assertTrue(providers.remoteEventSubSubscriptions.containsKey(onlineId));
+            assertEquals(200, owner.postJson(app.publicUri(followsPath), follow).statusCode());
+            clock.advance(Duration.ofSeconds(1));
+            streamOnline(app, subscriptions, "5001", "stream-a1");
+
+            providers.twitchShoutoutStatus = _ -> 429;
+            raidEvent(app, subscriptions, "raid-1", "5001", "999");
+            raidEvent(app, subscriptions, "raid-1", "5001", "999");
+            worker.processDue();
+            assertEquals(1, providers.twitchShoutoutRequests.size());
+            var request = providers.twitchShoutoutRequests.getFirst();
+            assertEquals("Bearer access-5001", request.authorization());
+            assertEquals("from_broadcaster_id=5001&to_broadcaster_id=999&moderator_id=5001", request.query());
+
+            providers.twitchShoutoutStatus = _ -> 204;
+            clock.advance(Duration.ofMinutes(2));
+            worker.processDue();
+            assertEquals(2, providers.twitchShoutoutRequests.size());
+            raidEvent(app, subscriptions, "same-target", "5001", "999");
+            raidEvent(app, subscriptions, "other-target", "5001", "998");
+            worker.processDue();
+            assertEquals(2, providers.twitchShoutoutRequests.size());
+            clock.advance(Duration.ofMinutes(2));
+            worker.processDue();
+            assertEquals(3, providers.twitchShoutoutRequests.size());
+            assertTrue(providers.twitchShoutoutRequests.getLast().query().contains("to_broadcaster_id=998"));
+
+            raidEvent(app, subscriptions, "cancel-offline", "5001", "997");
+            clock.advance(Duration.ofSeconds(1));
+            shoutoutWebhook(app, subscriptions.get("stream.offline"), "offline",
+                    Map.of("broadcaster_user_id", "5001"), "notification", 204);
+            clock.advance(Duration.ofMinutes(2));
+            worker.processDue();
+            assertEquals(3, providers.twitchShoutoutRequests.size());
+
+            streamOnline(app, subscriptions, "5001", "stream-a2");
+            raidEvent(app, subscriptions, "cancel-replacement", "5001", "996");
+            chatEvent(app, subscriptions, "cancel-chat", "5001", "alice", "");
+            linkAndConfirm(app, owner, "replace", "replacement");
+            app.context.getBean(EventSubReconciler.class).reconcileNow();
+            assertTrue(providers.remoteEventSubSubscriptions.containsKey(onlineId));
+            worker.processDue();
+            assertEquals(3, providers.twitchShoutoutRequests.size());
+            assertEquals(0, providers.twitchChatRequests().size());
+            var db = app.context.getBean(JdbcTemplate.class);
+            assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM twitch_shoutout_session WHERE binding_id = ?",
+                    Integer.class, binding));
+
+            String path = "/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/shoutouts";
+            assertEquals("alice", JSON.readTree(owner.get(app.publicUri(path)).body()).path("names").get(0).asString());
+            chatEvent(app, subscriptions, "old-chat", "5001", "alice", "");
+            raidEvent(app, subscriptions, "old-raid", "5001", "995");
+            worker.processDue();
+            assertEquals(3, providers.twitchShoutoutRequests.size());
+            assertEquals(0, providers.twitchChatRequests().size());
+
+            assignChatAndConfirm(app, owner, "chat/streamer", "replacement");
+            var replacedSubscriptions = verifyShoutoutSubscriptions(app, "7001");
+            clock.advance(Duration.ofSeconds(1));
+            streamOnline(app, replacedSubscriptions, "7001", "stream-c1");
+            chatEvent(app, replacedSubscriptions, "new-chat", "7001", "alice", "");
+            raidEvent(app, replacedSubscriptions, "new-raid", "7001", "999");
+            worker.processDue();
+            assertChatShoutout(0, "7001", "7001", "!so alice");
+            assertEquals("Bearer access-7001", providers.twitchShoutoutRequests.getLast().authorization());
+        }
+    }
+
+    @Test
+    void shoutoutConfigurationRequiresGuildAuthorityAndRejectsDuplicateBatches() throws Exception {
+        providers.registerTwitchCode("shoutout-link", "access-so", "refresh-so", 14400,
+                TWITCH_CLIENT_ID, "5001", "streamer_a", STREAMER_SCOPES);
+
+        try (var app = startApp()) {
+            configureInstallation(app);
+            var owner = signIn(app, OWNER_A);
+            enrollGuild(app, owner, GUILD_A);
+            linkAndConfirm(app, owner, "link", "shoutout-link");
+            app.context.getBean(ConfiguredGuilds.class).membership(GUILD_A, true);
+            var other = signIn(app, OWNER_B);
+            enrollGuild(app, other, GUILD_B);
+
+            String path = "/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/shoutouts";
+            assertEquals(403, other.get(app.publicUri(path)).statusCode());
+            assertEquals(400, owner.get(app.publicUri(path + "?streamerId=5001")).statusCode());
+            assertEquals(400, owner.postJson(app.publicUri(path + "/add"),
+                    Map.of("names", List.of("Alice"), "streamerId", "5001")).statusCode());
+            assertEquals(200, owner.postJson(app.publicUri(path + "/add"),
+                    Map.of("names", List.of("Alice", "BOB"))).statusCode());
+            assertEquals(409, owner.postJson(app.publicUri(path + "/add"),
+                    Map.of("names", List.of("alice", "carol"))).statusCode());
+            assertEquals(409, owner.postJson(app.publicUri(path + "/add"),
+                    Map.of("names", List.of("carol", "CAROL"))).statusCode());
+            assertEquals(400, owner.postJson(app.publicUri(path + "/removeall"),
+                    Map.of("confirmed", false)).statusCode());
+            var listed = JSON.readTree(owner.get(app.publicUri(path)).body()).path("names");
+            assertEquals(List.of("alice", "bob"), JSON.convertValue(listed, new tools.jackson.core.type.TypeReference<List<String>>() {}));
+            assertEquals(200, owner.postJson(app.publicUri(path + "/remove"),
+                    Map.of("names", List.of("ALICE", "missing"))).statusCode());
+            assertEquals("bob", JSON.readTree(owner.get(app.publicUri(path)).body()).path("names").get(0).asString());
+            assertEquals(200, owner.postJson(app.publicUri(path + "/removeall"),
+                    Map.of("confirmed", true)).statusCode());
+            assertEquals(0, JSON.readTree(owner.get(app.publicUri(path)).body()).path("names").size());
+            var listener = app.context.getBean(DiscordListener.class);
+            assertTrue(shoutoutSlash(listener, MEMBER_A, false, "add", "alice", false).contains("permission"));
+            assertEquals("Added shoutout names.", shoutoutSlash(listener, ADMIN_A, true, "add", "Alice;Bob", false));
+            assertEquals("alice\nbob", shoutoutSlash(listener, ADMIN_A, true, "display", "", false));
+            assertTrue(shoutoutSlash(listener, ADMIN_A, true, "removeall", "", false).contains("Confirm"));
+            assertEquals("Removed matching shoutout names.", shoutoutSlash(listener, OWNER_A, false, "remove", "alice", false));
+            assertEquals("bob", JSON.readTree(owner.get(app.publicUri(path)).body()).path("names").get(0).asString());
+            assertEquals("Cleared the shoutout list.", shoutoutSlash(listener, ADMIN_A, true, "removeall", "", true));
+
+            var db = app.context.getBean(JdbcTemplate.class);
+            db.update("UPDATE twitch_grant SET scopes = replace(scopes, 'user:read:chat', '') WHERE twitch_user_id = '5001'");
+            var legacyGrantState = JSON.readTree(owner.get(app.publicUri(path)).body());
+            assertFalse(legacyGrantState.path("chatReadReady").asBoolean());
+            assertTrue(legacyGrantState.path("raidShoutoutsReady").asBoolean());
+
         }
     }
 
@@ -680,10 +907,10 @@ class TwitchCheckInIntegrationTest {
             assertEquals("CANCELLED", db.queryForObject(
                     "SELECT state FROM twitch_chat_outbox WHERE redemption_id = 'red-a3'", String.class));
 
-            // 2. Streamer 5001's EventSub subscription is marked undesired (DELETING), while 7001 is desired!
+            // The old subscription may already have been deleted by the background reconciler.
             assertEquals(Boolean.FALSE, db.queryForObject("""
-                    SELECT desired FROM twitch_eventsub_subscription
-                    WHERE subscription_type = ? AND broadcaster_user_id = '5001'
+                    SELECT EXISTS (SELECT 1 FROM twitch_eventsub_subscription
+                        WHERE subscription_type = ? AND broadcaster_user_id = '5001' AND desired)
                     """, Boolean.class, CheckInConstants.EVENT_REDEMPTION_ADD));
             assertEquals(Boolean.TRUE, db.queryForObject("""
                     SELECT desired FROM twitch_eventsub_subscription
@@ -827,6 +1054,37 @@ class TwitchCheckInIntegrationTest {
     }
 
     // --- Discord interaction helpers ---
+
+    private static String shoutoutSlash(DiscordListener listener, String actorId, boolean isAdmin,
+                                        String command, String names, boolean confirmed) {
+        var event = mockSlashEvent(GUILD_A, OWNER_A, actorId, isAdmin, command);
+        when(event.getName()).thenReturn("shoutout");
+        when(event.getSubcommandGroup()).thenReturn(null);
+        when(event.getFullCommandName()).thenReturn("shoutout " + command);
+        var option = mock(OptionMapping.class);
+        when(option.getAsString()).thenReturn(names);
+        when(option.getAsBoolean()).thenReturn(confirmed);
+        if ("removeall".equals(command)) {
+            when(event.getOption("confirm")).thenReturn(option);
+        } else if ("add".equals(command) || "remove".equals(command)) {
+            when(event.getOption("username")).thenReturn(option);
+        }
+        var hook = mock(InteractionHook.class);
+        var deferAction = mock(ReplyCallbackAction.class);
+        when(event.deferReply(true)).thenReturn(deferAction);
+        when(deferAction.submit()).thenReturn(CompletableFuture.completedFuture(hook));
+        var directReply = mock(ReplyCallbackAction.class, RETURNS_SELF);
+        when(event.reply(anyString())).thenReturn(directReply);
+        @SuppressWarnings("unchecked")
+        WebhookMessageEditAction<net.dv8tion.jda.api.entities.Message> edit = mock(WebhookMessageEditAction.class);
+        when(hook.editOriginal(anyString())).thenReturn(edit);
+        when(edit.submit()).thenReturn(CompletableFuture.completedFuture(null));
+
+        listener.onSlashCommandInteraction(event);
+        var reply = ArgumentCaptor.forClass(String.class);
+        verify(hook, timeout(5000)).editOriginal(reply.capture());
+        return reply.getValue();
+    }
 
     private static String dispatchSlashReply(DiscordListener listener, String guildId, String ownerId,
                                              String actorId, boolean isAdmin, String subcommand) {
@@ -1093,6 +1351,104 @@ class TwitchCheckInIntegrationTest {
         }
     }
 
+    private void registerShoutoutStreamer(String code, String userId) {
+        providers.registerTwitchCode(code, "access-" + userId, "refresh-" + userId, 14400,
+                TWITCH_CLIENT_ID, userId, "streamer_" + userId, COMBINED_SCOPES);
+    }
+
+    private void addShoutoutNames(RunningApp app, Browser owner, String guildId, String... names) throws Exception {
+        var response = owner.postJson(app.publicUri("/dashboard/api/guilds/" + guildId + "/settings/twitch/shoutouts/add"),
+                Map.of("names", List.of(names)));
+        assertEquals(200, response.statusCode(), response::body);
+    }
+
+    private void selectSharedShoutoutChat(RunningApp app, Browser owner, UUID binding) throws Exception {
+        var twitch = JSON.readTree(owner.get(app.publicUri("/dashboard/api/twitch")).body());
+        String current = twitch.path("chat").path("assignmentId").asString("");
+        var expected = new java.util.HashMap<>(Map.of(
+                "expectedUserId", "9001", "expectedStreamerBindingId", binding.toString()));
+        if (!current.isEmpty()) {
+            expected.put("expectedPreviousAssignmentId", current);
+        }
+        var response = owner.postForm(app.publicUri("/dashboard/api/twitch/chat/shared"), expected);
+        assertEquals(200, response.statusCode(), response::body);
+    }
+
+    private Map<String, JsonNode> verifyShoutoutSubscriptions(RunningApp app, String id) throws Exception {
+        app.context.getBean(ShoutoutLifecycle.class).reconcileSubscriptions();
+        var reconciler = app.context.getBean(EventSubReconciler.class);
+        var all = new java.util.HashMap<String, JsonNode>();
+        for (int attempt = 0; attempt < 30 && all.size() < 4; attempt++) {
+            reconciler.reconcileNow();
+            for (String remote : providers.remoteEventSubSubscriptions.values()) {
+                var node = JSON.readTree(remote);
+                String type = node.path("type").asString();
+                if (List.of("stream.online", "stream.offline", "channel.chat.message", "channel.raid").contains(type)
+                        && id.equals(node.path("condition").path("channel.raid".equals(type)
+                                ? "to_broadcaster_user_id" : "broadcaster_user_id").asString())) {
+                    all.put(type, node);
+                }
+            }
+            if (all.size() < 4) {
+                Thread.sleep(25);
+            }
+        }
+        assertEquals(4, all.size());
+        assertEquals(id, all.get("channel.chat.message").path("condition").path("user_id").asString());
+        for (var entry : all.entrySet()) {
+            shoutoutWebhook(app, entry.getValue(), "verify-" + id + "-" + entry.getKey(),
+                    Map.of(), "webhook_callback_verification", 200);
+        }
+        return all;
+    }
+
+    private void streamOnline(RunningApp app, Map<String, JsonNode> subscriptions, String broadcaster, String stream)
+            throws Exception {
+        shoutoutWebhook(app, subscriptions.get("stream.online"), "online-" + stream,
+                Map.of("broadcaster_user_id", broadcaster, "id", stream, "type", "live",
+                        "started_at", clock.instant().toString()), "notification", 204);
+    }
+
+    private void chatEvent(RunningApp app, Map<String, JsonNode> subscriptions,
+                           String messageId, String broadcaster, String login, String source) throws Exception {
+        shoutoutWebhook(app, subscriptions.get("channel.chat.message"), messageId,
+                Map.of("broadcaster_user_id", broadcaster, "chatter_user_login", login, "chatter_user_id", "123",
+                        "source_broadcaster_user_id", source), "notification", 204);
+    }
+
+    private void raidEvent(RunningApp app, Map<String, JsonNode> subscriptions,
+                           String messageId, String broadcaster, String raider) throws Exception {
+        shoutoutWebhook(app, subscriptions.get("channel.raid"), messageId,
+                Map.of("to_broadcaster_user_id", broadcaster, "from_broadcaster_user_id", raider), "notification", 204);
+    }
+
+    private void shoutoutWebhook(RunningApp app, JsonNode subscription, String messageId, Map<String, String> event,
+                                 String type, int expectedStatus) throws Exception {
+        String secret = app.context.getBean(InstallationConfigurationService.class)
+                .twitchEventSubSettings().webhookSecret();
+        String body = JSON.writeValueAsString(Map.of("subscription", subscription, "event", event,
+                "challenge", "test-challenge"));
+        String timestamp = clock.instant().toString();
+        try (var http = HttpClient.newHttpClient()) {
+            var request = HttpRequest.newBuilder(app.publicUri(OAuthCallbackUrls.TWITCH_EVENTSUB_PATH))
+                    .header("Content-Type", "application/json")
+                    .header(EventSubSignatureVerifier.HEADER_MESSAGE_ID, messageId)
+                    .header(EventSubSignatureVerifier.HEADER_MESSAGE_TIMESTAMP, timestamp)
+                    .header(EventSubSignatureVerifier.HEADER_MESSAGE_SIGNATURE, sign(secret, messageId + timestamp + body))
+                    .header(EventSubSignatureVerifier.HEADER_MESSAGE_TYPE, type)
+                    .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+            var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+            assertEquals(expectedStatus, response.statusCode(), response::body);
+        }
+    }
+
+    private void assertChatShoutout(int index, String broadcaster, String sender, String message) {
+        var request = JSON.readTree(providers.twitchChatRequests().get(index).body());
+        assertEquals(broadcaster, request.path("broadcaster_id").asString());
+        assertEquals(sender, request.path("sender_id").asString());
+        assertEquals(message, request.path("message").asString());
+    }
+
     private static String sign(String secret, String message) throws Exception {
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
@@ -1180,6 +1536,9 @@ class TwitchCheckInIntegrationTest {
                 "--dashboard.twitch.progress-interval-ms=3600000",
                 "--dashboard.twitch.chat-outbox-interval-ms=3600000",
                 "--dashboard.twitch.redemption-sub-sync-interval-ms=3600000",
+                "--dashboard.twitch.shoutout-sub-sync-interval-ms=3600000",
+                "--dashboard.twitch.shoutout-session-sync-interval-ms=3600000",
+                "--dashboard.twitch.shoutout-delivery-interval-ms=3600000",
                 "--spring.datasource.url=" + postgres.getJdbcUrl(),
                 "--spring.datasource.username=" + postgres.getUsername(),
                 "--spring.datasource.password=" + postgres.getPassword(),

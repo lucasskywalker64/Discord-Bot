@@ -11,6 +11,7 @@ public enum TwitchCapability {
     CHANNEL_POINT_REDEMPTIONS(Role.STREAMER, "Channel point redemptions", List.of("channel:read:redemptions")),
     VIP_MANAGEMENT(Role.STREAMER, "VIP management", List.of("channel:manage:vips", "moderation:read")),
     RAID_SHOUTOUTS(Role.STREAMER, "Raid shoutouts", List.of("moderator:manage:shoutouts")),
+    CHAT_READ(Role.STREAMER, "Chat-triggered shoutouts", List.of("user:read:chat", "user:bot")),
     CHAT_SEND(Role.CHAT, "Chat sending", List.of("user:write:chat"));
 
     private final Role role;
