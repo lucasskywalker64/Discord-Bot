@@ -6,6 +6,10 @@ import com.github.lucasskywalker64.commands.general.GeneralHelp;
 import com.github.lucasskywalker64.commands.general.GeneralMemberCountAdd;
 import com.github.lucasskywalker64.commands.general.GeneralMemberCountRemove;
 import com.github.lucasskywalker64.commands.general.GeneralPing;
+import com.github.lucasskywalker64.commands.reaction.ReactionRoleAdd;
+import com.github.lucasskywalker64.commands.reaction.ReactionRoleDisplay;
+import com.github.lucasskywalker64.commands.reaction.ReactionRoleEventHandler;
+import com.github.lucasskywalker64.commands.reaction.ReactionRoleRemove;
 import com.github.lucasskywalker64.commands.ticket.TicketAdminPanel;
 import com.github.lucasskywalker64.commands.ticket.TicketAdminSetup;
 import com.github.lucasskywalker64.commands.ticket.TicketAdminUpdate;
@@ -24,6 +28,8 @@ import com.github.lucasskywalker64.youtube.YouTubeNotificationSettings;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.general.GeneralSettingsHandler;
+import com.github.lucasskywalker64.guild.reaction.ReactionRoleHandler;
+import com.github.lucasskywalker64.guild.reaction.ReactionRoleRepository;
 import com.github.lucasskywalker64.guild.ticket.TicketConfigurationHandler;
 import com.github.lucasskywalker64.guild.ticket.TicketService;
 import com.github.lucasskywalker64.guild.twitch.TwitchNotificationHandler;
@@ -82,6 +88,30 @@ public class DiscordConfiguration {
     GeneralMemberCountRemove generalMemberCountRemove(GeneralSettingsHandler handler,
                                                       SimpleAsyncTaskExecutor guildSettingsExecutor) {
         return new GeneralMemberCountRemove(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    ReactionRoleAdd reactionRoleAdd(ReactionRoleHandler handler,
+                                    SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new ReactionRoleAdd(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    ReactionRoleDisplay reactionRoleDisplay(ReactionRoleHandler handler,
+                                            SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new ReactionRoleDisplay(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    ReactionRoleRemove reactionRoleRemove(ReactionRoleHandler handler,
+                                          SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new ReactionRoleRemove(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    ReactionRoleEventHandler reactionRoleEventHandler(ReactionRoleRepository repository,
+                                                      SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new ReactionRoleEventHandler(repository, guildSettingsExecutor);
     }
 
     @Bean
@@ -210,8 +240,9 @@ public class DiscordConfiguration {
     DiscordListener discordListener(ConfiguredGuilds configuredGuilds, CommandRegistry commands,
                                      GuildCommandRegistration registrations,
                                      TicketInteractionHandler ticketInteractions,
+                                     ReactionRoleEventHandler reactionRoles,
                                      ApplicationEventPublisher events) {
-        return new DiscordListener(configuredGuilds, commands, registrations, ticketInteractions, events);
+        return new DiscordListener(configuredGuilds, commands, registrations, ticketInteractions, reactionRoles, events);
     }
 
     @Bean

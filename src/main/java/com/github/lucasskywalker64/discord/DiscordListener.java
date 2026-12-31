@@ -1,6 +1,7 @@
 package com.github.lucasskywalker64.discord;
 
 import com.github.lucasskywalker64.commands.CommandRegistry;
+import com.github.lucasskywalker64.commands.reaction.ReactionRoleEventHandler;
 import com.github.lucasskywalker64.commands.ticket.TicketInteractionHandler;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository.Membership;
@@ -15,6 +16,8 @@ import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInterac
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
+import net.dv8tion.jda.api.events.message.react.MessageReactionAddEvent;
+import net.dv8tion.jda.api.events.message.react.MessageReactionRemoveEvent;
 import net.dv8tion.jda.api.events.session.ReadyEvent;
 import net.dv8tion.jda.api.events.session.GenericSessionEvent;
 import net.dv8tion.jda.api.hooks.EventListener;
@@ -32,16 +35,18 @@ public class DiscordListener extends ListenerAdapter {
     private final CommandRegistry commands;
     private final GuildCommandRegistration registrations;
     private final TicketInteractionHandler ticketInteractions;
+    private final ReactionRoleEventHandler reactionRoles;
     private final ApplicationEventPublisher events;
 
     public DiscordListener(ConfiguredGuilds configuredGuilds, CommandRegistry commands,
                            GuildCommandRegistration registrations, TicketInteractionHandler ticketInteractions,
-                           ApplicationEventPublisher events) {
+                           ReactionRoleEventHandler reactionRoles, ApplicationEventPublisher events) {
         this.events = events;
         this.configuredGuilds = configuredGuilds;
         this.commands = commands;
         this.registrations = registrations;
         this.ticketInteractions = ticketInteractions;
+        this.reactionRoles = reactionRoles;
     }
 
     EventListener forSession(long registrationSession, BooleanSupplier active, Consumer<State> status) {
@@ -159,6 +164,28 @@ public class DiscordListener extends ListenerAdapter {
             return;
         }
         ticketInteractions.handleGuildMessage(event);
+    }
+
+    @Override
+    public void onMessageReactionAdd(MessageReactionAddEvent event) {
+        if (!event.isFromGuild()) {
+            return;
+        }
+        if (configuredGuilds.enrollment(event.getGuild().getId()) == null) {
+            return;
+        }
+        reactionRoles.handleReactionAdd(event);
+    }
+
+    @Override
+    public void onMessageReactionRemove(MessageReactionRemoveEvent event) {
+        if (!event.isFromGuild()) {
+            return;
+        }
+        if (configuredGuilds.enrollment(event.getGuild().getId()) == null) {
+            return;
+        }
+        reactionRoles.handleReactionRemove(event);
     }
 
 }
