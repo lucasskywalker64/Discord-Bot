@@ -41,7 +41,9 @@ public class TwitchCheckInInteractionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(TwitchCheckInInteractionHandler.class);
     private static final int MAX_PENDING_INTERACTIONS = 1024;
+    private static final int MAX_PENDING_PER_GUILD = 32;
     private static final int MAX_SELECT_OPTIONS = 25;
+    private static final int MAX_SELECT_ROWS = 5;
     private static final int MAX_SELECT_LABEL = 100;
     private static final int MAX_SELECT_DESCRIPTION = 100;
 
@@ -57,40 +59,55 @@ public class TwitchCheckInInteractionHandler {
         this.clock = Objects.requireNonNull(clock, "clock");
     }
 
-    public @Nullable ActionRow createSelectPrompt(Action action,
-                                                  String guildId,
-                                                  String actorId,
-                                                  UUID enrollment,
-                                                  UUID streamerBindingId,
-                                                  List<RewardChoice> choices,
-                                                  String placeholder) {
+    public List<ActionRow> createSelectPrompt(Action action,
+                                              String guildId,
+                                              String actorId,
+                                              UUID enrollment,
+                                              UUID streamerBindingId,
+                                              List<RewardChoice> choices,
+                                              String placeholder) {
         if (choices.isEmpty()) {
-            return null;
+            return List.of();
         }
         Instant now = clock.instant();
         pruneExpired(now);
-        if (pending.size() >= MAX_PENDING_INTERACTIONS) {
-            return null;
+        evictActorPrompts(guildId, actorId, false);
+        if (countForGuild(guildId) >= MAX_PENDING_PER_GUILD || pending.size() >= MAX_PENDING_INTERACTIONS) {
+            return List.of();
         }
-        List<RewardChoice> bounded = choices.size() <= MAX_SELECT_OPTIONS
+        int maxChoices = MAX_SELECT_OPTIONS * MAX_SELECT_ROWS;
+        List<RewardChoice> bounded = choices.size() <= maxChoices
                 ? choices
-                : choices.subList(0, MAX_SELECT_OPTIONS);
+                : choices.subList(0, maxChoices);
         Map<String, RewardChoice> byId = new LinkedHashMap<>();
         for (RewardChoice choice : bounded) {
             byId.put(choice.rewardId(), choice);
         }
         String token = nextToken(now, action, guildId, actorId, enrollment, streamerBindingId, Map.copyOf(byId), null);
-        var menu = StringSelectMenu.create(CheckInConstants.SELECT_CUSTOM_ID_PREFIX + token)
-                .setPlaceholder(placeholder)
-                .setRequiredRange(1, 1);
-        for (RewardChoice choice : bounded) {
-            var option = SelectOption.of(truncate(choice.title(), MAX_SELECT_LABEL), choice.rewardId());
-            if (choice.description() != null && !choice.description().isBlank()) {
-                option = option.withDescription(truncate(choice.description(), MAX_SELECT_DESCRIPTION));
+        int pages = (bounded.size() + MAX_SELECT_OPTIONS - 1) / MAX_SELECT_OPTIONS;
+        var rows = new java.util.ArrayList<ActionRow>(pages);
+        for (int page = 0; page < pages; page++) {
+            int from = page * MAX_SELECT_OPTIONS;
+            int to = Math.min(from + MAX_SELECT_OPTIONS, bounded.size());
+            String customId = pages == 1
+                    ? CheckInConstants.SELECT_CUSTOM_ID_PREFIX + token
+                    : CheckInConstants.SELECT_CUSTOM_ID_PREFIX + token + ":" + page;
+            String pagePlaceholder = pages == 1
+                    ? placeholder
+                    : placeholder + " (" + (from + 1) + "-" + to + " of " + bounded.size() + ")";
+            var menu = StringSelectMenu.create(customId)
+                    .setPlaceholder(truncate(pagePlaceholder, 150))
+                    .setRequiredRange(1, 1);
+            for (RewardChoice choice : bounded.subList(from, to)) {
+                var option = SelectOption.of(truncate(choice.title(), MAX_SELECT_LABEL), choice.rewardId());
+                if (choice.description() != null && !choice.description().isBlank()) {
+                    option = option.withDescription(truncate(choice.description(), MAX_SELECT_DESCRIPTION));
+                }
+                menu.addOptions(option);
             }
-            menu.addOptions(option);
+            rows.add(ActionRow.of(menu.build()));
         }
-        return ActionRow.of(menu.build());
+        return List.copyOf(rows);
     }
 
     public boolean handleStringSelect(StringSelectInteractionEvent event, UUID currentEnrollment) {
@@ -98,7 +115,9 @@ public class TwitchCheckInInteractionHandler {
         if (!componentId.startsWith(CheckInConstants.SELECT_CUSTOM_ID_PREFIX)) {
             return false;
         }
-        String token = componentId.substring(CheckInConstants.SELECT_CUSTOM_ID_PREFIX.length());
+        String rawToken = componentId.substring(CheckInConstants.SELECT_CUSTOM_ID_PREFIX.length());
+        int pageSep = rawToken.indexOf(':');
+        String token = pageSep >= 0 ? rawToken.substring(0, pageSep) : rawToken;
         PendingInteraction state = pending.get(token);
         Instant now = clock.instant();
         if (state == null || state.selected() != null || !state.expiresAt().isAfter(now)) {
@@ -164,7 +183,8 @@ public class TwitchCheckInInteractionHandler {
         }
 
         pruneExpired(now);
-        if (pending.size() >= MAX_PENDING_INTERACTIONS) {
+        evictActorPrompts(state.guildId(), state.actorId(), true);
+        if (countForGuild(state.guildId()) >= MAX_PENDING_PER_GUILD || pending.size() >= MAX_PENDING_INTERACTIONS) {
             event.reply("Too many check-in prompts are active right now. Try again shortly.").setEphemeral(true).queue();
             return true;
         }
@@ -294,6 +314,38 @@ public class TwitchCheckInInteractionHandler {
         pending.entrySet().removeIf(entry -> !entry.getValue().expiresAt().isAfter(now));
     }
 
+    private void evictActorPrompts(String guildId, String actorId, boolean modalOnly) {
+        pending.entrySet().removeIf(entry -> {
+            PendingInteraction value = entry.getValue();
+            boolean isModal = value.selected() != null;
+            return value.guildId().equals(guildId)
+                    && value.actorId().equals(actorId)
+                    && isModal == modalOnly;
+        });
+    }
+
+    private int countForGuild(String guildId) {
+        int count = 0;
+        for (PendingInteraction value : pending.values()) {
+            if (value.guildId().equals(guildId)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    static String renderOutcomeFailure(GuildOperationOutcome<SettingsView> outcome) {
+        return switch (outcome) {
+            case GuildOperationOutcome.ValidationFailed(_, var msg) -> msg;
+            case GuildOperationOutcome.Forbidden(_, _, var msg) -> msg;
+            case GuildOperationOutcome.Conflict(_, _, var msg) -> msg;
+            case GuildOperationOutcome.Unauthenticated _ ->
+                    "Only the guild owner or a Discord administrator can manage Twitch check-in rewards.";
+            case GuildOperationOutcome.Unavailable(_, _, var msg) -> msg;
+            case GuildOperationOutcome.Success _ -> throw new IllegalStateException("Unexpected success outcome");
+        };
+    }
+
     private static boolean isAuthorizedMember(Guild guild, String discordId, @Nullable Member member) {
         if (Long.toUnsignedString(guild.getOwnerIdLong()).equals(discordId)) {
             return true;
@@ -320,50 +372,31 @@ public class TwitchCheckInInteractionHandler {
 
     private static String renderAdd(GuildOperationOutcome<SettingsView> outcome,
                                     String rewardTitle, int requiredCount, int durationDays) {
-        return switch (outcome) {
-            case GuildOperationOutcome.Success(var view) -> {
-                String base = "Configured check-in reward **%s** (threshold: %d %s, VIP duration: %d %s)."
-                        .formatted(rewardTitle, requiredCount, requiredCount == 1 ? "redemption" : "redemptions",
-                                durationDays, durationDays == 1 ? "day" : "days");
-                yield view.chatDetail() != null ? base + "\nNote: " + view.chatDetail() : base;
-            }
-            case GuildOperationOutcome.ValidationFailed(_, var msg) -> msg;
-            case GuildOperationOutcome.Forbidden(_, _, var msg) -> msg;
-            case GuildOperationOutcome.Conflict(_, _, var msg) -> msg;
-            case GuildOperationOutcome.Unauthenticated _ ->
-                    "Only the guild owner or a Discord administrator can manage Twitch check-in rewards.";
-            case GuildOperationOutcome.Unavailable(_, _, var msg) -> msg;
-        };
+        if (outcome instanceof GuildOperationOutcome.Success(var view)) {
+            String base = "Configured check-in reward **%s** (threshold: %d %s, VIP duration: %d %s)."
+                    .formatted(rewardTitle, requiredCount, requiredCount == 1 ? "redemption" : "redemptions",
+                            durationDays, durationDays == 1 ? "day" : "days");
+            return view.chatDetail() != null ? base + "\nNote: " + view.chatDetail() : base;
+        }
+        return renderOutcomeFailure(outcome);
     }
 
     private static String renderEdit(GuildOperationOutcome<SettingsView> outcome,
                                      String rewardTitle, int requiredCount, int durationDays) {
-        return switch (outcome) {
-            case GuildOperationOutcome.Success _ ->
-                    "Updated check-in reward **%s** (threshold: %d %s, VIP duration: %d %s)."
-                            .formatted(rewardTitle, requiredCount, requiredCount == 1 ? "redemption" : "redemptions",
-                                    durationDays, durationDays == 1 ? "day" : "days");
-            case GuildOperationOutcome.ValidationFailed(_, var msg) -> msg;
-            case GuildOperationOutcome.Forbidden(_, _, var msg) -> msg;
-            case GuildOperationOutcome.Conflict(_, _, var msg) -> msg;
-            case GuildOperationOutcome.Unauthenticated _ ->
-                    "Only the guild owner or a Discord administrator can manage Twitch check-in rewards.";
-            case GuildOperationOutcome.Unavailable(_, _, var msg) -> msg;
-        };
+        if (outcome instanceof GuildOperationOutcome.Success) {
+            return "Updated check-in reward **%s** (threshold: %d %s, VIP duration: %d %s)."
+                    .formatted(rewardTitle, requiredCount, requiredCount == 1 ? "redemption" : "redemptions",
+                            durationDays, durationDays == 1 ? "day" : "days");
+        }
+        return renderOutcomeFailure(outcome);
     }
 
     private static String renderRemove(GuildOperationOutcome<SettingsView> outcome, String rewardTitle) {
-        return switch (outcome) {
-            case GuildOperationOutcome.Success _ ->
-                    "Removed check-in reward **%s**. Future redemptions will not be counted; historical totals are retained."
-                            .formatted(rewardTitle);
-            case GuildOperationOutcome.ValidationFailed(_, var msg) -> msg;
-            case GuildOperationOutcome.Forbidden(_, _, var msg) -> msg;
-            case GuildOperationOutcome.Conflict(_, _, var msg) -> msg;
-            case GuildOperationOutcome.Unauthenticated _ ->
-                    "Only the guild owner or a Discord administrator can manage Twitch check-in rewards.";
-            case GuildOperationOutcome.Unavailable(_, _, var msg) -> msg;
-        };
+        if (outcome instanceof GuildOperationOutcome.Success) {
+            return "Removed check-in reward **%s**. Future redemptions will not be counted; historical totals are retained."
+                    .formatted(rewardTitle);
+        }
+        return renderOutcomeFailure(outcome);
     }
 
     private static String truncate(String text, int maxLength) {

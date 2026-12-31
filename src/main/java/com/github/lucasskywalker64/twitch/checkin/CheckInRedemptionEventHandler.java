@@ -1,5 +1,8 @@
 package com.github.lucasskywalker64.twitch.checkin;
 
+import com.github.lucasskywalker64.installation.InstallationConfigurationService;
+import com.github.lucasskywalker64.twitch.TwitchCapability;
+import com.github.lucasskywalker64.twitch.TwitchGrants;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRedemptionHook.CheckInRedemptionContext;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRedemptionHook.PostAction;
 import com.github.lucasskywalker64.twitch.checkin.TwitchRedemptionRepository.RedemptionEvent;
@@ -16,6 +19,7 @@ import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.OptionalInt;
 import java.util.UUID;
 
@@ -26,6 +30,7 @@ public class CheckInRedemptionEventHandler implements EventSubNotificationHandle
     private final TwitchRedemptionRepository redemptions;
     private final TwitchChatOutboxRepository outbox;
     private final TwitchChatOutboxWorker outboxWorker;
+    private final InstallationConfigurationService installation;
     private final List<CheckInRedemptionHook> hooks;
     private final Clock clock;
 
@@ -33,12 +38,14 @@ public class CheckInRedemptionEventHandler implements EventSubNotificationHandle
                                          TwitchRedemptionRepository redemptions,
                                          TwitchChatOutboxRepository outbox,
                                          TwitchChatOutboxWorker outboxWorker,
+                                         InstallationConfigurationService installation,
                                          List<CheckInRedemptionHook> hooks,
                                          Clock clock) {
         this.rewards = rewards;
         this.redemptions = redemptions;
         this.outbox = outbox;
         this.outboxWorker = outboxWorker;
+        this.installation = installation;
         this.hooks = List.copyOf(hooks);
         this.clock = clock;
     }
@@ -72,11 +79,37 @@ public class CheckInRedemptionEventHandler implements EventSubNotificationHandle
             return;
         }
 
+        var settings = installation.twitchEventSubSettings();
+        if (!settings.enabled() || settings.clientId() == null || settings.clientId().isBlank()) {
+            return;
+        }
+
         var activeBindingOpt = rewards.lockActiveStreamerByBroadcaster(broadcasterUserId);
         if (activeBindingOpt.isEmpty()) {
             return;
         }
         var activeBinding = activeBindingOpt.get();
+        if (activeBinding.grantStatus() != TwitchGrants.Status.ACTIVE
+                || !Objects.equals(activeBinding.grantClientId(), settings.clientId())
+                || !TwitchCapability.CHANNEL_POINT_REDEMPTIONS.isSatisfiedBy(activeBinding.scopes())) {
+            return;
+        }
+
+        var subOpt = rewards.findRedemptionSubscription(broadcasterUserId);
+        if (subOpt.isEmpty() || !subOpt.get().desired()) {
+            return;
+        }
+        var sub = subOpt.get();
+        if (sub.remoteSubscriptionId() != null
+                && (!sub.remoteSubscriptionId().equals(notification.subscriptionId())
+                        || !Objects.equals(sub.twitchClientId(), settings.clientId()))) {
+            return;
+        }
+
+        Instant redeemedAt = parseInstantOr(text(event, "redeemed_at"), notification.messageTimestamp());
+        if (redeemedAt.isBefore(activeBinding.activatedAt())) {
+            return;
+        }
 
         var configuredOpt = rewards.findByBroadcasterAndReward(broadcasterUserId, rewardId);
         if (configuredOpt.isEmpty()) {
@@ -90,7 +123,6 @@ public class CheckInRedemptionEventHandler implements EventSubNotificationHandle
             rewards.updateTitleIfChanged(broadcasterUserId, rewardId, eventRewardTitle, now);
         }
 
-        Instant redeemedAt = parseInstantOr(text(event, "redeemed_at"), notification.messageTimestamp());
         String normalizedUserLogin = userLogin == null ? null : userLogin.toLowerCase(Locale.ROOT);
 
         OptionalInt counted = redemptions.recordAndIncrement(new RedemptionEvent(

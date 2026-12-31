@@ -49,16 +49,9 @@ public class TwitchCheckInRemove implements SubcommandModule {
 
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture
                 .supplyAsync(() -> handler.list(query, directory), executor)
-                .thenCompose(outcome -> switch (outcome) {
-                    case GuildOperationOutcome.Success(var view) -> replyWithPicker(hook, context, view);
-                    case GuildOperationOutcome.ValidationFailed(_, var msg) -> hook.editOriginal(msg).submit();
-                    case GuildOperationOutcome.Forbidden(_, _, var msg) -> hook.editOriginal(msg).submit();
-                    case GuildOperationOutcome.Conflict(_, _, var msg) -> hook.editOriginal(msg).submit();
-                    case GuildOperationOutcome.Unauthenticated _ ->
-                            hook.editOriginal("Only the guild owner or a Discord administrator can manage Twitch check-in rewards.")
-                                    .submit();
-                    case GuildOperationOutcome.Unavailable(_, _, var msg) -> hook.editOriginal(msg).submit();
-                }));
+                .thenCompose(outcome -> outcome instanceof GuildOperationOutcome.Success(var view)
+                        ? replyWithPicker(hook, context, view)
+                        : hook.editOriginal(TwitchCheckInInteractionHandler.renderOutcomeFailure(outcome)).submit()));
     }
 
     private CompletionStage<Message> replyWithPicker(net.dv8tion.jda.api.interactions.InteractionHook hook,
@@ -88,14 +81,14 @@ public class TwitchCheckInRemove implements SubcommandModule {
                         r.durationDays(),
                         r.version()))
                 .toList();
-        var row = interactions.createSelectPrompt(
+        var rows = interactions.createSelectPrompt(
                 Action.REMOVE, context.guildId(), context.actorId(), view.enrollment(),
                 view.streamer().bindingId(), choices, "Choose a check-in reward to remove");
-        if (row == null) {
+        if (rows.isEmpty()) {
             return hook.editOriginal("Too many check-in prompts are active right now. Try again shortly.").submit();
         }
         return hook.editOriginal("Select a configured check-in reward to remove (historical totals are retained):")
-                .setComponents(row)
+                .setComponents(rows)
                 .submit();
     }
 }

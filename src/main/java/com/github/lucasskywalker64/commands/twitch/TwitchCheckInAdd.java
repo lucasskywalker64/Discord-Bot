@@ -50,16 +50,9 @@ public class TwitchCheckInAdd implements SubcommandModule {
 
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture
                 .supplyAsync(() -> handler.list(query, directory), executor)
-                .thenCompose(outcome -> switch (outcome) {
-                    case GuildOperationOutcome.Success(var view) -> replyWithPicker(hook, context, view);
-                    case GuildOperationOutcome.ValidationFailed(_, var msg) -> hook.editOriginal(msg).submit();
-                    case GuildOperationOutcome.Forbidden(_, _, var msg) -> hook.editOriginal(msg).submit();
-                    case GuildOperationOutcome.Conflict(_, _, var msg) -> hook.editOriginal(msg).submit();
-                    case GuildOperationOutcome.Unauthenticated _ ->
-                            hook.editOriginal("Only the guild owner or a Discord administrator can manage Twitch check-in rewards.")
-                                    .submit();
-                    case GuildOperationOutcome.Unavailable(_, _, var msg) -> hook.editOriginal(msg).submit();
-                }));
+                .thenCompose(outcome -> outcome instanceof GuildOperationOutcome.Success(var view)
+                        ? replyWithPicker(hook, context, view)
+                        : hook.editOriginal(TwitchCheckInInteractionHandler.renderOutcomeFailure(outcome)).submit()));
     }
 
     private CompletionStage<Message> replyWithPicker(net.dv8tion.jda.api.interactions.InteractionHook hook,
@@ -95,14 +88,14 @@ public class TwitchCheckInAdd implements SubcommandModule {
                     : "All Twitch Channel Points custom rewards for **" + view.streamer().login() + "** are already configured.";
             return hook.editOriginal(message).submit();
         }
-        var row = interactions.createSelectPrompt(
+        var rows = interactions.createSelectPrompt(
                 Action.ADD, context.guildId(), context.actorId(), view.enrollment(),
                 view.streamer().bindingId(), choices, "Choose a Channel Points reward");
-        if (row == null) {
+        if (rows.isEmpty()) {
             return hook.editOriginal("Too many check-in prompts are active right now. Try again shortly.").submit();
         }
         return hook.editOriginal("Select a Twitch Channel Points reward for **" + view.streamer().login() + "**:")
-                .setComponents(row)
+                .setComponents(rows)
                 .submit();
     }
 }

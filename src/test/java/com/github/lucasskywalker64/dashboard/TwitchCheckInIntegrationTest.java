@@ -73,7 +73,10 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -711,6 +714,77 @@ class TwitchCheckInIntegrationTest {
         }
     }
 
+    @Test
+    void concurrentRedemptionsAndReauthorizationDoNotDeadlockAndClientChangeStopsOldCallbacks() throws Exception {
+        providers.registerTwitchCode("code-s5001", "access-5001", "refresh-5001", 14400,
+                TWITCH_CLIENT_ID, "5001", "streamer_a", COMBINED_SCOPES);
+        providers.registerTwitchCode("code-s5001-reauth", "access-5001-v2", "refresh-5001-v2", 14400,
+                TWITCH_CLIENT_ID, "5001", "streamer_a", COMBINED_SCOPES);
+        providers.twitchCustomRewardsByBroadcasterId.put("5001", """
+                {"id":"rew-conc","title":"Check In","cost":100,"is_enabled":true,"is_paused":false}
+                """);
+
+        try (var app = startApp()) {
+            var admin = configureInstallation(app);
+            var ownerA = signIn(app, OWNER_A);
+            String enrollmentA = enrollGuild(app, ownerA, GUILD_A);
+            UUID bindingA = linkAndConfirm(app, ownerA, "link", "code-s5001");
+            assignChatAndConfirm(app, ownerA, "chat/streamer", "code-s5001");
+
+            String pathA = "/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/check-in";
+            assertEquals(200, ownerA.postJson(app.publicUri(pathA), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", bindingA.toString(),
+                    "rewardId", "rew-conc", "requiredCount", 5, "durationDays", 7)).statusCode());
+
+            String webhookSecret = app.context.getBean(InstallationConfigurationService.class)
+                    .twitchEventSubSettings().webhookSecret();
+            var redemptions = app.context.getBean(TwitchRedemptionRepository.class);
+
+            // Hammer signed webhook deliveries concurrently with streamer reauthorizations; zero 500s / deadlocks.
+            try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                Callable<Void> webhooks = () -> {
+                    for (int i = 1; i <= 10; i++) {
+                        sendRedemptionWebhook(app, webhookSecret, "msg-c-" + i, "red-c-" + i, "5001",
+                                "rew-conc", "Check In", "u1", "alice", "Alice");
+                    }
+                    return null;
+                };
+                Callable<Void> reauths = () -> {
+                    for (int i = 0; i < 6; i++) {
+                        String authUrl = startTwitchFlow(app, ownerA, "reauthorize");
+                        var cb = ownerA.get(app.publicUri(twitchCallback(authUrl, "code-s5001-reauth")));
+                        assertEquals(303, cb.statusCode(), () -> "Unexpected status " + cb.statusCode() + " " + cb.body());
+                        assertTrue(location(cb).contains("twitch=reauthorized"), () -> "Unexpected redirect: " + location(cb));
+                    }
+                    return null;
+                };
+                Future<Void> f1 = pool.submit(webhooks);
+                Future<Void> f2 = pool.submit(reauths);
+                f1.get();
+                f2.get();
+            }
+            assertEquals(10, redemptions.findCount("5001", "rew-conc", "u1"));
+
+            // Replacing the installation's Twitch client ID stops old-client redemption callbacks even with same webhook secret.
+            assertEquals(200, admin.postJson(app.adminUri("/admin/api/setup/providers"), Map.of(
+                    "discord", Map.of(
+                            "botEnabled", true,
+                            "botToken", Map.of("action", "KEEP"),
+                            "oauthEnabled", true,
+                            "clientId", "test-client",
+                            "clientSecret", Map.of("action", "KEEP")),
+                    "twitch", Map.of(
+                            "enabled", true,
+                            "clientId", "twitch-client-new",
+                            "clientSecret", Map.of("action", "REPLACE", "value", "twitch-secret-new")))).statusCode());
+            providers.clearTwitchChatRequests();
+            sendRedemptionWebhook(app, webhookSecret, "msg-after-client-change", "red-after-client-change", "5001",
+                    "rew-conc", "Check In", "u1", "alice", "Alice");
+            assertEquals(10, redemptions.findCount("5001", "rew-conc", "u1"));
+            assertEquals(0, providers.twitchChatRequests().size());
+        }
+    }
+
     // --- Discord interaction helpers ---
 
     private static String dispatchSlashReply(DiscordListener listener, String guildId, String ownerId,
@@ -740,13 +814,14 @@ class TwitchCheckInIntegrationTest {
         WebhookMessageEditAction<net.dv8tion.jda.api.entities.Message> editAction = mock(WebhookMessageEditAction.class);
         when(event.deferReply(true)).thenReturn(deferAction);
         when(deferAction.submit()).thenReturn(CompletableFuture.completedFuture(hook));
-        when(hook.editOriginalEmbeds(any(MessageEmbed.class))).thenReturn(editAction);
+        when(hook.editOriginalEmbeds(anyCollection())).thenReturn(editAction);
         when(editAction.submit()).thenReturn(CompletableFuture.completedFuture(null));
 
         listener.onSlashCommandInteraction(event);
-        var captor = ArgumentCaptor.forClass(MessageEmbed.class);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Collection<MessageEmbed>> captor = ArgumentCaptor.forClass(Collection.class);
         verify(hook, timeout(5000)).editOriginalEmbeds(captor.capture());
-        return captor.getValue();
+        return captor.getValue().iterator().next();
     }
 
     private static ActionRow dispatchSlashComponents(DiscordListener listener, String guildId, String ownerId,
@@ -762,9 +837,11 @@ class TwitchCheckInIntegrationTest {
         when(editAction.submit()).thenReturn(CompletableFuture.completedFuture(null));
 
         listener.onSlashCommandInteraction(event);
-        var captor = ArgumentCaptor.forClass(net.dv8tion.jda.api.components.MessageTopLevelComponent.class);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Collection<net.dv8tion.jda.api.components.MessageTopLevelComponent>> captor =
+                ArgumentCaptor.forClass(Collection.class);
         verify(editAction, timeout(5000)).setComponents(captor.capture());
-        return (ActionRow) captor.getValue();
+        return (ActionRow) captor.getValue().iterator().next();
     }
 
     private static String dispatchSelectReply(DiscordListener listener, String guildId, String ownerId,
@@ -1134,7 +1211,7 @@ class TwitchCheckInIntegrationTest {
         assertEquals(200, cb.statusCode(), cb::body);
         var status = admin.get(app.adminUri("/admin/api/twitch/shared-chat"));
         String confirmation = JSON.readTree(status.body()).path("flow").path("confirmation").asString();
-        assertNotNull(confirmation);
+        assertFalse(confirmation.isBlank());
         assertEquals(200, admin.postJson(app.adminUri("/admin/api/twitch/shared-chat/confirm"),
                 Map.of("confirmation", confirmation)).statusCode());
     }

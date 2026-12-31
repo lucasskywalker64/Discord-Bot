@@ -211,11 +211,16 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
   const [reloadTick, setReloadTick] = useState(0);
   const initialOutcomeRef = useRef(initialOutcome);
   const clearOutcomeRef = useRef(onClearOutcome);
+  const onStateChangeRef = useRef(onStateChange);
   const confirmationEpochRef = useRef(0);
 
   useEffect(() => {
     clearOutcomeRef.current = onClearOutcome;
   }, [onClearOutcome]);
+
+  useEffect(() => {
+    onStateChangeRef.current = onStateChange;
+  }, [onStateChange]);
 
   const inTransition = Boolean(
     overview && (overview.current?.state === "DEACTIVATING" || overview.pending !== null)
@@ -299,6 +304,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
           if (!active) return;
           setOverview(next);
           if (!(next.current?.state === "DEACTIVATING" || next.pending !== null)) {
+            onStateChangeRef.current?.();
             return;
           }
         }

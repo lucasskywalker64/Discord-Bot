@@ -17,6 +17,9 @@ import java.util.UUID;
 @Repository
 public class CheckInRewardRepository {
 
+    private static final int MAX_REWARDS_PER_BROADCASTER = 100;
+    private static final int SUB_SYNC_BATCH_LIMIT = 500;
+
     private final JdbcTemplate db;
 
     public CheckInRewardRepository(JdbcTemplate db) {
@@ -29,13 +32,14 @@ public class CheckInRewardRepository {
                 FROM twitch_checkin_reward
                 WHERE broadcaster_user_id = ?
                 ORDER BY LOWER(reward_title) ASC, reward_id ASC
+                LIMIT ?
                 """, (rs, _) -> new CheckInRewardRecord(
                 rs.getString(1),
                 rs.getString(2),
                 rs.getString(3),
                 rs.getInt(4),
                 rs.getInt(5),
-                rs.getInt(6)), broadcasterUserId);
+                rs.getInt(6)), broadcasterUserId, MAX_REWARDS_PER_BROADCASTER);
     }
 
     public Optional<CheckInRewardRecord> findByBroadcasterAndReward(String broadcasterUserId, String rewardId) {
@@ -173,16 +177,49 @@ public class CheckInRewardRepository {
                 """, Boolean.class, accountId));
     }
 
+    /**
+     * Locks {@code dashboard_account} (FOR KEY SHARE) before {@code streamer_link} (FOR SHARE)
+     * to match {@code StreamerLinks}/{@code StreamerProgress} lock order and prevent deadlocks
+     * when inserting into {@code twitch_chat_outbox} (which references {@code dashboard_account}).
+     */
     public Optional<ActiveBroadcasterBinding> lockActiveStreamerByBroadcaster(String broadcasterUserId) {
-        return db.query("""
-                SELECT binding_id, account_id, grant_id
+        UUID accountId = db.query("""
+                SELECT account_id
                 FROM streamer_link
                 WHERE twitch_user_id = ? AND state = 'ACTIVE'
-                FOR SHARE
+                """, (rs, _) -> rs.getObject(1, UUID.class), broadcasterUserId).stream().findFirst().orElse(null);
+        if (accountId == null) {
+            return Optional.empty();
+        }
+        db.query("SELECT id FROM dashboard_account WHERE id = ? FOR KEY SHARE",
+                (rs, _) -> rs.getObject(1, UUID.class), accountId);
+        return db.query("""
+                SELECT l.binding_id, l.account_id, l.grant_id, l.updated_at,
+                       g.twitch_client_id, g.scopes, g.status
+                FROM streamer_link l
+                JOIN twitch_grant g ON g.id = l.grant_id
+                WHERE l.twitch_user_id = ? AND l.account_id = ? AND l.state = 'ACTIVE'
+                FOR SHARE OF l
                 """, (rs, _) -> new ActiveBroadcasterBinding(
                 rs.getObject(1, UUID.class),
                 rs.getObject(2, UUID.class),
-                rs.getObject(3, UUID.class)), broadcasterUserId).stream().findFirst();
+                rs.getObject(3, UUID.class),
+                rs.getTimestamp(4).toInstant(),
+                rs.getString(5),
+                TwitchCapability.parseScopes(rs.getString(6)),
+                TwitchGrants.Status.valueOf(rs.getString(7))), broadcasterUserId, accountId).stream().findFirst();
+    }
+
+    public Optional<RedemptionSubscriptionRow> findRedemptionSubscription(String broadcasterUserId) {
+        return db.query("""
+                SELECT desired, remote_subscription_id, twitch_client_id
+                FROM twitch_eventsub_subscription
+                WHERE subscription_type = ? AND broadcaster_user_id = ?
+                LIMIT 1
+                """, (rs, _) -> new RedemptionSubscriptionRow(
+                rs.getBoolean(1),
+                rs.getString(2),
+                rs.getString(3)), CheckInConstants.EVENT_REDEMPTION_ADD, broadcasterUserId).stream().findFirst();
     }
 
     public Optional<UUID> findChatAssignmentId(UUID accountId, UUID streamerBindingId) {
@@ -216,11 +253,13 @@ public class CheckInRewardRepository {
                 FROM streamer_link l
                 JOIN twitch_grant g ON g.id = l.grant_id
                 WHERE l.state = 'ACTIVE'
+                ORDER BY l.twitch_user_id ASC
+                LIMIT ?
                 """, (rs, _) -> new GrantHealthRow(
                 rs.getString(1),
                 rs.getString(2),
                 TwitchCapability.parseScopes(rs.getString(3)),
-                TwitchGrants.Status.valueOf(rs.getString(4))));
+                TwitchGrants.Status.valueOf(rs.getString(4))), SUB_SYNC_BATCH_LIMIT);
     }
 
     public Optional<GrantHealthRow> findGrantHealth(UUID grantId) {
@@ -240,7 +279,9 @@ public class CheckInRewardRepository {
                 SELECT broadcaster_user_id
                 FROM twitch_eventsub_subscription
                 WHERE subscription_type = ? AND desired = TRUE
-                """, (rs, _) -> rs.getString(1), CheckInConstants.EVENT_REDEMPTION_ADD);
+                ORDER BY broadcaster_user_id ASC
+                LIMIT ?
+                """, (rs, _) -> rs.getString(1), CheckInConstants.EVENT_REDEMPTION_ADD, SUB_SYNC_BATCH_LIMIT);
     }
 
     private static String truncateTitle(String title) {
@@ -272,7 +313,21 @@ public class CheckInRewardRepository {
             @Nullable String grantStatusReason
     ) {}
 
-    public record ActiveBroadcasterBinding(UUID bindingId, UUID accountId, UUID grantId) {}
+    public record ActiveBroadcasterBinding(
+            UUID bindingId,
+            UUID accountId,
+            UUID grantId,
+            Instant activatedAt,
+            String grantClientId,
+            Set<String> scopes,
+            TwitchGrants.Status grantStatus
+    ) {}
+
+    public record RedemptionSubscriptionRow(
+            boolean desired,
+            @Nullable String remoteSubscriptionId,
+            @Nullable String twitchClientId
+    ) {}
 
     public record ChatStateRow(
             UUID assignmentId,

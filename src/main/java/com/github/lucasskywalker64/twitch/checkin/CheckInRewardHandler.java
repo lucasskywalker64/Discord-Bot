@@ -97,15 +97,9 @@ public class CheckInRewardHandler {
         Objects.requireNonNull(query, "query");
         Objects.requireNonNull(directory, "directory");
 
-        Precheck precheck = precheck(query.actor(), query.guildId(), null);
-        if (precheck instanceof Precheck.Rejected(var outcome)) {
-            return outcome;
-        }
-        String expectedAppId = ((Precheck.Valid) precheck).expectedApplicationId();
-
-        Inspection inspected = inspectAndAuthorize(query.actor(), query.guildId(), expectedAppId, directory);
-        if (inspected instanceof Inspection.Rejected(var outcome)) {
-            return outcome;
+        GuildOperationOutcome<SettingsView> authFailure = authorizeBeforeTx(query.actor(), query.guildId(), null, directory);
+        if (authFailure != null) {
+            return authFailure;
         }
 
         SnapshotOutcome loaded = runBounded(readTx, () -> {
@@ -140,15 +134,10 @@ public class CheckInRewardHandler {
             return invalidDurationDays();
         }
 
-        Precheck precheck = precheck(command.actor(), command.guildId(), command.expectedEnrollment());
-        if (precheck instanceof Precheck.Rejected(var outcome)) {
-            return outcome;
-        }
-        String expectedAppId = ((Precheck.Valid) precheck).expectedApplicationId();
-
-        Inspection inspected = inspectAndAuthorize(command.actor(), command.guildId(), expectedAppId, directory);
-        if (inspected instanceof Inspection.Rejected(var outcome)) {
-            return outcome;
+        GuildOperationOutcome<SettingsView> authFailure = authorizeBeforeTx(
+                command.actor(), command.guildId(), command.expectedEnrollment(), directory);
+        if (authFailure != null) {
+            return authFailure;
         }
 
         SnapshotOutcome preRead = runBounded(readTx, () -> {
@@ -262,15 +251,10 @@ public class CheckInRewardHandler {
             return invalidDurationDays();
         }
 
-        Precheck precheck = precheck(command.actor(), command.guildId(), command.expectedEnrollment());
-        if (precheck instanceof Precheck.Rejected(var outcome)) {
-            return outcome;
-        }
-        String expectedAppId = ((Precheck.Valid) precheck).expectedApplicationId();
-
-        Inspection inspected = inspectAndAuthorize(command.actor(), command.guildId(), expectedAppId, directory);
-        if (inspected instanceof Inspection.Rejected(var outcome)) {
-            return outcome;
+        GuildOperationOutcome<SettingsView> authFailure = authorizeBeforeTx(
+                command.actor(), command.guildId(), command.expectedEnrollment(), directory);
+        if (authFailure != null) {
+            return authFailure;
         }
 
         SnapshotOutcome written = runBounded(writeTx, () -> {
@@ -333,15 +317,10 @@ public class CheckInRewardHandler {
             return invalidRewardId();
         }
 
-        Precheck precheck = precheck(command.actor(), command.guildId(), command.expectedEnrollment());
-        if (precheck instanceof Precheck.Rejected(var outcome)) {
-            return outcome;
-        }
-        String expectedAppId = ((Precheck.Valid) precheck).expectedApplicationId();
-
-        Inspection inspected = inspectAndAuthorize(command.actor(), command.guildId(), expectedAppId, directory);
-        if (inspected instanceof Inspection.Rejected(var outcome)) {
-            return outcome;
+        GuildOperationOutcome<SettingsView> authFailure = authorizeBeforeTx(
+                command.actor(), command.guildId(), command.expectedEnrollment(), directory);
+        if (authFailure != null) {
+            return authFailure;
         }
 
         SnapshotOutcome written = runBounded(writeTx, () -> {
@@ -646,6 +625,19 @@ public class CheckInRewardHandler {
             return new SyncSummary(SubscriptionSyncStatus.ACTIVE, null);
         }
         return new SyncSummary(SubscriptionSyncStatus.PENDING, match.lastError());
+    }
+
+    private @Nullable GuildOperationOutcome<SettingsView> authorizeBeforeTx(GuildActor actor,
+                                                                            String guildId,
+                                                                            @Nullable UUID expectedEnrollment,
+                                                                            CheckInGuildDirectory directory) {
+        Precheck precheck = precheck(actor, guildId, expectedEnrollment);
+        if (precheck instanceof Precheck.Rejected(var outcome)) {
+            return outcome;
+        }
+        String expectedAppId = ((Precheck.Valid) precheck).expectedApplicationId();
+        Inspection inspected = inspectAndAuthorize(actor, guildId, expectedAppId, directory);
+        return inspected instanceof Inspection.Rejected(var outcome) ? outcome : null;
     }
 
     private Precheck precheck(GuildActor actor, String guildId, @Nullable UUID expectedEnrollment) {
