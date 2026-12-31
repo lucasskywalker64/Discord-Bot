@@ -1,0 +1,397 @@
+package com.github.lucasskywalker64.commands.twitch;
+
+import com.github.lucasskywalker64.guild.GuildActor;
+import com.github.lucasskywalker64.guild.GuildOperationOutcome;
+import com.github.lucasskywalker64.twitch.checkin.CheckInConstants;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardHandler;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.AddCommand;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.EditCommand;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.RemoveCommand;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.SettingsView;
+import net.dv8tion.jda.api.Permission;
+import net.dv8tion.jda.api.components.actionrow.ActionRow;
+import net.dv8tion.jda.api.components.label.Label;
+import net.dv8tion.jda.api.components.selections.SelectOption;
+import net.dv8tion.jda.api.components.selections.StringSelectMenu;
+import net.dv8tion.jda.api.components.textinput.TextInput;
+import net.dv8tion.jda.api.components.textinput.TextInputStyle;
+import net.dv8tion.jda.api.entities.Guild;
+import net.dv8tion.jda.api.entities.Member;
+import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
+import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
+import net.dv8tion.jda.api.modals.Modal;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+
+public class TwitchCheckInInteractionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(TwitchCheckInInteractionHandler.class);
+    private static final int MAX_PENDING_INTERACTIONS = 1024;
+    private static final int MAX_SELECT_OPTIONS = 25;
+    private static final int MAX_SELECT_LABEL = 100;
+    private static final int MAX_SELECT_DESCRIPTION = 100;
+
+    private final CheckInRewardHandler handler;
+    private final Executor executor;
+    private final Clock clock;
+    private final SecureRandom random = new SecureRandom();
+    private final ConcurrentHashMap<String, PendingInteraction> pending = new ConcurrentHashMap<>();
+
+    public TwitchCheckInInteractionHandler(CheckInRewardHandler handler, Executor executor, Clock clock) {
+        this.handler = Objects.requireNonNull(handler, "handler");
+        this.executor = Objects.requireNonNull(executor, "executor");
+        this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    public @Nullable ActionRow createSelectPrompt(Action action,
+                                                  String guildId,
+                                                  String actorId,
+                                                  UUID enrollment,
+                                                  UUID streamerBindingId,
+                                                  List<RewardChoice> choices,
+                                                  String placeholder) {
+        if (choices.isEmpty()) {
+            return null;
+        }
+        Instant now = clock.instant();
+        pruneExpired(now);
+        if (pending.size() >= MAX_PENDING_INTERACTIONS) {
+            return null;
+        }
+        List<RewardChoice> bounded = choices.size() <= MAX_SELECT_OPTIONS
+                ? choices
+                : choices.subList(0, MAX_SELECT_OPTIONS);
+        Map<String, RewardChoice> byId = new LinkedHashMap<>();
+        for (RewardChoice choice : bounded) {
+            byId.put(choice.rewardId(), choice);
+        }
+        String token = nextToken(now, action, guildId, actorId, enrollment, streamerBindingId, Map.copyOf(byId), null);
+        var menu = StringSelectMenu.create(CheckInConstants.SELECT_CUSTOM_ID_PREFIX + token)
+                .setPlaceholder(placeholder)
+                .setRequiredRange(1, 1);
+        for (RewardChoice choice : bounded) {
+            var option = SelectOption.of(truncate(choice.title(), MAX_SELECT_LABEL), choice.rewardId());
+            if (choice.description() != null && !choice.description().isBlank()) {
+                option = option.withDescription(truncate(choice.description(), MAX_SELECT_DESCRIPTION));
+            }
+            menu.addOptions(option);
+        }
+        return ActionRow.of(menu.build());
+    }
+
+    public boolean handleStringSelect(StringSelectInteractionEvent event, UUID currentEnrollment) {
+        String componentId = event.getComponentId();
+        if (!componentId.startsWith(CheckInConstants.SELECT_CUSTOM_ID_PREFIX)) {
+            return false;
+        }
+        String token = componentId.substring(CheckInConstants.SELECT_CUSTOM_ID_PREFIX.length());
+        PendingInteraction state = pending.get(token);
+        Instant now = clock.instant();
+        if (state == null || state.selected() != null || !state.expiresAt().isAfter(now)) {
+            if (state != null && !state.expiresAt().isAfter(now)) {
+                pending.remove(token, state);
+            }
+            event.reply("This check-in reward prompt has expired. Run the command again.").setEphemeral(true).queue();
+            return true;
+        }
+        Guild guild = event.getGuild();
+        if (guild == null || !state.guildId().equals(guild.getId())) {
+            event.reply("This check-in reward prompt belongs to another guild.").setEphemeral(true).queue();
+            return true;
+        }
+        if (!state.actorId().equals(event.getUser().getId())) {
+            event.reply("Only the user who started this check-in reward command can use this menu.")
+                    .setEphemeral(true).queue();
+            return true;
+        }
+        if (!state.enrollment().equals(currentEnrollment)) {
+            pending.remove(token, state);
+            event.reply("Guild enrollment changed. Run the command again.").setEphemeral(true).queue();
+            return true;
+        }
+        if (!isAuthorizedMember(guild, event.getUser().getId(), event.getMember())) {
+            event.reply("Only the guild owner or a Discord administrator can manage Twitch check-in rewards.")
+                    .setEphemeral(true).queue();
+            return true;
+        }
+
+        List<String> values = event.getValues();
+        if (values.isEmpty()) {
+            event.reply("Select a check-in reward first.").setEphemeral(true).queue();
+            return true;
+        }
+        RewardChoice chosen = state.choices().get(values.getFirst());
+        if (chosen == null) {
+            event.reply("That reward selection is no longer valid. Run the command again.").setEphemeral(true).queue();
+            return true;
+        }
+
+        if (state.action() == Action.REMOVE) {
+            if (!pending.remove(token, state)) {
+                event.reply("This check-in reward removal was already submitted.").setEphemeral(true).queue();
+                return true;
+            }
+            var actor = new GuildActor.Discord(state.actorId(), currentEnrollment);
+            var directory = new JdaCheckInGuildDirectory(guild, event.getMember());
+            var command = new RemoveCommand(
+                    actor, guild.getId(), currentEnrollment, state.streamerBindingId(), chosen.rewardId());
+            event.deferReply(true).submit()
+                    .thenCompose(hook -> CompletableFuture
+                            .supplyAsync(() -> renderRemove(handler.remove(command, directory), chosen.title()), executor)
+                            .thenCompose(reply -> hook.editOriginal(reply).submit()))
+                    .exceptionally(failure -> {
+                        log.warn("Failed handling check-in remove select guildId={}", guild.getId(), failure);
+                        if (event.isAcknowledged()) {
+                            event.getHook().editOriginal("Command failed. Please try again.").queue();
+                        }
+                        return null;
+                    });
+            return true;
+        }
+
+        pruneExpired(now);
+        if (pending.size() >= MAX_PENDING_INTERACTIONS) {
+            event.reply("Too many check-in prompts are active right now. Try again shortly.").setEphemeral(true).queue();
+            return true;
+        }
+        String modalToken = nextToken(now, state.action(), state.guildId(), state.actorId(),
+                state.enrollment(), state.streamerBindingId(), Map.of(), chosen);
+        Modal modal = buildConfigModal(modalToken, state.action(), chosen);
+        event.replyModal(modal).queue(
+                _ -> {},
+                failure -> log.warn("Failed opening check-in config modal guildId={}", guild.getId(), failure));
+        return true;
+    }
+
+    public boolean handleModal(ModalInteractionEvent event, UUID currentEnrollment) {
+        String modalId = event.getModalId();
+        if (!modalId.startsWith(CheckInConstants.MODAL_CUSTOM_ID_PREFIX)) {
+            return false;
+        }
+        String token = modalId.substring(CheckInConstants.MODAL_CUSTOM_ID_PREFIX.length());
+        PendingInteraction state = pending.get(token);
+        Instant now = clock.instant();
+        if (state == null || state.selected() == null || !state.expiresAt().isAfter(now)) {
+            if (state != null && !state.expiresAt().isAfter(now)) {
+                pending.remove(token, state);
+            }
+            event.reply("This check-in reward form has expired. Run the command again.").setEphemeral(true).queue();
+            return true;
+        }
+        Guild guild = event.getGuild();
+        if (guild == null || !state.guildId().equals(guild.getId())) {
+            event.reply("This check-in reward form belongs to another guild.").setEphemeral(true).queue();
+            return true;
+        }
+        if (!state.actorId().equals(event.getUser().getId())) {
+            event.reply("Only the user who started this check-in reward command can submit this form.")
+                    .setEphemeral(true).queue();
+            return true;
+        }
+        if (!state.enrollment().equals(currentEnrollment)) {
+            pending.remove(token, state);
+            event.reply("Guild enrollment changed. Run the command again.").setEphemeral(true).queue();
+            return true;
+        }
+        if (!pending.remove(token, state)) {
+            event.reply("This check-in reward form was already submitted.").setEphemeral(true).queue();
+            return true;
+        }
+
+        var requiredMapping = event.getValue(CheckInConstants.MODAL_REQUIRED_COUNT_INPUT_ID);
+        var durationMapping = event.getValue(CheckInConstants.MODAL_DURATION_DAYS_INPUT_ID);
+        Integer requiredCount = parsePositiveInt(requiredMapping == null ? null : requiredMapping.getAsString());
+        Integer durationDays = parsePositiveInt(durationMapping == null ? null : durationMapping.getAsString());
+        if (requiredCount == null) {
+            event.reply("Required redemptions must be a positive whole number (at least 1).")
+                    .setEphemeral(true).queue();
+            return true;
+        }
+        if (durationDays == null) {
+            event.reply("VIP duration in days must be a positive whole number (at least 1).")
+                    .setEphemeral(true).queue();
+            return true;
+        }
+
+        RewardChoice selected = state.selected();
+        var actor = new GuildActor.Discord(state.actorId(), currentEnrollment);
+        var directory = new JdaCheckInGuildDirectory(guild, event.getMember());
+        event.deferReply(true).submit()
+                .thenCompose(hook -> CompletableFuture.supplyAsync(() -> {
+                    if (state.action() == Action.ADD) {
+                        var cmd = new AddCommand(actor, guild.getId(), currentEnrollment,
+                                state.streamerBindingId(), selected.rewardId(), requiredCount, durationDays);
+                        return renderAdd(handler.add(cmd, directory), selected.title(), requiredCount, durationDays);
+                    }
+                    var cmd = new EditCommand(actor, guild.getId(), currentEnrollment,
+                            state.streamerBindingId(), selected.rewardId(), selected.version(),
+                            requiredCount, durationDays);
+                    return renderEdit(handler.edit(cmd, directory), selected.title(), requiredCount, durationDays);
+                }, executor).thenCompose(reply -> hook.editOriginal(reply).submit()))
+                .exceptionally(failure -> {
+                    log.warn("Failed handling check-in modal guildId={}", guild.getId(), failure);
+                    if (event.isAcknowledged()) {
+                        event.getHook().editOriginal("Command failed. Please try again.").queue();
+                    }
+                    return null;
+                });
+        return true;
+    }
+
+    private Modal buildConfigModal(String modalToken, Action action, RewardChoice reward) {
+        var requiredBuilder = TextInput.create(CheckInConstants.MODAL_REQUIRED_COUNT_INPUT_ID, TextInputStyle.SHORT)
+                .setRequired(true)
+                .setMaxLength(9)
+                .setPlaceholder("e.g. 5");
+        var durationBuilder = TextInput.create(CheckInConstants.MODAL_DURATION_DAYS_INPUT_ID, TextInputStyle.SHORT)
+                .setRequired(true)
+                .setMaxLength(9)
+                .setPlaceholder("e.g. 7");
+        if (action == Action.EDIT && reward.currentRequiredCount() != null && reward.currentDurationDays() != null) {
+            requiredBuilder.setValue(Integer.toString(reward.currentRequiredCount()));
+            durationBuilder.setValue(Integer.toString(reward.currentDurationDays()));
+        }
+        String modalTitle = truncate((action == Action.ADD ? "Add: " : "Edit: ") + reward.title(), 45);
+        return Modal.create(CheckInConstants.MODAL_CUSTOM_ID_PREFIX + modalToken, modalTitle)
+                .addComponents(
+                        Label.of("Required redemptions", requiredBuilder.build()),
+                        Label.of("VIP duration (days)", durationBuilder.build()))
+                .build();
+    }
+
+    private String nextToken(Instant now,
+                             Action action,
+                             String guildId,
+                             String actorId,
+                             UUID enrollment,
+                             UUID streamerBindingId,
+                             Map<String, RewardChoice> choices,
+                             @Nullable RewardChoice selected) {
+        byte[] bytes = new byte[16];
+        random.nextBytes(bytes);
+        String token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+        pending.put(token, new PendingInteraction(
+                action, guildId, actorId, enrollment, streamerBindingId, choices, selected,
+                now.plus(CheckInConstants.INTERACTION_LIFETIME)));
+        return token;
+    }
+
+    private void pruneExpired(Instant now) {
+        pending.entrySet().removeIf(entry -> !entry.getValue().expiresAt().isAfter(now));
+    }
+
+    private static boolean isAuthorizedMember(Guild guild, String discordId, @Nullable Member member) {
+        if (Long.toUnsignedString(guild.getOwnerIdLong()).equals(discordId)) {
+            return true;
+        }
+        Member resolved = member != null ? member : guild.getMemberById(discordId);
+        return resolved != null && resolved.hasPermission(Permission.ADMINISTRATOR);
+    }
+
+    private static @Nullable Integer parsePositiveInt(@Nullable String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        try {
+            int parsed = Integer.parseInt(trimmed);
+            return parsed >= 1 ? parsed : null;
+        } catch (NumberFormatException _) {
+            return null;
+        }
+    }
+
+    private static String renderAdd(GuildOperationOutcome<SettingsView> outcome,
+                                    String rewardTitle, int requiredCount, int durationDays) {
+        return switch (outcome) {
+            case GuildOperationOutcome.Success(var view) -> {
+                String base = "Configured check-in reward **%s** (threshold: %d %s, VIP duration: %d %s)."
+                        .formatted(rewardTitle, requiredCount, requiredCount == 1 ? "redemption" : "redemptions",
+                                durationDays, durationDays == 1 ? "day" : "days");
+                yield view.chatDetail() != null ? base + "\nNote: " + view.chatDetail() : base;
+            }
+            case GuildOperationOutcome.ValidationFailed(_, var msg) -> msg;
+            case GuildOperationOutcome.Forbidden(_, _, var msg) -> msg;
+            case GuildOperationOutcome.Conflict(_, _, var msg) -> msg;
+            case GuildOperationOutcome.Unauthenticated _ ->
+                    "Only the guild owner or a Discord administrator can manage Twitch check-in rewards.";
+            case GuildOperationOutcome.Unavailable(_, _, var msg) -> msg;
+        };
+    }
+
+    private static String renderEdit(GuildOperationOutcome<SettingsView> outcome,
+                                     String rewardTitle, int requiredCount, int durationDays) {
+        return switch (outcome) {
+            case GuildOperationOutcome.Success _ ->
+                    "Updated check-in reward **%s** (threshold: %d %s, VIP duration: %d %s)."
+                            .formatted(rewardTitle, requiredCount, requiredCount == 1 ? "redemption" : "redemptions",
+                                    durationDays, durationDays == 1 ? "day" : "days");
+            case GuildOperationOutcome.ValidationFailed(_, var msg) -> msg;
+            case GuildOperationOutcome.Forbidden(_, _, var msg) -> msg;
+            case GuildOperationOutcome.Conflict(_, _, var msg) -> msg;
+            case GuildOperationOutcome.Unauthenticated _ ->
+                    "Only the guild owner or a Discord administrator can manage Twitch check-in rewards.";
+            case GuildOperationOutcome.Unavailable(_, _, var msg) -> msg;
+        };
+    }
+
+    private static String renderRemove(GuildOperationOutcome<SettingsView> outcome, String rewardTitle) {
+        return switch (outcome) {
+            case GuildOperationOutcome.Success _ ->
+                    "Removed check-in reward **%s**. Future redemptions will not be counted; historical totals are retained."
+                            .formatted(rewardTitle);
+            case GuildOperationOutcome.ValidationFailed(_, var msg) -> msg;
+            case GuildOperationOutcome.Forbidden(_, _, var msg) -> msg;
+            case GuildOperationOutcome.Conflict(_, _, var msg) -> msg;
+            case GuildOperationOutcome.Unauthenticated _ ->
+                    "Only the guild owner or a Discord administrator can manage Twitch check-in rewards.";
+            case GuildOperationOutcome.Unavailable(_, _, var msg) -> msg;
+        };
+    }
+
+    private static String truncate(String text, int maxLength) {
+        if (text.length() <= maxLength) {
+            return text;
+        }
+        return maxLength <= 3 ? text.substring(0, Math.max(0, maxLength)) : text.substring(0, maxLength - 3) + "...";
+    }
+
+    public enum Action { ADD, EDIT, REMOVE }
+
+    public record RewardChoice(
+            String rewardId,
+            String title,
+            @Nullable String description,
+            @Nullable Integer currentRequiredCount,
+            @Nullable Integer currentDurationDays,
+            @Nullable Integer version
+    ) {}
+
+    private record PendingInteraction(
+            Action action,
+            String guildId,
+            String actorId,
+            UUID enrollment,
+            UUID streamerBindingId,
+            Map<String, RewardChoice> choices,
+            @Nullable RewardChoice selected,
+            Instant expiresAt
+    ) {}
+}

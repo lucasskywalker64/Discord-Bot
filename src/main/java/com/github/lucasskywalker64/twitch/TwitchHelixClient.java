@@ -346,6 +346,48 @@ public class TwitchHelixClient {
         }
     }
 
+    public CustomRewardsHttpResult listCustomRewards(String clientId, String accessToken, String broadcasterId) {
+        try {
+            var response = api.get()
+                    .uri(uriBuilder -> uriBuilder.path("/channel_points/custom_rewards")
+                            .queryParam("broadcaster_id", broadcasterId)
+                            .build())
+                    .header("Authorization", "Bearer " + accessToken)
+                    .header("Client-Id", clientId)
+                    .retrieve()
+                    .body(CustomRewardsResponse.class);
+            if (response == null || response.data() == null) {
+                return new CustomRewardsHttpResult.Ok(List.of());
+            }
+            var rewards = new ArrayList<HelixCustomReward>(response.data().size());
+            for (var item : response.data()) {
+                if (item == null || item.id() == null || item.id().isBlank()) {
+                    continue;
+                }
+                String title = item.title() == null || item.title().isBlank() ? item.id() : item.title().strip();
+                int cost = item.cost() == null ? 0 : Math.max(0, item.cost());
+                boolean enabled = !Boolean.FALSE.equals(item.isEnabled());
+                boolean paused = Boolean.TRUE.equals(item.isPaused());
+                rewards.add(new HelixCustomReward(item.id().strip(), title, cost, enabled, paused));
+            }
+            return new CustomRewardsHttpResult.Ok(List.copyOf(rewards));
+        } catch (HttpClientErrorException error) {
+            int status = error.getStatusCode().value();
+            if (status == 401) {
+                return new CustomRewardsHttpResult.Unauthorized();
+            }
+            if (status == 403) {
+                return new CustomRewardsHttpResult.Forbidden(extractErrorMessage(error));
+            }
+            log.warn("Twitch custom rewards lookup failed broadcasterId={} status={}", broadcasterId, status);
+            return new CustomRewardsHttpResult.Unavailable(
+                    "Twitch rejected the custom rewards request (HTTP " + status + ").");
+        } catch (RestClientException failure) {
+            log.warn("Twitch custom rewards request failed broadcasterId={}", broadcasterId, failure);
+            return new CustomRewardsHttpResult.Unavailable("Twitch is temporarily unavailable. Try again.");
+        }
+    }
+
     public static @Nullable String formatTemplateUrl(@Nullable String template, int width, int height) {
         if (template == null || template.isBlank()) {
             return null;
@@ -431,6 +473,15 @@ public class TwitchHelixClient {
     public record HelixVideo(String id, @Nullable String streamId, String userId, String title, String url,
                              @Nullable String thumbnailUrl, @Nullable String duration, @Nullable Instant createdAt) {}
 
+    public record HelixCustomReward(String id, String title, int cost, boolean enabled, boolean paused) {}
+
+    public sealed interface CustomRewardsHttpResult {
+        record Ok(List<HelixCustomReward> rewards) implements CustomRewardsHttpResult {}
+        record Unauthorized() implements CustomRewardsHttpResult {}
+        record Forbidden(String message) implements CustomRewardsHttpResult {}
+        record Unavailable(String message) implements CustomRewardsHttpResult {}
+    }
+
     public record RemoteEventSubSubscription(String id, String type, String version, String status,
                                              Map<String, String> condition, @Nullable String callbackUrl) {}
 
@@ -506,5 +557,12 @@ public class TwitchHelixClient {
                                 @JsonProperty("transport") @Nullable EventSubTransport transport) {}
     private record EventSubTransport(@JsonProperty("method") @Nullable String method,
                                      @JsonProperty("callback") @Nullable String callback) {}
+    private record CustomRewardsResponse(@JsonProperty("data") @Nullable List<CustomRewardItem> data) {}
+    private record CustomRewardItem(@JsonProperty("id") @Nullable String id,
+                                    @JsonProperty("title") @Nullable String title,
+                                    @JsonProperty("cost") @Nullable Integer cost,
+                                    @JsonProperty("is_enabled") @Nullable Boolean isEnabled,
+                                    @JsonProperty("is_paused") @Nullable Boolean isPaused) {}
+
     private record HelixErrorResponse(@JsonProperty("message") @Nullable String message) {}
 }

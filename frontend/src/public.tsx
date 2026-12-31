@@ -6,6 +6,7 @@ import { GuildPanel } from "./guilds";
 import { ReactionRolesPanel } from "./reactionRoles";
 import { TicketsSettingsPanel } from "./tickets";
 import { TwitchPanel } from "./twitch";
+import { TwitchCheckInPanel } from "./twitchCheckIn";
 import { TwitchNotificationsPanel } from "./twitchNotifications";
 import { YouTubeNotificationsPanel } from "./youtubeNotifications";
 import "./dashboard.css";
@@ -43,6 +44,8 @@ function PublicDashboard() {
   const [sectionBusy, setSectionBusy] = useState(false);
   const [twitchNotificationsBusy, setTwitchNotificationsBusy] = useState(false);
   const [twitchPanelBusy, setTwitchPanelBusy] = useState(false);
+  const [twitchCheckInBusy, setTwitchCheckInBusy] = useState(false);
+  const [twitchCheckInRev, setTwitchCheckInRev] = useState(0);
   const [error, setError] = useState("");
   const [active, setActive] = useState<"guild" | "general" | "reaction-roles" | "tickets" | "twitch" | "youtube" | "account">(() => {
     const params = new URLSearchParams(location.search);
@@ -143,7 +146,7 @@ function PublicDashboard() {
     : active === "account" ? "Your account"
     : "Managed guild";
 
-  const navBusy = sectionBusy || twitchNotificationsBusy || twitchPanelBusy;
+  const navBusy = sectionBusy || twitchNotificationsBusy || twitchPanelBusy || twitchCheckInBusy;
 
   return <DashboardShell context="Public dashboard"
     navigation={account && !replacement ? <>
@@ -200,7 +203,10 @@ function PublicDashboard() {
       <TwitchNotificationsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
         onBusyChange={setTwitchNotificationsBusy} />
       <TwitchPanel csrf={session.csrfToken} initialOutcome={twitchOutcome}
-        onClearOutcome={clearTwitchOutcome} onBusyChange={setTwitchPanelBusy} />
+        onClearOutcome={clearTwitchOutcome} onBusyChange={setTwitchPanelBusy}
+        onStateChange={() => setTwitchCheckInRev(v => v + 1)} />
+      <TwitchCheckInPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
+        onBusyChange={setTwitchCheckInBusy} externalRevision={twitchCheckInRev} />
     </> : active === "youtube" ? <>
       <YouTubeNotificationsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
         onBusyChange={setSectionBusy} />

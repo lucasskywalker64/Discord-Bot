@@ -192,11 +192,12 @@ function initialErrorFor(outcome: string | null) {
   return outcomeMessages.get(outcome) ?? "";
 }
 
-export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange }: {
+export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange, onStateChange }: {
   csrf: string;
   initialOutcome: string | null;
   onClearOutcome?: () => void;
   onBusyChange?: (busy: boolean) => void;
+  onStateChange?: () => void;
 }) {
   const [overview, setOverview] = useState<Overview>();
   const [confirmation, setConfirmation] = useState<PendingConfirmation>();
@@ -362,6 +363,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
       setConfirmingShared(false);
       clearTwitchQuery();
       onClearOutcome?.();
+      onStateChange?.();
       if (purpose === "CHAT_STREAMER") {
         setNotice(hadPreviousChat ? "Switched to streamer chat." : "Streamer chat account assigned.");
       } else if (purpose === "CHAT_PRIVATE") {
@@ -448,6 +450,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
       setConfirmingChatDetach(false);
       setConfirmingShared(false);
       setNotice(successNotice);
+      onStateChange?.();
     }, "The Twitch action could not be completed. Try again.");
   }
 

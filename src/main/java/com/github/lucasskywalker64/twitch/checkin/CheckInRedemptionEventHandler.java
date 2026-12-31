@@ -1,0 +1,199 @@
+package com.github.lucasskywalker64.twitch.checkin;
+
+import com.github.lucasskywalker64.twitch.checkin.CheckInRedemptionHook.CheckInRedemptionContext;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRedemptionHook.PostAction;
+import com.github.lucasskywalker64.twitch.checkin.TwitchRedemptionRepository.RedemptionEvent;
+import com.github.lucasskywalker64.twitch.eventsub.EventSubNotification;
+import com.github.lucasskywalker64.twitch.eventsub.EventSubNotificationHandler;
+import org.jspecify.annotations.Nullable;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import tools.jackson.databind.JsonNode;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
+import java.util.List;
+import java.util.Locale;
+import java.util.OptionalInt;
+import java.util.UUID;
+
+@Component
+public class CheckInRedemptionEventHandler implements EventSubNotificationHandler {
+
+    private final CheckInRewardRepository rewards;
+    private final TwitchRedemptionRepository redemptions;
+    private final TwitchChatOutboxRepository outbox;
+    private final TwitchChatOutboxWorker outboxWorker;
+    private final List<CheckInRedemptionHook> hooks;
+    private final Clock clock;
+
+    public CheckInRedemptionEventHandler(CheckInRewardRepository rewards,
+                                         TwitchRedemptionRepository redemptions,
+                                         TwitchChatOutboxRepository outbox,
+                                         TwitchChatOutboxWorker outboxWorker,
+                                         List<CheckInRedemptionHook> hooks,
+                                         Clock clock) {
+        this.rewards = rewards;
+        this.redemptions = redemptions;
+        this.outbox = outbox;
+        this.outboxWorker = outboxWorker;
+        this.hooks = List.copyOf(hooks);
+        this.clock = clock;
+    }
+
+    @Override
+    public boolean supports(String subscriptionType) {
+        return CheckInConstants.EVENT_REDEMPTION_ADD.equals(subscriptionType);
+    }
+
+    @Override
+    public void handle(EventSubNotification notification) {
+        JsonNode event = notification.event();
+        String redemptionId = text(event, "id");
+        String broadcasterUserId = text(event, "broadcaster_user_id");
+        String userId = text(event, "user_id");
+        String userLogin = text(event, "user_login");
+        String userName = text(event, "user_name");
+        if (userName == null) {
+            userName = userLogin;
+        }
+        JsonNode rewardNode = event.path("reward");
+        String rewardId = rewardNode.isObject() ? text(rewardNode, "id") : null;
+        String eventRewardTitle = rewardNode.isObject() ? text(rewardNode, "title") : null;
+        if (redemptionId == null || broadcasterUserId == null || userId == null
+                || userName == null || rewardId == null) {
+            return;
+        }
+
+        String conditionBroadcaster = notification.condition().get("broadcaster_user_id");
+        if (conditionBroadcaster != null && !conditionBroadcaster.equals(broadcasterUserId)) {
+            return;
+        }
+
+        var activeBindingOpt = rewards.lockActiveStreamerByBroadcaster(broadcasterUserId);
+        if (activeBindingOpt.isEmpty()) {
+            return;
+        }
+        var activeBinding = activeBindingOpt.get();
+
+        var configuredOpt = rewards.findByBroadcasterAndReward(broadcasterUserId, rewardId);
+        if (configuredOpt.isEmpty()) {
+            return;
+        }
+        var configured = configuredOpt.get();
+
+        Instant now = clock.instant();
+        String rewardTitle = eventRewardTitle != null ? eventRewardTitle : configured.rewardTitle();
+        if (eventRewardTitle != null && !eventRewardTitle.equals(configured.rewardTitle())) {
+            rewards.updateTitleIfChanged(broadcasterUserId, rewardId, eventRewardTitle, now);
+        }
+
+        Instant redeemedAt = parseInstantOr(text(event, "redeemed_at"), notification.messageTimestamp());
+        String normalizedUserLogin = userLogin == null ? null : userLogin.toLowerCase(Locale.ROOT);
+
+        OptionalInt counted = redemptions.recordAndIncrement(new RedemptionEvent(
+                redemptionId,
+                broadcasterUserId,
+                rewardId,
+                rewardTitle,
+                userId,
+                normalizedUserLogin,
+                userName,
+                redeemedAt), now);
+        if (counted.isEmpty()) {
+            return;
+        }
+
+        int newCount = counted.getAsInt();
+        UUID chatAssignmentId = rewards.findChatAssignmentId(activeBinding.accountId(), activeBinding.bindingId())
+                .orElse(null);
+
+        var context = new CheckInRedemptionContext(
+                redemptionId,
+                activeBinding.accountId(),
+                activeBinding.bindingId(),
+                chatAssignmentId,
+                broadcasterUserId,
+                rewardId,
+                rewardTitle,
+                configured.requiredCount(),
+                configured.durationDays(),
+                userId,
+                normalizedUserLogin,
+                userName,
+                newCount,
+                redeemedAt);
+
+        String messageToSend = resolveMessage(context);
+        if (messageToSend == null || chatAssignmentId == null) {
+            return;
+        }
+
+        boolean queued = outbox.enqueue(
+                redemptionId,
+                activeBinding.accountId(),
+                activeBinding.bindingId(),
+                chatAssignmentId,
+                broadcasterUserId,
+                messageToSend,
+                now,
+                now.plus(CheckInConstants.CHAT_OUTBOX_TTL));
+        if (queued) {
+            triggerDeliveryAfterCommit();
+        }
+    }
+
+    private @Nullable String resolveMessage(CheckInRedemptionContext context) {
+        for (var hook : hooks) {
+            PostAction action = hook.onCheckInCounted(context);
+            switch (action) {
+                case PostAction.Handled _ -> {
+                    return null;
+                }
+                case PostAction.CustomMessage(var message) -> {
+                    return message;
+                }
+                case PostAction.DefaultReply _ -> {
+                    // Continue checking remaining hooks.
+                }
+            }
+        }
+        return CheckInConstants.formatOrdinaryCountMessage(
+                context.redeemerUserName(), context.rewardTitle(), context.newCount());
+    }
+
+    private void triggerDeliveryAfterCommit() {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    outboxWorker.triggerAsync();
+                }
+            });
+        } else {
+            outboxWorker.triggerAsync();
+        }
+    }
+
+    private static @Nullable String text(JsonNode node, String field) {
+        JsonNode value = node.path(field);
+        if (!value.isString()) {
+            return null;
+        }
+        String text = value.asString().trim();
+        return text.isEmpty() ? null : text;
+    }
+
+    private static Instant parseInstantOr(@Nullable String raw, Instant fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        try {
+            return Instant.parse(raw);
+        } catch (DateTimeParseException _) {
+            return fallback;
+        }
+    }
+}

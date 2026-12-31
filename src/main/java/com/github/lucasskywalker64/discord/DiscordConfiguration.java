@@ -20,10 +20,16 @@ import com.github.lucasskywalker64.commands.ticket.TicketList;
 import com.github.lucasskywalker64.commands.ticket.TicketModAddMembers;
 import com.github.lucasskywalker64.commands.ticket.TicketModRemoveMembers;
 import com.github.lucasskywalker64.commands.twitch.TwitchAdd;
+import com.github.lucasskywalker64.commands.twitch.TwitchCheckInAdd;
+import com.github.lucasskywalker64.commands.twitch.TwitchCheckInEdit;
+import com.github.lucasskywalker64.commands.twitch.TwitchCheckInInteractionHandler;
+import com.github.lucasskywalker64.commands.twitch.TwitchCheckInList;
+import com.github.lucasskywalker64.commands.twitch.TwitchCheckInRemove;
 import com.github.lucasskywalker64.commands.twitch.TwitchEdit;
 import com.github.lucasskywalker64.commands.twitch.TwitchList;
 import com.github.lucasskywalker64.commands.twitch.TwitchRemove;
 import com.github.lucasskywalker64.commands.youtube.YouTubeCommand;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardHandler;
 import com.github.lucasskywalker64.youtube.YouTubeNotificationSettings;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
@@ -44,6 +50,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.task.SimpleAsyncTaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
+import java.time.Clock;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
@@ -186,6 +193,39 @@ public class DiscordConfiguration {
     }
 
     @Bean
+    TwitchCheckInInteractionHandler twitchCheckInInteractionHandler(CheckInRewardHandler handler,
+                                                                    SimpleAsyncTaskExecutor guildSettingsExecutor,
+                                                                    Clock clock) {
+        return new TwitchCheckInInteractionHandler(handler, guildSettingsExecutor, clock);
+    }
+
+    @Bean
+    TwitchCheckInList twitchCheckInList(CheckInRewardHandler handler, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TwitchCheckInList(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    TwitchCheckInAdd twitchCheckInAdd(CheckInRewardHandler handler,
+                                      TwitchCheckInInteractionHandler interactions,
+                                      SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TwitchCheckInAdd(handler, interactions, guildSettingsExecutor);
+    }
+
+    @Bean
+    TwitchCheckInEdit twitchCheckInEdit(CheckInRewardHandler handler,
+                                        TwitchCheckInInteractionHandler interactions,
+                                        SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TwitchCheckInEdit(handler, interactions, guildSettingsExecutor);
+    }
+
+    @Bean
+    TwitchCheckInRemove twitchCheckInRemove(CheckInRewardHandler handler,
+                                            TwitchCheckInInteractionHandler interactions,
+                                            SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new TwitchCheckInRemove(handler, interactions, guildSettingsExecutor);
+    }
+
+    @Bean
     YouTubeCommand youTubeAdd(YouTubeNotificationSettings settings, SimpleAsyncTaskExecutor guildSettingsExecutor) {
         return new YouTubeCommand(settings, guildSettingsExecutor, YouTubeCommand.Action.ADD);
     }
@@ -240,9 +280,11 @@ public class DiscordConfiguration {
     DiscordListener discordListener(ConfiguredGuilds configuredGuilds, CommandRegistry commands,
                                      GuildCommandRegistration registrations,
                                      TicketInteractionHandler ticketInteractions,
+                                     TwitchCheckInInteractionHandler checkInInteractions,
                                      ReactionRoleEventHandler reactionRoles,
                                      ApplicationEventPublisher events) {
-        return new DiscordListener(configuredGuilds, commands, registrations, ticketInteractions, reactionRoles, events);
+        return new DiscordListener(configuredGuilds, commands, registrations,
+                ticketInteractions, checkInInteractions, reactionRoles, events);
     }
 
     @Bean

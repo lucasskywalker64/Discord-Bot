@@ -57,6 +57,9 @@ public final class ProviderTestServer implements AutoCloseable {
     public final Map<String, String> twitchStreamsByUserId = new ConcurrentHashMap<>();
     public final Map<String, String> twitchGamesById = new ConcurrentHashMap<>();
     public final Map<String, String> twitchArchiveVideosByUserId = new ConcurrentHashMap<>();
+    public final Map<String, String> twitchCustomRewardsByBroadcasterId = new ConcurrentHashMap<>();
+    public final Map<String, Integer> twitchCustomRewardsStatusByBroadcasterId = new ConcurrentHashMap<>();
+    public final List<Received> twitchCustomRewardsRequests = new CopyOnWriteArrayList<>();
     public final Map<String, String> remoteEventSubSubscriptions = new ConcurrentHashMap<>();
     public final List<Received> twitchEventSubRequests = new CopyOnWriteArrayList<>();
     private final AtomicInteger eventSubSequence = new AtomicInteger();
@@ -186,6 +189,7 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/twitch/helix/streams", this::twitchHelixStreams);
         server.createContext("/twitch/helix/games", this::twitchHelixGames);
         server.createContext("/twitch/helix/videos", this::twitchHelixVideos);
+        server.createContext("/twitch/helix/channel_points/custom_rewards", this::twitchHelixCustomRewards);
         server.createContext("/twitch/helix/eventsub/subscriptions", this::twitchHelixEventSub);
         server.createContext("/youtube/channels", request -> {
             lastYouTubeApiKey = request.getRequestHeaders().getFirst("X-Goog-Api-Key");
@@ -610,6 +614,54 @@ public final class ProviderTestServer implements AutoCloseable {
             String userId = formField(received.query() == null ? "" : received.query(), "user_id");
             String item = twitchArchiveVideosByUserId.get(userId);
             send(request, item == null ? "{\"data\":[]}" : "{\"data\":[" + item + "]}", 200);
+        }
+    }
+
+    private void twitchHelixCustomRewards(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            twitchCustomRewardsRequests.add(received);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer globalOverride = statuses.get(received.path());
+            if (globalOverride != null && globalOverride != 200) {
+                send(request, "{\"status\":" + globalOverride + ",\"message\":\"override\"}", globalOverride);
+                return;
+            }
+            String auth = received.authorization();
+            String clientId = request.getRequestHeaders().getFirst("Client-Id");
+            if (auth == null || !auth.startsWith("Bearer ")) {
+                send(request, "{\"status\":401,\"message\":\"Missing bearer token\"}", 401);
+                return;
+            }
+            String token = auth.substring("Bearer ".length());
+            var fixture = twitchTokens.get(token);
+            if (fixture == null || fixture.status() != 200) {
+                send(request, "{\"status\":401,\"message\":\"Invalid OAuth token\"}", 401);
+                return;
+            }
+            if (!fixture.clientId().equals(clientId)) {
+                send(request, "{\"status\":401,\"message\":\"Client-Id mismatch\"}", 401);
+                return;
+            }
+            if (!fixture.scopes().contains("channel:read:redemptions")) {
+                send(request, "{\"status\":401,\"message\":\"Missing channel:read:redemptions scope\"}", 401);
+                return;
+            }
+            String broadcasterId = formField(received.query() == null ? "" : received.query(), "broadcaster_id");
+            if (broadcasterId.isEmpty() || !fixture.userId().equals(broadcasterId)) {
+                send(request, "{\"status\":401,\"message\":\"broadcaster_id does not match OAuth token user\"}", 401);
+                return;
+            }
+            Integer broadcasterOverride = twitchCustomRewardsStatusByBroadcasterId.get(broadcasterId);
+            if (broadcasterOverride != null && broadcasterOverride != 200) {
+                String msg = broadcasterOverride == 403
+                        ? "The broadcaster is not a partner or affiliate"
+                        : "override";
+                send(request, "{\"status\":" + broadcasterOverride + ",\"message\":\"" + msg + "\"}", broadcasterOverride);
+                return;
+            }
+            String items = twitchCustomRewardsByBroadcasterId.getOrDefault(broadcasterId, "");
+            send(request, "{\"data\":[" + items + "]}", 200);
         }
     }
 
