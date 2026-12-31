@@ -3,6 +3,7 @@ package com.github.lucasskywalker64.discord;
 import com.github.lucasskywalker64.commands.CommandRegistry;
 import com.github.lucasskywalker64.commands.reaction.ReactionRoleEventHandler;
 import com.github.lucasskywalker64.commands.ticket.TicketInteractionHandler;
+import com.github.lucasskywalker64.commands.twitch.TwitchCheckInInteractionHandler;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository.Membership;
 import net.dv8tion.jda.api.entities.Guild;
@@ -15,6 +16,7 @@ import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
+import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
 import net.dv8tion.jda.api.events.message.react.MessageReactionAddEvent;
 import net.dv8tion.jda.api.events.message.react.MessageReactionRemoveEvent;
@@ -35,17 +37,20 @@ public class DiscordListener extends ListenerAdapter {
     private final CommandRegistry commands;
     private final GuildCommandRegistration registrations;
     private final TicketInteractionHandler ticketInteractions;
+    private final TwitchCheckInInteractionHandler checkInInteractions;
     private final ReactionRoleEventHandler reactionRoles;
     private final ApplicationEventPublisher events;
 
     public DiscordListener(ConfiguredGuilds configuredGuilds, CommandRegistry commands,
                            GuildCommandRegistration registrations, TicketInteractionHandler ticketInteractions,
+                           TwitchCheckInInteractionHandler checkInInteractions,
                            ReactionRoleEventHandler reactionRoles, ApplicationEventPublisher events) {
         this.events = events;
         this.configuredGuilds = configuredGuilds;
         this.commands = commands;
         this.registrations = registrations;
         this.ticketInteractions = ticketInteractions;
+        this.checkInInteractions = checkInInteractions;
         this.reactionRoles = reactionRoles;
     }
 
@@ -145,6 +150,17 @@ public class DiscordListener extends ListenerAdapter {
     }
 
     @Override
+    public void onStringSelectInteraction(StringSelectInteractionEvent event) {
+        var guild = event.getGuild();
+        var enrollment = guild == null ? null : configuredGuilds.enrollment(guild.getId());
+        if (enrollment == null) {
+            event.reply("Use this command in a configured guild.").setEphemeral(true).queue();
+            return;
+        }
+        checkInInteractions.handleStringSelect(event, enrollment);
+    }
+
+    @Override
     public void onModalInteraction(ModalInteractionEvent event) {
         var guild = event.getGuild();
         var enrollment = guild == null ? null : configuredGuilds.enrollment(guild.getId());
@@ -152,7 +168,9 @@ public class DiscordListener extends ListenerAdapter {
             event.reply("Use this command in a configured guild.").setEphemeral(true).queue();
             return;
         }
-        ticketInteractions.handleModal(event);
+        if (!ticketInteractions.handleModal(event)) {
+            checkInInteractions.handleModal(event, enrollment);
+        }
     }
 
     @Override

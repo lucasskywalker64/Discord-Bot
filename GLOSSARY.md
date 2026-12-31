@@ -101,6 +101,9 @@ for the streamer.
 **Twitch notification source**:
 A Twitch channel a **Guild** follows for live and offline announcements. A **Guild** can follow multiple sources independently of its connected **Streamer**.
 
+**Check-in reward**:
+A **Streamer**-scoped Twitch Channel Points custom reward tracked for cumulative per-user redemptions with a positive redemption threshold and VIP duration in days. Removing it stops future counting while retaining historical totals under the original streamer identity.
+
 **Chat account**:
 The Twitch account used to send chat messages for a streamer's integration.
 It may be the streamer's own account or a separate account.

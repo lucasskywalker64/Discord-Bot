@@ -192,11 +192,12 @@ function initialErrorFor(outcome: string | null) {
   return outcomeMessages.get(outcome) ?? "";
 }
 
-export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange }: {
+export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange, onStateChange }: {
   csrf: string;
   initialOutcome: string | null;
   onClearOutcome?: () => void;
   onBusyChange?: (busy: boolean) => void;
+  onStateChange?: () => void;
 }) {
   const [overview, setOverview] = useState<Overview>();
   const [confirmation, setConfirmation] = useState<PendingConfirmation>();
@@ -210,11 +211,16 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
   const [reloadTick, setReloadTick] = useState(0);
   const initialOutcomeRef = useRef(initialOutcome);
   const clearOutcomeRef = useRef(onClearOutcome);
+  const onStateChangeRef = useRef(onStateChange);
   const confirmationEpochRef = useRef(0);
 
   useEffect(() => {
     clearOutcomeRef.current = onClearOutcome;
   }, [onClearOutcome]);
+
+  useEffect(() => {
+    onStateChangeRef.current = onStateChange;
+  }, [onStateChange]);
 
   const inTransition = Boolean(
     overview && (overview.current?.state === "DEACTIVATING" || overview.pending !== null)
@@ -298,6 +304,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
           if (!active) return;
           setOverview(next);
           if (!(next.current?.state === "DEACTIVATING" || next.pending !== null)) {
+            onStateChangeRef.current?.();
             return;
           }
         }
@@ -362,6 +369,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
       setConfirmingShared(false);
       clearTwitchQuery();
       onClearOutcome?.();
+      onStateChange?.();
       if (purpose === "CHAT_STREAMER") {
         setNotice(hadPreviousChat ? "Switched to streamer chat." : "Streamer chat account assigned.");
       } else if (purpose === "CHAT_PRIVATE") {
@@ -448,6 +456,7 @@ export function TwitchPanel({ csrf, initialOutcome, onClearOutcome, onBusyChange
       setConfirmingChatDetach(false);
       setConfirmingShared(false);
       setNotice(successNotice);
+      onStateChange?.();
     }, "The Twitch action could not be completed. Try again.");
   }
 

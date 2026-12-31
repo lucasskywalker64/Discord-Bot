@@ -4,6 +4,7 @@ import com.github.lucasskywalker64.guild.GuildDirectory;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.twitch.StreamerProgress.ActiveGuild;
 import org.jspecify.annotations.Nullable;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -30,18 +31,21 @@ public class StreamerLinks {
     private final TwitchGrants grants;
     private final StreamerProgress progress;
     private final GuildDirectory guildDirectory;
+    private final ApplicationEventPublisher events;
     private final JdbcTemplate db;
     private final TransactionTemplate readTx;
     private final TransactionTemplate writeTx;
     private final Clock clock;
 
     public StreamerLinks(InstallationConfigurationService installation, TwitchGrants grants,
-                         StreamerProgress progress, GuildDirectory guildDirectory, JdbcTemplate db,
+                         StreamerProgress progress, GuildDirectory guildDirectory,
+                         ApplicationEventPublisher events, JdbcTemplate db,
                          PlatformTransactionManager transactionManager, Clock clock) {
         this.installation = installation;
         this.grants = grants;
         this.progress = progress;
         this.guildDirectory = guildDirectory;
+        this.events = events;
         this.db = db;
         this.readTx = new TransactionTemplate(transactionManager);
         this.readTx.setReadOnly(true);
@@ -214,10 +218,11 @@ public class StreamerLinks {
                 return new CommitOutcome.Conflict("MISSING_SCOPES",
                         "Reauthorizing a Twitch account used for both streamer and chat requires streamer and chat permissions.");
             }
-            grants.upsertAccountGrant(actor.accountId(), verified);
+            UUID grantId = grants.upsertAccountGrant(actor.accountId(), verified);
             TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
                     actor.accountId(), actor.discordId(), verified.userId(), verified.userId(),
                     current.bindingId(), "REAUTHORIZE", "COMPLETE"));
+            events.publishEvent(new GrantReauthorized(verified.userId(), grantId));
             return new CommitOutcome.Succeeded(current.bindingId());
         }));
     }
@@ -473,6 +478,9 @@ public class StreamerLinks {
         record Forbidden(String code, String message) implements CommitOutcome {}
         record Conflict(String code, String message) implements CommitOutcome {}
         record Unavailable(String code, String message) implements CommitOutcome {}
+    }
+
+    public record GrantReauthorized(String twitchUserId, UUID grantId) {
     }
 
     public record IdentityView(UUID bindingId, String userId, String login) {

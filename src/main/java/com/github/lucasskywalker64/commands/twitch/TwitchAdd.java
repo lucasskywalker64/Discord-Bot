@@ -28,7 +28,7 @@ public class TwitchAdd implements SubcommandModule {
 
     static final CommandDefinition.Root ROOT = new CommandDefinition.Root(
             "twitch",
-            "Manage Twitch notifications",
+            "Manage Twitch notifications and check-in rewards",
             DefaultMemberPermissions.enabledFor(Permission.ADMINISTRATOR));
 
     private final TwitchNotificationHandler handler;
