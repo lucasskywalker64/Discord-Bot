@@ -17,8 +17,7 @@ import java.util.UUID;
 @Repository
 public class CheckInRewardRepository {
 
-    private static final int MAX_REWARDS_PER_BROADCASTER = 100;
-    private static final int SUB_SYNC_BATCH_LIMIT = 500;
+    public static final int MAX_REWARDS_PER_BROADCASTER = 100;
 
     private final JdbcTemplate db;
 
@@ -54,6 +53,15 @@ public class CheckInRewardRepository {
                 rs.getInt(4),
                 rs.getInt(5),
                 rs.getInt(6)), broadcasterUserId, rewardId).stream().findFirst();
+    }
+
+    public int countByBroadcaster(String broadcasterUserId) {
+        Integer count = db.queryForObject("""
+                SELECT COUNT(*)
+                FROM twitch_checkin_reward
+                WHERE broadcaster_user_id = ?
+                """, Integer.class, broadcasterUserId);
+        return count == null ? 0 : count;
     }
 
     public boolean insertIfAbsent(String broadcasterUserId, String rewardId, String rewardTitle,
@@ -112,12 +120,15 @@ public class CheckInRewardRepository {
                 """, broadcasterUserId, rewardId) == 1;
     }
 
-    public Optional<UUID> findActiveGuildOwnerAccountId(String guildId, UUID enrollment) {
+    public Optional<GuildOwnerAccount> findActiveGuildOwner(String guildId, UUID enrollment) {
         return db.query("""
-                SELECT account_id
-                FROM guild_claim
-                WHERE guild_id = ? AND enrollment = ? AND state = 'ACTIVE'
-                """, (rs, _) -> rs.getObject(1, UUID.class), guildId, enrollment).stream().findFirst();
+                SELECT c.account_id, a.discord_id
+                FROM guild_claim c
+                JOIN dashboard_account a ON a.id = c.account_id
+                WHERE c.guild_id = ? AND c.enrollment = ? AND c.state = 'ACTIVE'
+                """, (rs, _) -> new GuildOwnerAccount(
+                rs.getObject(1, UUID.class),
+                rs.getString(2)), guildId, enrollment).stream().findFirst();
     }
 
     private static final String SELECT_STREAMER_FOR_ACCOUNT = """
@@ -247,19 +258,31 @@ public class CheckInRewardRepository {
                 rs.getObject(7, Boolean.class)), accountId, streamerBindingId).stream().findFirst();
     }
 
-    public List<GrantHealthRow> findActiveStreamersForRedemptionSubSync() {
+    public List<GrantHealthRow> findMissingRedemptionSubCandidates(String activeClientId,
+                                                                   String afterBroadcasterId,
+                                                                   int limit) {
         return db.query("""
                 SELECT l.twitch_user_id, g.twitch_client_id, g.scopes, g.status
                 FROM streamer_link l
                 JOIN twitch_grant g ON g.id = l.grant_id
                 WHERE l.state = 'ACTIVE'
+                  AND g.status = 'ACTIVE'
+                  AND g.twitch_client_id = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM twitch_eventsub_subscription s
+                      WHERE s.subscription_type = ?
+                        AND s.broadcaster_user_id = l.twitch_user_id
+                        AND s.desired = TRUE
+                  )
+                  AND l.twitch_user_id > ?
                 ORDER BY l.twitch_user_id ASC
                 LIMIT ?
                 """, (rs, _) -> new GrantHealthRow(
                 rs.getString(1),
                 rs.getString(2),
                 TwitchCapability.parseScopes(rs.getString(3)),
-                TwitchGrants.Status.valueOf(rs.getString(4))), SUB_SYNC_BATCH_LIMIT);
+                TwitchGrants.Status.valueOf(rs.getString(4))),
+                activeClientId, CheckInConstants.EVENT_REDEMPTION_ADD, afterBroadcasterId, limit);
     }
 
     public Optional<GrantHealthRow> findGrantHealth(UUID grantId) {
@@ -274,14 +297,26 @@ public class CheckInRewardRepository {
                 TwitchGrants.Status.valueOf(rs.getString(4))), grantId).stream().findFirst();
     }
 
-    public List<String> findDesiredRedemptionSubscriptionBroadcasters() {
+    public List<GrantHealthRow> findDesiredRedemptionSubCandidates(String afterBroadcasterId, int limit) {
         return db.query("""
-                SELECT broadcaster_user_id
-                FROM twitch_eventsub_subscription
-                WHERE subscription_type = ? AND desired = TRUE
-                ORDER BY broadcaster_user_id ASC
+                SELECT s.broadcaster_user_id, g.twitch_client_id, g.scopes, g.status
+                FROM twitch_eventsub_subscription s
+                LEFT JOIN streamer_link l
+                  ON l.twitch_user_id = s.broadcaster_user_id AND l.state = 'ACTIVE'
+                LEFT JOIN twitch_grant g ON g.id = l.grant_id
+                WHERE s.subscription_type = ?
+                  AND s.desired = TRUE
+                  AND s.broadcaster_user_id > ?
+                ORDER BY s.broadcaster_user_id ASC
                 LIMIT ?
-                """, (rs, _) -> rs.getString(1), CheckInConstants.EVENT_REDEMPTION_ADD, SUB_SYNC_BATCH_LIMIT);
+                """, (rs, _) -> {
+            String rawStatus = rs.getString(4);
+            return new GrantHealthRow(
+                    rs.getString(1),
+                    rs.getString(2),
+                    TwitchCapability.parseScopes(rs.getString(3)),
+                    rawStatus == null ? null : TwitchGrants.Status.valueOf(rawStatus));
+        }, CheckInConstants.EVENT_REDEMPTION_ADD, afterBroadcasterId, limit);
     }
 
     private static String truncateTitle(String title) {
@@ -341,8 +376,10 @@ public class CheckInRewardRepository {
 
     public record GrantHealthRow(
             String twitchUserId,
-            String grantClientId,
+            @Nullable String grantClientId,
             Set<String> scopes,
-            TwitchGrants.Status grantStatus
+            TwitchGrants.@Nullable Status grantStatus
     ) {}
+
+    public record GuildOwnerAccount(UUID accountId, String discordId) {}
 }

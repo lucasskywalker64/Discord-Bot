@@ -13,27 +13,29 @@ import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
 import java.time.Instant;
-import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 
 @Service
 public class CheckInRedemptionLifecycle implements StreamerLifecycleHook, ChatLifecycleHook {
 
     private static final Logger log = LoggerFactory.getLogger(CheckInRedemptionLifecycle.class);
+    private static final int SUB_SYNC_PAGE_SIZE = 500;
 
     private final CheckInRewardRepository rewards;
     private final TwitchChatOutboxRepository outbox;
     private final EventSubSubscriptionRepository subscriptions;
     private final InstallationConfigurationService installation;
     private final TransactionTemplate writeTx;
+    private final TransactionTemplate requiresNewWriteTx;
     private final Clock clock;
 
     public CheckInRedemptionLifecycle(CheckInRewardRepository rewards,
@@ -48,6 +50,9 @@ public class CheckInRedemptionLifecycle implements StreamerLifecycleHook, ChatLi
         this.installation = installation;
         this.writeTx = new TransactionTemplate(transactionManager);
         this.writeTx.setTimeout(5);
+        this.requiresNewWriteTx = new TransactionTemplate(transactionManager);
+        this.requiresNewWriteTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.requiresNewWriteTx.setTimeout(5);
         this.clock = clock;
     }
 
@@ -78,7 +83,7 @@ public class CheckInRedemptionLifecycle implements StreamerLifecycleHook, ChatLi
     @TransactionalEventListener
     public void onStreamerGrantReauthorized(StreamerLinks.GrantReauthorized event) {
         try {
-            ensureSubscriptionIfEligible(event.twitchUserId(), event.grantId());
+            ensureSubscriptionIfEligible(event.twitchUserId(), event.grantId(), requiresNewWriteTx);
         } catch (RuntimeException failure) {
             log.warn("Check-in EventSub sync after streamer reauthorization failed broadcasterId={}",
                     event.twitchUserId(), failure);
@@ -86,13 +91,17 @@ public class CheckInRedemptionLifecycle implements StreamerLifecycleHook, ChatLi
     }
 
     public void ensureSubscriptionIfEligible(String broadcasterUserId, UUID grantId) {
+        ensureSubscriptionIfEligible(broadcasterUserId, grantId, writeTx);
+    }
+
+    private void ensureSubscriptionIfEligible(String broadcasterUserId, UUID grantId, TransactionTemplate tx) {
         var settings = installation.twitchEventSubSettings();
         if (!settings.enabled() || settings.clientId() == null) {
             return;
         }
         String activeClientId = settings.clientId();
         Instant now = clock.instant();
-        writeTx.executeWithoutResult(_ -> {
+        tx.executeWithoutResult(_ -> {
             var healthOpt = rewards.findGrantHealth(grantId);
             if (healthOpt.isEmpty()) {
                 return;
@@ -110,6 +119,10 @@ public class CheckInRedemptionLifecycle implements StreamerLifecycleHook, ChatLi
 
     @Scheduled(fixedDelayString = "${dashboard.twitch.redemption-sub-sync-interval-ms:5000}")
     public void reconcileDesiredSubscriptions() {
+        reconcileDesiredSubscriptions(SUB_SYNC_PAGE_SIZE);
+    }
+
+    void reconcileDesiredSubscriptions(int pageSize) {
         try {
             var settings = installation.twitchEventSubSettings();
             if (!settings.enabled() || settings.clientId() == null) {
@@ -117,13 +130,14 @@ public class CheckInRedemptionLifecycle implements StreamerLifecycleHook, ChatLi
             }
             String activeClientId = settings.clientId();
             Instant now = clock.instant();
-            writeTx.executeWithoutResult(_ -> {
-                Set<String> currentlyDesired = new HashSet<>(rewards.findDesiredRedemptionSubscriptionBroadcasters());
-                Set<String> eligible = new HashSet<>();
-                for (var row : rewards.findActiveStreamersForRedemptionSubSync()) {
-                    if (isEligible(row, activeClientId)) {
-                        eligible.add(row.twitchUserId());
-                        if (!currentlyDesired.contains(row.twitchUserId())) {
+
+            String afterMissing = "";
+            while (true) {
+                final String cursor = afterMissing;
+                List<CheckInRewardRepository.GrantHealthRow> page = Objects.requireNonNull(writeTx.execute(_ -> {
+                    var candidates = rewards.findMissingRedemptionSubCandidates(activeClientId, cursor, pageSize);
+                    for (var row : candidates) {
+                        if (isEligible(row, activeClientId)) {
                             subscriptions.ensureDesired(
                                     CheckInConstants.EVENT_REDEMPTION_ADD,
                                     CheckInConstants.EVENT_VERSION_1,
@@ -132,16 +146,34 @@ public class CheckInRedemptionLifecycle implements StreamerLifecycleHook, ChatLi
                                     now);
                         }
                     }
+                    return candidates;
+                }));
+                if (page.size() < pageSize) {
+                    break;
                 }
-                for (String existingBroadcaster : currentlyDesired) {
-                    if (!eligible.contains(existingBroadcaster)) {
-                        subscriptions.markUndesired(
-                                CheckInConstants.EVENT_REDEMPTION_ADD,
-                                Map.of("broadcaster_user_id", existingBroadcaster),
-                                now);
+                afterMissing = page.getLast().twitchUserId();
+            }
+
+            String afterDesired = "";
+            while (true) {
+                final String cursor = afterDesired;
+                List<CheckInRewardRepository.GrantHealthRow> page = Objects.requireNonNull(writeTx.execute(_ -> {
+                    var candidates = rewards.findDesiredRedemptionSubCandidates(cursor, pageSize);
+                    for (var row : candidates) {
+                        if (!isEligible(row, activeClientId)) {
+                            subscriptions.markUndesired(
+                                    CheckInConstants.EVENT_REDEMPTION_ADD,
+                                    Map.of("broadcaster_user_id", row.twitchUserId()),
+                                    now);
+                        }
                     }
+                    return candidates;
+                }));
+                if (page.size() < pageSize) {
+                    break;
                 }
-            });
+                afterDesired = page.getLast().twitchUserId();
+            }
         } catch (RuntimeException failure) {
             log.warn("Check-in EventSub subscription convergence failed", failure);
         }

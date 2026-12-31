@@ -97,13 +97,14 @@ public class CheckInRewardHandler {
         Objects.requireNonNull(query, "query");
         Objects.requireNonNull(directory, "directory");
 
-        GuildOperationOutcome<SettingsView> authFailure = authorizeBeforeTx(query.actor(), query.guildId(), null, directory);
-        if (authFailure != null) {
-            return authFailure;
+        Inspection authorized = authorizeBeforeTx(query.actor(), query.guildId(), null, directory);
+        if (authorized instanceof Inspection.Rejected(var outcome)) {
+            return outcome;
         }
+        String liveGuildOwnerId = ((Inspection.Valid) authorized).guild().ownerId();
 
         SnapshotOutcome loaded = runBounded(readTx, () -> {
-            TxAuth verified = verifyInTransaction(query.actor(), query.guildId(), null, false);
+            TxAuth verified = verifyInTransaction(query.actor(), query.guildId(), null, liveGuildOwnerId, false);
             if (verified instanceof TxAuth.Rejected(var outcome)) {
                 return new SnapshotOutcome.Rejected(outcome);
             }
@@ -134,14 +135,16 @@ public class CheckInRewardHandler {
             return invalidDurationDays();
         }
 
-        GuildOperationOutcome<SettingsView> authFailure = authorizeBeforeTx(
+        Inspection authorized = authorizeBeforeTx(
                 command.actor(), command.guildId(), command.expectedEnrollment(), directory);
-        if (authFailure != null) {
-            return authFailure;
+        if (authorized instanceof Inspection.Rejected(var outcome)) {
+            return outcome;
         }
+        String liveGuildOwnerId = ((Inspection.Valid) authorized).guild().ownerId();
 
         SnapshotOutcome preRead = runBounded(readTx, () -> {
-            TxAuth verified = verifyInTransaction(command.actor(), command.guildId(), command.expectedEnrollment(), false);
+            TxAuth verified = verifyInTransaction(
+                    command.actor(), command.guildId(), command.expectedEnrollment(), liveGuildOwnerId, false);
             if (verified instanceof TxAuth.Rejected(var outcome)) {
                 return new SnapshotOutcome.Rejected(outcome);
             }
@@ -194,7 +197,8 @@ public class CheckInRewardHandler {
                 : streamer.bindingId();
 
         SnapshotOutcome written = runBounded(writeTx, () -> {
-            TxAuth verified = verifyInTransaction(command.actor(), command.guildId(), command.expectedEnrollment(), true);
+            TxAuth verified = verifyInTransaction(
+                    command.actor(), command.guildId(), command.expectedEnrollment(), liveGuildOwnerId, true);
             if (verified instanceof TxAuth.Rejected(var outcome)) {
                 return new SnapshotOutcome.Rejected(outcome);
             }
@@ -209,6 +213,13 @@ public class CheckInRewardHandler {
             var currentStreamer = currentStreamerOpt.get();
             if (!currentStreamer.bindingId().equals(expectedBindingId)) {
                 return new SnapshotOutcome.Rejected(streamerChanged());
+            }
+            if (rewards.findByBroadcasterAndReward(currentStreamer.twitchUserId(), selected.id()).isPresent()) {
+                return new SnapshotOutcome.Rejected(alreadyConfigured());
+            }
+            if (rewards.countByBroadcaster(currentStreamer.twitchUserId())
+                    >= CheckInRewardRepository.MAX_REWARDS_PER_BROADCASTER) {
+                return new SnapshotOutcome.Rejected(rewardLimitReached());
             }
             Instant now = clock.instant();
             if (!rewards.insertIfAbsent(
@@ -251,14 +262,16 @@ public class CheckInRewardHandler {
             return invalidDurationDays();
         }
 
-        GuildOperationOutcome<SettingsView> authFailure = authorizeBeforeTx(
+        Inspection authorized = authorizeBeforeTx(
                 command.actor(), command.guildId(), command.expectedEnrollment(), directory);
-        if (authFailure != null) {
-            return authFailure;
+        if (authorized instanceof Inspection.Rejected(var outcome)) {
+            return outcome;
         }
+        String liveGuildOwnerId = ((Inspection.Valid) authorized).guild().ownerId();
 
         SnapshotOutcome written = runBounded(writeTx, () -> {
-            TxAuth verified = verifyInTransaction(command.actor(), command.guildId(), command.expectedEnrollment(), true);
+            TxAuth verified = verifyInTransaction(
+                    command.actor(), command.guildId(), command.expectedEnrollment(), liveGuildOwnerId, true);
             if (verified instanceof TxAuth.Rejected(var outcome)) {
                 return new SnapshotOutcome.Rejected(outcome);
             }
@@ -317,14 +330,16 @@ public class CheckInRewardHandler {
             return invalidRewardId();
         }
 
-        GuildOperationOutcome<SettingsView> authFailure = authorizeBeforeTx(
+        Inspection authorized = authorizeBeforeTx(
                 command.actor(), command.guildId(), command.expectedEnrollment(), directory);
-        if (authFailure != null) {
-            return authFailure;
+        if (authorized instanceof Inspection.Rejected(var outcome)) {
+            return outcome;
         }
+        String liveGuildOwnerId = ((Inspection.Valid) authorized).guild().ownerId();
 
         SnapshotOutcome written = runBounded(writeTx, () -> {
-            TxAuth verified = verifyInTransaction(command.actor(), command.guildId(), command.expectedEnrollment(), true);
+            TxAuth verified = verifyInTransaction(
+                    command.actor(), command.guildId(), command.expectedEnrollment(), liveGuildOwnerId, true);
             if (verified instanceof TxAuth.Rejected(var outcome)) {
                 return new SnapshotOutcome.Rejected(outcome);
             }
@@ -627,17 +642,16 @@ public class CheckInRewardHandler {
         return new SyncSummary(SubscriptionSyncStatus.PENDING, match.lastError());
     }
 
-    private @Nullable GuildOperationOutcome<SettingsView> authorizeBeforeTx(GuildActor actor,
-                                                                            String guildId,
-                                                                            @Nullable UUID expectedEnrollment,
-                                                                            CheckInGuildDirectory directory) {
+    private Inspection authorizeBeforeTx(GuildActor actor,
+                                         String guildId,
+                                         @Nullable UUID expectedEnrollment,
+                                         CheckInGuildDirectory directory) {
         Precheck precheck = precheck(actor, guildId, expectedEnrollment);
         if (precheck instanceof Precheck.Rejected(var outcome)) {
-            return outcome;
+            return new Inspection.Rejected(outcome);
         }
         String expectedAppId = ((Precheck.Valid) precheck).expectedApplicationId();
-        Inspection inspected = inspectAndAuthorize(actor, guildId, expectedAppId, directory);
-        return inspected instanceof Inspection.Rejected(var outcome) ? outcome : null;
+        return inspectAndAuthorize(actor, guildId, expectedAppId, directory);
     }
 
     private Precheck precheck(GuildActor actor, String guildId, @Nullable UUID expectedEnrollment) {
@@ -700,7 +714,9 @@ public class CheckInRewardHandler {
     }
 
     private TxAuth verifyInTransaction(GuildActor actor, String guildId,
-                                       @Nullable UUID expectedEnrollment, boolean lockForWrite) {
+                                       @Nullable UUID expectedEnrollment,
+                                       String liveGuildOwnerId,
+                                       boolean lockForWrite) {
         return switch (actor) {
             case GuildActor.Discord discord -> {
                 if (!configuredGuilds.contains(guildId)) {
@@ -713,11 +729,15 @@ public class CheckInRewardHandler {
                 if (!active) {
                     yield new TxAuth.Rejected(guildNotConfigured());
                 }
-                var accountOpt = rewards.findActiveGuildOwnerAccountId(guildId, targetEnrollment);
-                if (accountOpt.isEmpty()) {
+                var ownerOpt = rewards.findActiveGuildOwner(guildId, targetEnrollment);
+                if (ownerOpt.isEmpty()) {
                     yield new TxAuth.Rejected(guildNotConfigured());
                 }
-                yield new TxAuth.Valid(targetEnrollment, accountOpt.get());
+                var owner = ownerOpt.get();
+                if (!owner.discordId().equals(liveGuildOwnerId)) {
+                    yield new TxAuth.Rejected(ownershipChanged());
+                }
+                yield new TxAuth.Valid(targetEnrollment, owner.accountId());
             }
             case GuildActor.Dashboard dashboard -> {
                 if (lockForWrite) {
@@ -831,6 +851,21 @@ public class CheckInRewardHandler {
                 GuildOperationOutcome.Conflict.Reason.ALREADY_CONFIGURED,
                 "already_configured",
                 "That reward is already configured as a check-in reward.");
+    }
+
+    private static GuildOperationOutcome<SettingsView> rewardLimitReached() {
+        return new GuildOperationOutcome.Conflict<>(
+                GuildOperationOutcome.Conflict.Reason.ALREADY_CONFIGURED,
+                "reward_limit_reached",
+                "At most " + CheckInRewardRepository.MAX_REWARDS_PER_BROADCASTER
+                        + " check-in rewards can be configured per streamer. Remove unused or deleted rewards first.");
+    }
+
+    private static GuildOperationOutcome<SettingsView> ownershipChanged() {
+        return new GuildOperationOutcome.Forbidden<>(
+                GuildOperationOutcome.Forbidden.Reason.NOT_OWNER,
+                "guild_ownership_changed",
+                "Guild ownership changed since enrollment. Detach or release the guild before managing Twitch check-in rewards.");
     }
 
     private static GuildOperationOutcome<SettingsView> rewardNotConfigured() {

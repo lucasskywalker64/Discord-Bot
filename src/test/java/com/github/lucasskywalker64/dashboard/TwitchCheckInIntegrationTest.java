@@ -276,6 +276,13 @@ class TwitchCheckInIntegrationTest {
             JsonNode afterDiscordAdd = JSON.readTree(ownerA.get(app.publicUri(basePath)).body());
             assertEquals(2, afterDiscordAdd.path("configuredRewards").size());
 
+            // 5b. Post-transfer authorization (ADR 0001 / #51): if Discord ownership transfers away from
+            // enrolled OWNER_A without detach/release, neither the new owner nor a guild admin can manage rewards.
+            String transferredOwnerList = dispatchSlashReply(listener, GUILD_A, OWNER_B, OWNER_B, true, "list");
+            assertTrue(transferredOwnerList.contains("Guild ownership changed"), transferredOwnerList);
+            String transferredAdminRemove = dispatchSlashReply(listener, GUILD_A, OWNER_B, ADMIN_A, true, "remove");
+            assertTrue(transferredAdminRemove.contains("Guild ownership changed"), transferredAdminRemove);
+
             // 6. Non-positive modal submission is rejected on edit.
             ActionRow editRow = dispatchSlashComponents(listener, GUILD_A, OWNER_A, ADMIN_A, true, "edit");
             StringSelectMenu editMenu = (StringSelectMenu) editRow.getComponents().getFirst();
@@ -628,9 +635,18 @@ class TwitchCheckInIntegrationTest {
 
             String webhookSecret = app.context.getBean(InstallationConfigurationService.class)
                     .twitchEventSubSettings().webhookSecret();
+            var reconciler = app.context.getBean(EventSubReconciler.class);
             var outboxWorker = app.context.getBean(TwitchChatOutboxWorker.class);
             var redemptions = app.context.getBean(TwitchRedemptionRepository.class);
             var db = app.context.getBean(JdbcTemplate.class);
+
+            // Reconcile explicitly so each broadcaster receives its own remote subscription ID.
+            reconciler.reconcileNow();
+            String oldSubId5001 = db.queryForObject("""
+                    SELECT remote_subscription_id FROM twitch_eventsub_subscription
+                    WHERE subscription_type = ? AND broadcaster_user_id = '5001'
+                    """, String.class, CheckInConstants.EVENT_REDEMPTION_ADD);
+            assertNotNull(oldSubId5001);
 
             // Same viewer (viewer-42) redeems on both streamers -> independent counts and chat targets.
             sendRedemptionWebhook(app, webhookSecret, "msg-a1", "red-a1", "5001", "same-rew-id",
@@ -673,15 +689,16 @@ class TwitchCheckInIntegrationTest {
                     SELECT desired FROM twitch_eventsub_subscription
                     WHERE subscription_type = ? AND broadcaster_user_id = '7001'
                     """, Boolean.class, CheckInConstants.EVENT_REDEMPTION_ADD));
+            reconciler.reconcileNow();
 
             // 3. Historical totals and reward config remain retained under old streamer ID 5001.
             assertEquals(3, redemptions.findCount("5001", "same-rew-id", "viewer-42"));
             assertEquals(1, db.queryForObject(
                     "SELECT COUNT(*) FROM twitch_checkin_reward WHERE broadcaster_user_id = '5001'", Integer.class));
 
-            // 4. Stale EventSub callback for replaced streamer 5001 is ignored (no count increment, no chat).
+            // 4. Stale EventSub callback for replaced streamer 5001 (using old subscription ID) is ignored.
             providers.clearTwitchChatRequests();
-            sendRedemptionWebhook(app, webhookSecret, "msg-a-stale", "red-a-stale", "5001", "same-rew-id",
+            sendRedemptionWebhook(app, webhookSecret, oldSubId5001, "msg-a-stale", "red-a-stale", "5001", "same-rew-id",
                     "Check In", "viewer-42", "bob", "Bob");
             outboxWorker.processOnce();
             assertEquals(3, redemptions.findCount("5001", "same-rew-id", "viewer-42"));
@@ -738,7 +755,25 @@ class TwitchCheckInIntegrationTest {
 
             String webhookSecret = app.context.getBean(InstallationConfigurationService.class)
                     .twitchEventSubSettings().webhookSecret();
+            var reconciler = app.context.getBean(EventSubReconciler.class);
+            var outboxWorker = app.context.getBean(TwitchChatOutboxWorker.class);
             var redemptions = app.context.getBean(TwitchRedemptionRepository.class);
+            var db = app.context.getBean(JdbcTemplate.class);
+
+            // Verify AFTER_COMMIT reauthorization listener commits inside REQUIRES_NEW immediately.
+            db.update("""
+                    UPDATE twitch_eventsub_subscription
+                    SET desired = FALSE, state = 'DELETING'
+                    WHERE subscription_type = ? AND broadcaster_user_id = '5001'
+                    """, CheckInConstants.EVENT_REDEMPTION_ADD);
+            String reauthUrl = startTwitchFlow(app, ownerA, "reauthorize");
+            var reauthResp = ownerA.get(app.publicUri(twitchCallback(reauthUrl, "code-s5001-reauth")));
+            assertEquals(303, reauthResp.statusCode(), () -> "Unexpected status " + reauthResp.statusCode());
+            assertEquals(Boolean.TRUE, db.queryForObject("""
+                    SELECT desired FROM twitch_eventsub_subscription
+                    WHERE subscription_type = ? AND broadcaster_user_id = '5001'
+                    """, Boolean.class, CheckInConstants.EVENT_REDEMPTION_ADD));
+            reconciler.reconcileNow();
 
             // Hammer signed webhook deliveries concurrently with streamer reauthorizations; zero 500s / deadlocks.
             try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -764,6 +799,9 @@ class TwitchCheckInIntegrationTest {
                 f2.get();
             }
             assertEquals(10, redemptions.findCount("5001", "rew-conc", "u1"));
+            // Drain all 10 async outbox deliveries before clearing mock chat requests so none finish late.
+            outboxWorker.processOnce();
+            awaitPendingOutboxCount(db, 0);
 
             // Replacing the installation's Twitch client ID stops old-client redemption callbacks even with same webhook secret.
             assertEquals(200, admin.postJson(app.adminUri("/admin/api/setup/providers"), Map.of(
@@ -781,6 +819,9 @@ class TwitchCheckInIntegrationTest {
             sendRedemptionWebhook(app, webhookSecret, "msg-after-client-change", "red-after-client-change", "5001",
                     "rew-conc", "Check In", "u1", "alice", "Alice");
             assertEquals(10, redemptions.findCount("5001", "rew-conc", "u1"));
+            assertEquals(0, db.queryForObject(
+                    "SELECT COUNT(*) FROM twitch_chat_outbox WHERE redemption_id = 'red-after-client-change'",
+                    Integer.class));
             assertEquals(0, providers.twitchChatRequests().size());
         }
     }
@@ -989,10 +1030,25 @@ class TwitchCheckInIntegrationTest {
     private void sendRedemptionWebhook(RunningApp app, String secret, String messageId, String redemptionId,
                                        String broadcasterId, String rewardId, String rewardTitle,
                                        String userId, String userLogin, String userName) throws Exception {
+        var db = app.context.getBean(JdbcTemplate.class);
+        String storedSubId = db.query("""
+                SELECT remote_subscription_id FROM twitch_eventsub_subscription
+                WHERE subscription_type = ? AND broadcaster_user_id = ?
+                LIMIT 1
+                """, (rs, _) -> rs.getString(1), CheckInConstants.EVENT_REDEMPTION_ADD, broadcasterId)
+                .stream().filter(id -> id != null && !id.isBlank()).findFirst().orElse("sub-1");
+        sendRedemptionWebhook(app, secret, storedSubId, messageId, redemptionId, broadcasterId, rewardId,
+                rewardTitle, userId, userLogin, userName);
+    }
+
+    private void sendRedemptionWebhook(RunningApp app, String secret, String subscriptionId,
+                                       String messageId, String redemptionId,
+                                       String broadcasterId, String rewardId, String rewardTitle,
+                                       String userId, String userLogin, String userName) throws Exception {
         String body = """
                 {
                   "subscription": {
-                    "id": "sub-1",
+                    "id": "%s",
                     "status": "enabled",
                     "type": "channel.channel_points_custom_reward_redemption.add",
                     "version": "1",
@@ -1014,7 +1070,7 @@ class TwitchCheckInIntegrationTest {
                   }
                 }
                 """.formatted(
-                broadcasterId, OAuthCallbackUrls.TWITCH_EVENTSUB_PATH, clock.instant(),
+                subscriptionId, broadcasterId, OAuthCallbackUrls.TWITCH_EVENTSUB_PATH, clock.instant(),
                 redemptionId, broadcasterId, broadcasterId, broadcasterId,
                 userId, userLogin, userName, rewardId, rewardTitle, clock.instant());
 
@@ -1065,6 +1121,20 @@ class TwitchCheckInIntegrationTest {
             Thread.sleep(25);
         }
         assertEquals(expectedAttempts, attempts);
+    }
+
+    private static void awaitPendingOutboxCount(JdbcTemplate db, int expectedPending) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000;
+        Integer count = -1;
+        while (System.currentTimeMillis() < deadline) {
+            count = db.queryForObject(
+                    "SELECT COUNT(*) FROM twitch_chat_outbox WHERE state = 'PENDING'", Integer.class);
+            if (count != null && count == expectedPending) {
+                return;
+            }
+            Thread.sleep(25);
+        }
+        assertEquals(expectedPending, count);
     }
 
     private static void awaitOutboxState(JdbcTemplate db, String redemptionId, String expectedState)

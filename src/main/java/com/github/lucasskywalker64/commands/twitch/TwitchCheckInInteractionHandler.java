@@ -40,8 +40,10 @@ import java.util.concurrent.Executor;
 public class TwitchCheckInInteractionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(TwitchCheckInInteractionHandler.class);
-    private static final int MAX_PENDING_INTERACTIONS = 1024;
-    private static final int MAX_PENDING_PER_GUILD = 32;
+    private static final int MAX_PENDING_SELECTS = 512;
+    private static final int MAX_PENDING_MODALS = 512;
+    private static final int MAX_PENDING_SELECTS_PER_GUILD = 32;
+    private static final int MAX_PENDING_MODALS_PER_GUILD = 32;
     private static final int MAX_SELECT_OPTIONS = 25;
     private static final int MAX_SELECT_ROWS = 5;
     private static final int MAX_SELECT_LABEL = 100;
@@ -72,7 +74,8 @@ public class TwitchCheckInInteractionHandler {
         Instant now = clock.instant();
         pruneExpired(now);
         evictActorPrompts(guildId, actorId, false);
-        if (countForGuild(guildId) >= MAX_PENDING_PER_GUILD || pending.size() >= MAX_PENDING_INTERACTIONS) {
+        if (countForGuild(guildId, false) >= MAX_PENDING_SELECTS_PER_GUILD
+                || countPending(false) >= MAX_PENDING_SELECTS) {
             return List.of();
         }
         int maxChoices = MAX_SELECT_OPTIONS * MAX_SELECT_ROWS;
@@ -184,7 +187,8 @@ public class TwitchCheckInInteractionHandler {
 
         pruneExpired(now);
         evictActorPrompts(state.guildId(), state.actorId(), true);
-        if (countForGuild(state.guildId()) >= MAX_PENDING_PER_GUILD || pending.size() >= MAX_PENDING_INTERACTIONS) {
+        if (countForGuild(state.guildId(), true) >= MAX_PENDING_MODALS_PER_GUILD
+                || countPending(true) >= MAX_PENDING_MODALS) {
             event.reply("Too many check-in prompts are active right now. Try again shortly.").setEphemeral(true).queue();
             return true;
         }
@@ -193,7 +197,10 @@ public class TwitchCheckInInteractionHandler {
         Modal modal = buildConfigModal(modalToken, state.action(), chosen);
         event.replyModal(modal).queue(
                 _ -> {},
-                failure -> log.warn("Failed opening check-in config modal guildId={}", guild.getId(), failure));
+                failure -> {
+                    pending.remove(modalToken);
+                    log.warn("Failed opening check-in config modal guildId={}", guild.getId(), failure);
+                });
         return true;
     }
 
@@ -275,11 +282,11 @@ public class TwitchCheckInInteractionHandler {
     private Modal buildConfigModal(String modalToken, Action action, RewardChoice reward) {
         var requiredBuilder = TextInput.create(CheckInConstants.MODAL_REQUIRED_COUNT_INPUT_ID, TextInputStyle.SHORT)
                 .setRequired(true)
-                .setMaxLength(9)
+                .setMaxLength(10)
                 .setPlaceholder("e.g. 5");
         var durationBuilder = TextInput.create(CheckInConstants.MODAL_DURATION_DAYS_INPUT_ID, TextInputStyle.SHORT)
                 .setRequired(true)
-                .setMaxLength(9)
+                .setMaxLength(10)
                 .setPlaceholder("e.g. 7");
         if (action == Action.EDIT && reward.currentRequiredCount() != null && reward.currentDurationDays() != null) {
             requiredBuilder.setValue(Integer.toString(reward.currentRequiredCount()));
@@ -324,10 +331,22 @@ public class TwitchCheckInInteractionHandler {
         });
     }
 
-    private int countForGuild(String guildId) {
+    private int countPending(boolean modalOnly) {
         int count = 0;
         for (PendingInteraction value : pending.values()) {
-            if (value.guildId().equals(guildId)) {
+            boolean isModal = value.selected() != null;
+            if (isModal == modalOnly) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private int countForGuild(String guildId, boolean modalOnly) {
+        int count = 0;
+        for (PendingInteraction value : pending.values()) {
+            boolean isModal = value.selected() != null;
+            if (isModal == modalOnly && value.guildId().equals(guildId)) {
                 count++;
             }
         }

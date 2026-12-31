@@ -8,6 +8,7 @@ import com.github.lucasskywalker64.guild.twitch.TwitchNotificationOperations.Sub
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService.TwitchEventSubSettings;
 import com.github.lucasskywalker64.twitch.TwitchCapability;
+import com.github.lucasskywalker64.twitch.TwitchChatSender;
 import com.github.lucasskywalker64.twitch.TwitchGrants;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRedemptionHook.PostAction;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.CatalogStatus;
@@ -18,11 +19,26 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.Stream
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerSummary;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.ActiveBroadcasterBinding;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.CheckInRewardRecord;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.GrantHealthRow;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.RedemptionSubscriptionRow;
+import com.github.lucasskywalker64.twitch.checkin.TwitchChatOutboxRepository.OutboxEntry;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubNotification;
+import com.github.lucasskywalker64.twitch.eventsub.EventSubSubscriptionRepository;
+import net.dv8tion.jda.api.Permission;
+import net.dv8tion.jda.api.components.label.Label;
 import net.dv8tion.jda.api.components.selections.StringSelectMenu;
+import net.dv8tion.jda.api.components.textinput.TextInput;
+import net.dv8tion.jda.api.entities.Guild;
+import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.MessageEmbed;
+import net.dv8tion.jda.api.entities.User;
+import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
+import net.dv8tion.jda.api.modals.Modal;
+import net.dv8tion.jda.api.requests.restaction.interactions.ModalCallbackAction;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Clock;
@@ -123,18 +139,32 @@ class CheckInUnitTest {
         UUID accountId = UUID.randomUUID();
         UUID bindingId = UUID.randomUUID();
         UUID grantId = UUID.randomUUID();
+        when(rewards.findByBroadcasterAndReward("5001", "reward-1"))
+                .thenReturn(Optional.of(new CheckInRewardRecord("5001", "reward-1", "Check In", 5, 7, 1)));
+        when(redemptions.recordAndIncrement(any(), any())).thenReturn(OptionalInt.of(1));
 
-        // 1. Twitch client ID replaced -> old grant client mismatch rejected.
+        // 1. Twitch client ID replaced -> old grant client mismatch rejected (all other guards valid).
         var installationReplaced = mockInstallation("client-new");
         when(rewards.lockActiveStreamerByBroadcaster("5001"))
                 .thenReturn(Optional.of(new ActiveBroadcasterBinding(bindingId, accountId, grantId, NOW,
                         "client-old", Set.copyOf(TwitchCapability.primaryStreamerScopes()), TwitchGrants.Status.ACTIVE)));
+        when(rewards.findRedemptionSubscription("5001"))
+                .thenReturn(Optional.of(new RedemptionSubscriptionRow(true, "sub-1", "client-new")));
         var handlerReplaced = new CheckInRedemptionEventHandler(rewards, redemptions, outbox, worker,
                 installationReplaced, List.of(), clock);
         handlerReplaced.handle(sampleNotification("red-client", "sub-1", NOW));
         verify(redemptions, never()).recordAndIncrement(any(), any());
 
-        // 2. Stale subscription ID from prior binding rejected.
+        // 2. Stale subscription client ID rejected even when grant matches current client.
+        when(rewards.lockActiveStreamerByBroadcaster("5001"))
+                .thenReturn(Optional.of(new ActiveBroadcasterBinding(bindingId, accountId, grantId, NOW,
+                        "client-new", Set.copyOf(TwitchCapability.primaryStreamerScopes()), TwitchGrants.Status.ACTIVE)));
+        when(rewards.findRedemptionSubscription("5001"))
+                .thenReturn(Optional.of(new RedemptionSubscriptionRow(true, "sub-1", "client-old")));
+        handlerReplaced.handle(sampleNotification("red-sub-client", "sub-1", NOW));
+        verify(redemptions, never()).recordAndIncrement(any(), any());
+
+        // 3. Stale subscription ID from prior binding rejected (all other guards valid).
         var installation = mockInstallation("client-1");
         when(rewards.lockActiveStreamerByBroadcaster("5001"))
                 .thenReturn(Optional.of(new ActiveBroadcasterBinding(bindingId, accountId, grantId, NOW,
@@ -146,9 +176,135 @@ class CheckInUnitTest {
         handler.handle(sampleNotification("red-sub", "sub-old", NOW));
         verify(redemptions, never()).recordAndIncrement(any(), any());
 
-        // 3. Delayed redemption from before current binding activated is rejected.
+        // 4. Delayed redemption from before current binding activated is rejected (all other guards valid).
         handler.handle(sampleNotification("red-old-ts", "sub-new", NOW.minusSeconds(30)));
         verify(redemptions, never()).recordAndIncrement(any(), any());
+
+        // Positive control: identical fixture with valid client, subscription ID, and timestamp IS counted.
+        handler.handle(sampleNotification("red-valid", "sub-new", NOW));
+        verify(redemptions).recordAndIncrement(any(), eq(NOW));
+    }
+
+    @Test
+    void outboxWorkerIsolatesPerEntryRuntimeExceptions() {
+        var repo = mock(TwitchChatOutboxRepository.class);
+        var sender = mock(TwitchChatSender.class);
+        var txManager = mock(PlatformTransactionManager.class);
+        when(txManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+
+        UUID id1 = UUID.randomUUID();
+        UUID id2 = UUID.randomUUID();
+        UUID accountId = UUID.randomUUID();
+        UUID bindingId = UUID.randomUUID();
+        UUID chatId = UUID.randomUUID();
+        var entry1 = new OutboxEntry(id1, "red-1", accountId, bindingId, chatId, "5001",
+                "first", 0, NOW.plusSeconds(300));
+        var entry2 = new OutboxEntry(id2, "red-2", accountId, bindingId, chatId, "5001",
+                "second", 0, NOW.plusSeconds(300));
+        when(repo.claimDue(any(), any(), eq(20))).thenReturn(List.of(entry1, entry2));
+        when(sender.sendForBinding(accountId, bindingId, chatId, "first"))
+                .thenThrow(new IllegalStateException("simulated failure"));
+        when(sender.sendForBinding(accountId, bindingId, chatId, "second"))
+                .thenReturn(new TwitchChatSender.SendResult.Sent("msg-2", "5001", "5001"));
+
+        var worker = new TwitchChatOutboxWorker(repo, sender, Runnable::run, txManager, clock);
+        worker.processOnce();
+
+        verify(repo).markSent(id2, NOW);
+        verify(repo, never()).markSent(eq(id1), any());
+    }
+
+    @Test
+    void reconcileDesiredSubscriptionsPaginatesWithoutDroppingHealthyStreamersBeyondFirstPage() {
+        var rewards = mock(CheckInRewardRepository.class);
+        var outbox = mock(TwitchChatOutboxRepository.class);
+        var subscriptions = mock(EventSubSubscriptionRepository.class);
+        var installation = mockInstallation("client-1");
+        var txManager = mock(PlatformTransactionManager.class);
+        when(txManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+
+        Set<String> validScopes = Set.copyOf(TwitchCapability.primaryStreamerScopes());
+        // Missing candidates paginated across 2 pages of size 2:
+        // Page 1 has broadcaster 1001 (missing scope) and 1002 (eligible) -> cursor advances to "1002".
+        // Page 2 has broadcaster 1003 (eligible) -> must be ensured desired!
+        when(rewards.findMissingRedemptionSubCandidates("client-1", "", 2)).thenReturn(List.of(
+                new GrantHealthRow("1001", "client-1", Set.of(), TwitchGrants.Status.ACTIVE),
+                new GrantHealthRow("1002", "client-1", validScopes, TwitchGrants.Status.ACTIVE)));
+        when(rewards.findMissingRedemptionSubCandidates("client-1", "1002", 2)).thenReturn(List.of(
+                new GrantHealthRow("1003", "client-1", validScopes, TwitchGrants.Status.ACTIVE)));
+
+        // Desired candidates paginated across 2 pages of size 2:
+        // Page 1: 2001 (ineligible: no active link) and 2002 (healthy).
+        // Page 2: 2003 (healthy, beyond page 1) -> must NOT be marked undesired!
+        when(rewards.findDesiredRedemptionSubCandidates("", 2)).thenReturn(List.of(
+                new GrantHealthRow("2001", null, Set.of(), null),
+                new GrantHealthRow("2002", "client-1", validScopes, TwitchGrants.Status.ACTIVE)));
+        when(rewards.findDesiredRedemptionSubCandidates("2002", 2)).thenReturn(List.of(
+                new GrantHealthRow("2003", "client-1", validScopes, TwitchGrants.Status.ACTIVE)));
+
+        var lifecycle = new CheckInRedemptionLifecycle(rewards, outbox, subscriptions, installation, txManager, clock);
+        lifecycle.reconcileDesiredSubscriptions(2);
+
+        verify(subscriptions, never()).ensureDesired(any(), any(), eq("1001"), any(), any());
+        verify(subscriptions).ensureDesired(CheckInConstants.EVENT_REDEMPTION_ADD, CheckInConstants.EVENT_VERSION_1,
+                "1002", Map.of("broadcaster_user_id", "1002"), NOW);
+        verify(subscriptions).ensureDesired(CheckInConstants.EVENT_REDEMPTION_ADD, CheckInConstants.EVENT_VERSION_1,
+                "1003", Map.of("broadcaster_user_id", "1003"), NOW);
+        verify(subscriptions).markUndesired(CheckInConstants.EVENT_REDEMPTION_ADD,
+                Map.of("broadcaster_user_id", "2001"), NOW);
+        verify(subscriptions, never()).markUndesired(CheckInConstants.EVENT_REDEMPTION_ADD,
+                Map.of("broadcaster_user_id", "2002"), NOW);
+        verify(subscriptions, never()).markUndesired(CheckInConstants.EVENT_REDEMPTION_ADD,
+                Map.of("broadcaster_user_id", "2003"), NOW);
+    }
+
+    @Test
+    void reservesModalCapacityFor32DistinctPickersAndAllows10DigitInputs() {
+        var handler = new TwitchCheckInInteractionHandler(
+                mock(CheckInRewardHandler.class), Runnable::run, Clock.fixed(NOW, ZoneOffset.UTC));
+        UUID enrollment = UUID.randomUUID();
+        UUID bindingId = UUID.randomUUID();
+        var bigChoice = new RewardChoice("rew-big", "Big Reward", "100 pts", 1_000_000_000, 1_000_000_000, 1);
+
+        String lastCustomId = null;
+        for (int actor = 1; actor <= 32; actor++) {
+            var rows = handler.createSelectPrompt(Action.EDIT, "111", "actor-" + actor,
+                    enrollment, bindingId, List.of(bigChoice), "Choose");
+            assertEquals(1, rows.size());
+            lastCustomId = ((StringSelectMenu) rows.getFirst().getComponents().getFirst()).getCustomId();
+        }
+
+        // All 32 picker slots are full in guild 111, yet an existing picker can still open its modal.
+        var guild = mock(Guild.class);
+        when(guild.getId()).thenReturn("111");
+        when(guild.getOwnerIdLong()).thenReturn(1L);
+        var user = mock(User.class);
+        when(user.getId()).thenReturn("actor-32");
+        var member = mock(Member.class);
+        when(member.hasPermission(Permission.ADMINISTRATOR)).thenReturn(true);
+        var selectEvent = mock(StringSelectInteractionEvent.class);
+        when(selectEvent.getComponentId()).thenReturn(lastCustomId);
+        when(selectEvent.getGuild()).thenReturn(guild);
+        when(selectEvent.getUser()).thenReturn(user);
+        when(selectEvent.getMember()).thenReturn(member);
+        when(selectEvent.getValues()).thenReturn(List.of("rew-big"));
+        var modalAction = mock(ModalCallbackAction.class);
+        when(selectEvent.replyModal(any(Modal.class))).thenReturn(modalAction);
+
+        assertTrue(handler.handleStringSelect(selectEvent, enrollment));
+        var modalCaptor = ArgumentCaptor.forClass(Modal.class);
+        verify(selectEvent).replyModal(modalCaptor.capture());
+        Modal modal = modalCaptor.getValue();
+        List<TextInput> inputs = modal.getComponents().stream()
+                .map(c -> (TextInput) ((Label) c).getChild())
+                .toList();
+        assertEquals(2, inputs.size());
+        assertEquals(10, inputs.get(0).getMaxLength());
+        assertEquals(10, inputs.get(1).getMaxLength());
+        assertEquals("1000000000", inputs.get(0).getValue());
+        assertEquals("1000000000", inputs.get(1).getValue());
     }
 
     @Test

@@ -83,7 +83,11 @@ public class TwitchChatOutboxWorker {
             return repository.claimDue(now, now.plus(CheckInConstants.CHAT_OUTBOX_LEASE), BATCH_SIZE);
         }));
         for (OutboxEntry entry : claimed) {
-            deliver(entry);
+            try {
+                deliver(entry);
+            } catch (RuntimeException failure) {
+                log.warn("Twitch chat outbox delivery failed outboxId={}", entry.id(), failure);
+            }
         }
     }
 

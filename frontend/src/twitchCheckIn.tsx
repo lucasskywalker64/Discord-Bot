@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Panel } from "./dashboard";
 
@@ -87,6 +87,10 @@ function errorMessage(status: number, body: ErrorBody, fallback: string): string
       return body.message || "Channel Points custom rewards are only available to Twitch Affiliates and Partners.";
     case "already_configured":
       return body.message || "That reward is already configured as a check-in reward.";
+    case "reward_limit_reached":
+      return body.message || "Too many check-in rewards are configured. Remove unused or deleted rewards first.";
+    case "guild_ownership_changed":
+      return body.message || "Guild ownership changed since enrollment. Detach or release the guild first.";
     case "reward_not_configured":
       return body.message || "That check-in reward is no longer configured.";
     case "invalid_reward":
@@ -167,11 +171,20 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
+  const loadGenerationRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      onBusyChange?.(false);
+    };
+  }, [onBusyChange]);
 
   useEffect(() => {
     let active = true;
+    loadGenerationRef.current += 1;
     async function load() {
       setGuildState("loading");
       setLoadError("");
@@ -275,6 +288,7 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
     }
     const chosenTitle = settings.availableRewards.find(r => r.rewardId === selectedRewardId)?.title ?? selectedRewardId;
 
+    const generation = loadGenerationRef.current;
     await runAction(async () => {
       const response = await fetch(
         `/dashboard/api/guilds/${encodeURIComponent(settings.guildId)}/settings/twitch/check-in`,
@@ -293,13 +307,23 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
           }),
         }
       );
+      if (!mountedRef.current) return;
       if (response.status === 401) return location.reload();
+      if (generation !== loadGenerationRef.current) {
+        setRevision(v => v + 1);
+        return;
+      }
       if (!response.ok) {
         const body = await readError(response);
         setActionError(errorMessage(response.status, body, "Could not add check-in reward. Try again."));
         return;
       }
       const updated = await response.json() as CheckInSettings;
+      if (!mountedRef.current) return;
+      if (generation !== loadGenerationRef.current) {
+        setRevision(v => v + 1);
+        return;
+      }
       applyUpdatedSettings(updated);
       setNotice(`Added check-in reward "${chosenTitle}".`);
     }, "Could not add check-in reward. Try again.");
@@ -328,6 +352,7 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
       return;
     }
 
+    const generation = loadGenerationRef.current;
     await runAction(async () => {
       const response = await fetch(
         `/dashboard/api/guilds/${encodeURIComponent(settings.guildId)}/settings/twitch/check-in/${encodeURIComponent(reward.rewardId)}`,
@@ -346,13 +371,23 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
           }),
         }
       );
+      if (!mountedRef.current) return;
       if (response.status === 401) return location.reload();
+      if (generation !== loadGenerationRef.current) {
+        setRevision(v => v + 1);
+        return;
+      }
       if (!response.ok) {
         const body = await readError(response);
         setActionError(errorMessage(response.status, body, "Could not update check-in reward. Try again."));
         return;
       }
       const updated = await response.json() as CheckInSettings;
+      if (!mountedRef.current) return;
+      if (generation !== loadGenerationRef.current) {
+        setRevision(v => v + 1);
+        return;
+      }
       applyUpdatedSettings(updated);
       setEditingId(null);
       setNotice(`Updated check-in reward "${reward.title}".`);
@@ -361,6 +396,7 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
 
   async function removeReward(reward: ConfiguredReward) {
     if (!settings || !settings.streamer) return;
+    const generation = loadGenerationRef.current;
     await runAction(async () => {
       const params = new URLSearchParams({
         enrollment: settings.enrollment,
@@ -373,13 +409,23 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
           headers: { "X-CSRF-TOKEN": csrf },
         }
       );
+      if (!mountedRef.current) return;
       if (response.status === 401) return location.reload();
+      if (generation !== loadGenerationRef.current) {
+        setRevision(v => v + 1);
+        return;
+      }
       if (!response.ok) {
         const body = await readError(response);
         setActionError(errorMessage(response.status, body, "Could not remove check-in reward. Try again."));
         return;
       }
       const updated = await response.json() as CheckInSettings;
+      if (!mountedRef.current) return;
+      if (generation !== loadGenerationRef.current) {
+        setRevision(v => v + 1);
+        return;
+      }
       applyUpdatedSettings(updated);
       setConfirmRemoveId(null);
       if (editingId === reward.rewardId) setEditingId(null);
