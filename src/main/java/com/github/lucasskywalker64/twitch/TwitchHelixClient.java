@@ -17,7 +17,6 @@ import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
-import java.net.ConnectException;
 import java.net.http.HttpClient;
 import java.time.Clock;
 import java.time.Duration;
@@ -376,15 +375,19 @@ public class TwitchHelixClient {
             return switch (error.getStatusCode().value()) {
                 case 400 -> new ShoutoutResult.OfflineOrBadRequest();
                 case 401 -> new ShoutoutResult.Unauthorized();
-                case 429 -> new ShoutoutResult.RateLimited(
-                        TwitchChatClient.parseRetryAfter(error.getResponseHeaders(), clock),
-                        TwitchChatClient.parseReset(error.getResponseHeaders()));
+                case 429 -> {
+                    var headers = error.getResponseHeaders();
+                    // The general Helix bucket does not measure broadcaster or target shoutout cooldowns.
+                    var reset = headers != null && "0".equals(headers.getFirst("Ratelimit-Remaining"))
+                            ? TwitchChatClient.parseReset(headers) : null;
+                    yield new ShoutoutResult.RateLimited(TwitchChatClient.parseRetryAfter(headers, clock), reset);
+                }
                 default -> new ShoutoutResult.Rejected();
             };
         } catch (HttpServerErrorException.ServiceUnavailable _) {
             return new ShoutoutResult.TransientFailure();
         } catch (ResourceAccessException failure) {
-            return failure.getCause() instanceof ConnectException
+            return TwitchChatClient.connectionFailedBeforeDispatch(failure)
                     ? new ShoutoutResult.TransientFailure() : new ShoutoutResult.DeliveryUnconfirmed();
         } catch (RestClientException _) {
             return new ShoutoutResult.DeliveryUnconfirmed();

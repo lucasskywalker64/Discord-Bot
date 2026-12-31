@@ -7,8 +7,10 @@ import com.github.lucasskywalker64.twitch.StreamerLifecycleHook;
 import com.github.lucasskywalker64.twitch.TwitchCapability;
 import com.github.lucasskywalker64.twitch.TwitchHelixClient;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubSubscriptionRepository;
+import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -18,12 +20,13 @@ import org.springframework.web.client.RestClientException;
 
 import java.sql.Timestamp;
 import java.time.Clock;
-import java.time.temporal.ChronoUnit;
+import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
 @Component
+@DependsOnDatabaseInitialization
 public class ShoutoutLifecycle implements StreamerLifecycleHook, ChatLifecycleHook {
 
     private static final Logger log = LoggerFactory.getLogger(ShoutoutLifecycle.class);
@@ -50,6 +53,12 @@ public class ShoutoutLifecycle implements StreamerLifecycleHook, ChatLifecycleHo
         this.tx = new TransactionTemplate(transactions);
         this.tx.setTimeout(5);
         this.clock = clock;
+    }
+
+    @PostConstruct
+    void invalidatePersistedSessions() {
+        // A live stream may have ended while this process was offline.
+        db.update("UPDATE twitch_shoutout_session SET twitch_revision = -1");
     }
 
     @Override
@@ -126,26 +135,34 @@ public class ShoutoutLifecycle implements StreamerLifecycleHook, ChatLifecycleHo
             var observedAt = clock.instant();
             var stream = helix.lookupStreamByUserId(candidate.broadcasterId())
                     .filter(item -> item.userId().equals(candidate.broadcasterId()) && "live".equals(item.type()));
-            // Twitch stream start times have second precision. Accept a go-live in the observation's second.
-            var boundary = stream.map(TwitchHelixClient.HelixStream::startedAt)
-                    .orElse(observedAt.truncatedTo(ChronoUnit.SECONDS).minusMillis(1));
+            String streamId = stream.map(TwitchHelixClient.HelixStream::id).orElse(null);
+            // An empty Helix response cannot supply a reliable timestamp for going offline.
+            var boundary = stream.map(item -> item.startedAt() == null ? observedAt : item.startedAt())
+                    .orElse(Instant.EPOCH);
             db.update("""
                     WITH observed AS (
-                        INSERT INTO twitch_shoutout_session (binding_id, stream_id, boundary_at, twitch_revision)
-                        SELECT l.binding_id, ?, ?, i.twitch_oauth_revision
+                        INSERT INTO twitch_shoutout_session
+                            (binding_id, stream_id, boundary_at, twitch_revision, helix_offline)
+                        SELECT l.binding_id, ?, ?, i.twitch_oauth_revision, ?
                         FROM streamer_link l CROSS JOIN installation_configuration i
                         WHERE l.binding_id = ? AND l.state = 'ACTIVE'
                           AND i.twitch_enabled AND i.twitch_oauth_revision = ?
                         ON CONFLICT (binding_id) DO UPDATE SET stream_id = excluded.stream_id,
-                            boundary_at = excluded.boundary_at, twitch_revision = excluded.twitch_revision
+                            boundary_at = CASE WHEN excluded.helix_offline THEN twitch_shoutout_session.boundary_at
+                                ELSE excluded.boundary_at END,
+                            twitch_revision = excluded.twitch_revision,
+                            helix_offline = excluded.helix_offline
+                                AND (twitch_shoutout_session.helix_offline OR twitch_shoutout_session.stream_id IS NOT NULL)
                         WHERE twitch_shoutout_session.twitch_revision < excluded.twitch_revision
-                        RETURNING binding_id, stream_id
+                          AND (excluded.helix_offline OR excluded.boundary_at >= twitch_shoutout_session.boundary_at)
+                        RETURNING binding_id, stream_id, boundary_at
+                    ), obsolete_chat AS (
+                        DELETE FROM twitch_chat_shoutout q USING observed s
+                        WHERE q.binding_id = s.binding_id AND s.stream_id IS NOT NULL AND q.stream_id <> s.stream_id
                     )
-                    DELETE FROM twitch_chat_shoutout q USING observed s
-                    WHERE q.binding_id = s.binding_id AND q.stream_id IS DISTINCT FROM s.stream_id
-                    """, stream.map(TwitchHelixClient.HelixStream::id).orElse(null),
-                    Timestamp.from(boundary),
-                    candidate.bindingId(), revision);
+                    DELETE FROM twitch_raid_shoutout q USING observed s
+                    WHERE q.binding_id = s.binding_id AND (s.stream_id IS NULL OR q.received_at < s.boundary_at)
+                    """, streamId, Timestamp.from(boundary), streamId == null, candidate.bindingId(), revision);
         } catch (RestClientException _) {
             log.warn("Twitch stream lookup failed while initializing shoutouts bindingId={}", candidate.bindingId());
         }

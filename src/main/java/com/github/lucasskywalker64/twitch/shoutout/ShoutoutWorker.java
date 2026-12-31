@@ -1,5 +1,6 @@
 package com.github.lucasskywalker64.twitch.shoutout;
 
+import com.github.lucasskywalker64.twitch.TwitchCapability;
 import com.github.lucasskywalker64.twitch.TwitchChatSender;
 import com.github.lucasskywalker64.twitch.TwitchChatSender.SendResult;
 import com.github.lucasskywalker64.twitch.TwitchGrants;
@@ -52,6 +53,8 @@ public class ShoutoutWorker {
         for (var entry : db.query("""
                 SELECT q.binding_id, q.stream_id, q.chatter_login, q.assignment_id, q.attempts, l.account_id
                 FROM twitch_chat_shoutout q JOIN streamer_link l ON l.binding_id = q.binding_id
+                JOIN twitch_shoutout_session s ON s.binding_id = q.binding_id AND s.stream_id = q.stream_id
+                JOIN installation_configuration i ON i.twitch_enabled AND i.twitch_oauth_revision = s.twitch_revision
                 WHERE l.state = 'ACTIVE' AND q.due_at <= ? AND q.expires_at > ?
                 ORDER BY q.due_at LIMIT ?
                 """, (rs, _) -> new ChatEntry(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3),
@@ -66,7 +69,10 @@ public class ShoutoutWorker {
         for (var entry : db.query("""
                 SELECT q.message_id, q.binding_id, q.raider_id, q.attempts, l.twitch_user_id, l.grant_id
                 FROM twitch_raid_shoutout q JOIN streamer_link l ON l.binding_id = q.binding_id
+                JOIN twitch_shoutout_session s ON s.binding_id = q.binding_id
+                JOIN installation_configuration i ON i.twitch_enabled AND i.twitch_oauth_revision = s.twitch_revision
                 WHERE l.state = 'ACTIVE' AND q.due_at <= ? AND q.expires_at > ?
+                  AND s.stream_id IS NOT NULL AND s.boundary_at <= q.received_at
                 ORDER BY q.due_at LIMIT ?
                 """, (rs, _) -> new RaidEntry(rs.getString(1), rs.getObject(2, UUID.class), rs.getString(3),
                 rs.getInt(4), rs.getString(5), rs.getObject(6, UUID.class)), now, now, BATCH_SIZE)) {
@@ -206,7 +212,14 @@ public class ShoutoutWorker {
             }
             var retry = helix.sendShoutout(refreshed, entry.broadcasterId(), entry.raiderId(), clock);
             if (retry instanceof ShoutoutResult.Unauthorized && refreshed instanceof TokenResult.Available latest) {
-                grants.verifyRejectedToken(entry.grantId(), latest.accessToken());
+                return switch (grants.verifyRejectedToken(entry.grantId(), latest.accessToken())) {
+                    case TokenResult.TemporarilyUnavailable _ -> new ShoutoutResult.TransientFailure();
+                    case TokenResult.Available(_, _, var scopes) ->
+                            TwitchCapability.RAID_SHOUTOUTS.isSatisfiedBy(scopes)
+                                    ? new ShoutoutResult.TransientFailure()
+                                    : new ShoutoutResult.ReauthorizationRequired();
+                    default -> new ShoutoutResult.ReauthorizationRequired();
+                };
             }
             return retry;
         }
@@ -219,8 +232,10 @@ public class ShoutoutWorker {
                     SELECT 1 FROM twitch_raid_shoutout q
                     JOIN streamer_link l ON l.binding_id = q.binding_id AND l.state = 'ACTIVE'
                     JOIN twitch_grant g ON g.id = l.grant_id AND g.status = 'ACTIVE'
+                    JOIN twitch_shoutout_session s ON s.binding_id = q.binding_id
                     JOIN installation_configuration i ON i.twitch_enabled AND i.twitch_client_id = g.twitch_client_id
-                    WHERE q.message_id = ? AND q.expires_at > ?
+                    WHERE q.message_id = ? AND q.expires_at > ? AND s.twitch_revision = i.twitch_oauth_revision
+                      AND s.stream_id IS NOT NULL AND s.boundary_at <= q.received_at
                       AND regexp_split_to_array(g.scopes, '\\s+') @> ARRAY['moderator:manage:shoutouts']
                 )
                 """, Boolean.class, entry.messageId(), Timestamp.from(clock.instant())));

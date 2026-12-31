@@ -191,6 +191,13 @@ public final class ProviderTestServer implements AutoCloseable {
             try (request) {
                 var received = receive(request);
                 twitchShoutoutRequests.add(received);
+                String authorization = received.authorization();
+                var token = authorization != null && authorization.startsWith("Bearer ")
+                        ? twitchTokens.get(authorization.substring("Bearer ".length())) : null;
+                if (token == null || !token.clientId().equals(request.getRequestHeaders().getFirst("Client-Id"))) {
+                    send(request, "{}", 401);
+                    return;
+                }
                 var response = twitchShoutoutHandler.apply(received);
                 response.headers().forEach((name, value) -> request.getResponseHeaders().set(name, value));
                 send(request, response.body(), response.status());

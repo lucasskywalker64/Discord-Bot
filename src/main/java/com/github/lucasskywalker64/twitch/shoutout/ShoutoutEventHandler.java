@@ -86,7 +86,7 @@ class ShoutoutEventHandler implements EventSubNotificationHandler {
                 SELECT l.binding_id, l.account_id, l.updated_at, g.status, g.twitch_client_id, g.scopes
                 FROM streamer_link l JOIN twitch_grant g ON g.id = l.grant_id
                 WHERE l.twitch_user_id = ? AND l.state = 'ACTIVE'
-                FOR UPDATE OF l
+                FOR UPDATE OF l FOR SHARE OF g
                 """, (rs, _) -> new Active(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
                 rs.getTimestamp(3).toInstant(), "ACTIVE".equals(rs.getString(4)), rs.getString(5),
                 TwitchCapability.parseScopes(rs.getString(6))), broadcasterId).stream().findFirst().orElse(null);
@@ -123,14 +123,16 @@ class ShoutoutEventHandler implements EventSubNotificationHandler {
                 INSERT INTO twitch_shoutout_session (binding_id, stream_id, boundary_at, twitch_revision)
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT (binding_id) DO UPDATE SET stream_id = excluded.stream_id,
-                    boundary_at = excluded.boundary_at, twitch_revision = excluded.twitch_revision
+                    boundary_at = excluded.boundary_at, twitch_revision = excluded.twitch_revision, helix_offline = FALSE
                 WHERE (twitch_shoutout_session.boundary_at < excluded.boundary_at
                     OR (twitch_shoutout_session.boundary_at = excluded.boundary_at
-                        AND excluded.stream_id IS NULL AND twitch_shoutout_session.stream_id IS NOT NULL))
+                        AND ((excluded.stream_id IS NULL AND twitch_shoutout_session.stream_id IS NOT NULL)
+                            OR (excluded.stream_id IS NOT NULL AND twitch_shoutout_session.helix_offline))))
                   AND (excluded.stream_id IS NULL OR twitch_shoutout_session.stream_id IS DISTINCT FROM excluded.stream_id)
                 """, bindingId, stream, Timestamp.from(boundary), revision);
         if (changed == 1) {
-            db.update("DELETE FROM twitch_chat_shoutout WHERE binding_id = ?", bindingId);
+            db.update("DELETE FROM twitch_chat_shoutout WHERE binding_id = ? AND stream_id IS DISTINCT FROM ?",
+                    bindingId, stream);
             if (stream == null) {
                 db.update("DELETE FROM twitch_raid_shoutout WHERE binding_id = ?", bindingId);
             } else {
@@ -159,13 +161,16 @@ class ShoutoutEventHandler implements EventSubNotificationHandler {
                 SELECT s.binding_id, s.stream_id, c.chatter_login, a.assignment_id, sc.shoutout_pause_generation, ?, ?
                 FROM twitch_shoutout_session s
                 JOIN chat_assignment a ON a.streamer_binding_id = s.binding_id AND a.assignment_id = ?
+                JOIN twitch_grant g ON g.id = a.grant_id AND g.status = 'ACTIVE' AND g.twitch_client_id = ?
                 LEFT JOIN shared_chat_account sc ON a.mode = 'SHARED' AND sc.grant_id = a.grant_id
                 CROSS JOIN twitch_auto_shoutout c
                 WHERE s.binding_id = ? AND s.stream_id IS NOT NULL AND s.boundary_at <= ? AND s.twitch_revision = ?
                   AND c.account_id = ? AND c.chatter_login = ? AND (a.mode <> 'SHARED' OR sc.enabled)
+                  AND regexp_split_to_array(g.scopes, '\\s+') @> ARRAY['user:write:chat']
+                FOR SHARE OF g
                 ON CONFLICT DO NOTHING
                 """, Timestamp.from(clock.instant()), Timestamp.from(expiresAt), assignment.assignmentId(),
-                active.bindingId(), Timestamp.from(receivedAt), revision, active.accountId(), login);
+                active.clientId(), active.bindingId(), Timestamp.from(receivedAt), revision, active.accountId(), login);
     }
 
     private void handleRaid(UUID bindingId, String broadcasterId, EventSubNotification notification, long revision) {

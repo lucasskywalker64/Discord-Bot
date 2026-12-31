@@ -8,7 +8,8 @@ CREATE TABLE twitch_shoutout_session (
     binding_id UUID PRIMARY KEY REFERENCES streamer_link(binding_id) ON DELETE CASCADE,
     stream_id TEXT,
     boundary_at TIMESTAMPTZ NOT NULL,
-    twitch_revision BIGINT NOT NULL
+    twitch_revision BIGINT NOT NULL,
+    helix_offline BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 CREATE TABLE twitch_chat_shoutout (
@@ -47,7 +48,7 @@ CREATE TABLE twitch_raid_shoutout_cooldown (
 
 -- Retire pending work in the same transaction that disables the sender or removes its scopes.
 -- Keep the once-per-stream claim even if authorization is restored during that stream.
-CREATE FUNCTION cancel_chat_shoutouts_on_grant_change() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+CREATE FUNCTION cancel_shoutouts_on_grant_change() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     UPDATE twitch_chat_shoutout q
     SET due_at = NULL, expires_at = '-infinity'
@@ -59,6 +60,11 @@ BEGIN
         OR (l.grant_id = NEW.id AND (
                 NEW.status <> 'ACTIVE' OR NEW.twitch_client_id <> OLD.twitch_client_id
                 OR NOT (regexp_split_to_array(NEW.scopes, '\s+') @> ARRAY['user:read:chat', 'user:bot']))));
+    DELETE FROM twitch_raid_shoutout r
+    USING streamer_link l
+    WHERE l.binding_id = r.binding_id AND l.grant_id = NEW.id
+      AND (NEW.status <> 'ACTIVE' OR NEW.twitch_client_id <> OLD.twitch_client_id
+           OR NOT (regexp_split_to_array(NEW.scopes, '\s+') @> ARRAY['moderator:manage:shoutouts']));
     RETURN NEW;
 END;
 $$;
@@ -67,7 +73,7 @@ CREATE TRIGGER twitch_shoutout_grant_change
 AFTER UPDATE OF status, scopes, twitch_client_id ON twitch_grant
 FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status OR OLD.scopes IS DISTINCT FROM NEW.scopes
                    OR OLD.twitch_client_id IS DISTINCT FROM NEW.twitch_client_id)
-EXECUTE FUNCTION cancel_chat_shoutouts_on_grant_change();
+EXECUTE FUNCTION cancel_shoutouts_on_grant_change();
 
 ALTER TABLE shared_chat_account ADD COLUMN shoutout_pause_generation BIGINT NOT NULL DEFAULT 0;
 
