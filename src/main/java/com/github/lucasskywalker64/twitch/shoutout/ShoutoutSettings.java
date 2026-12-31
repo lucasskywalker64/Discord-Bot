@@ -3,6 +3,7 @@ package com.github.lucasskywalker64.twitch.shoutout;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.GuildActor;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
+import com.github.lucasskywalker64.guild.GuildConfigurationRepository.ClaimInfo;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome.Conflict;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome.Forbidden;
@@ -25,6 +26,7 @@ import java.time.Clock;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
@@ -58,19 +60,13 @@ public class ShoutoutSettings {
     public GuildOperationOutcome<View> execute(GuildActor actor, String guildId, CheckInGuildDirectory directory,
                                                Operation operation, List<String> names, boolean confirmed) {
         try {
-            String applicationId = null;
-            if (actor instanceof GuildActor.Dashboard dashboard) {
-                if (!configurations.hasActiveDashboardSession(
-                        dashboard.accountId(), dashboard.loginVersion(), dashboard.sessionId(), clock.instant())) {
-                    return staleSession();
-                }
-                var claim = configurations.findClaim(dashboard.accountId(), guildId).orElse(null);
-                if (claim == null || !"ACTIVE".equals(claim.state())) {
-                    return notEnrolled();
-                }
-                applicationId = claim.applicationId();
+            DashboardAccess access = actor instanceof GuildActor.Dashboard dashboard
+                    ? dashboardAccess(dashboard, guildId) : new DashboardAccess(null, null);
+            if (access.rejection() != null) {
+                return access.rejection();
             }
-            var lookup = directory.inspect(guildId, applicationId);
+            var expectedClaim = access.claim();
+            var lookup = directory.inspect(guildId, expectedClaim == null ? null : expectedClaim.applicationId());
             if (lookup instanceof CheckInGuildDirectory.LookupResult.Unavailable) {
                 return new Unavailable<>(Unavailable.Reason.DISCORD, "discord_unavailable",
                         "Discord could not verify guild ownership. Try again shortly.");
@@ -84,7 +80,7 @@ public class ShoutoutSettings {
                 return new Forbidden<>(Forbidden.Reason.NOT_AUTHORIZED, "not_authorized",
                         "You do not have permission to manage shoutouts for this guild.");
             }
-            return tx.execute(_ -> apply(actor, guildId, guild.ownerId(), operation, names, confirmed));
+            return tx.execute(_ -> apply(actor, guildId, guild.ownerId(), expectedClaim, operation, names, confirmed));
         } catch (DataAccessException | TransactionException failure) {
             log.warn("Shoutout configuration failed guildId={}", guildId, failure);
             return new Unavailable<>(Unavailable.Reason.STORAGE, "storage_unavailable",
@@ -92,8 +88,23 @@ public class ShoutoutSettings {
         }
     }
 
+    private DashboardAccess dashboardAccess(GuildActor.Dashboard dashboard, String guildId) {
+        return Objects.requireNonNull(tx.execute(_ -> {
+            if (!configurations.hasActiveDashboardSession(
+                    dashboard.accountId(), dashboard.loginVersion(), dashboard.sessionId(), clock.instant())) {
+                return new DashboardAccess(null, staleSession());
+            }
+            var claim = configurations.findClaim(dashboard.accountId(), guildId).orElse(null);
+            if (claim == null || !"ACTIVE".equals(claim.state())) {
+                return new DashboardAccess(null, notEnrolled());
+            }
+            return new DashboardAccess(claim, null);
+        }));
+    }
+
     private GuildOperationOutcome<View> apply(GuildActor actor, String guildId, String liveOwnerId,
-                                              Operation operation, List<String> rawNames, boolean confirmed) {
+                                              @Nullable ClaimInfo expectedClaim, Operation operation,
+                                              List<String> rawNames, boolean confirmed) {
         UUID accountId;
         if (actor instanceof GuildActor.Dashboard dashboard) {
             accountId = configurations.lockDashboardAccount(
@@ -113,7 +124,11 @@ public class ShoutoutSettings {
                 || configurations.owned(guildId, accountId, claim.enrollment()).isEmpty()) {
             return notEnrolled();
         }
-        if (configuredGuilds.missing(guildId)) {
+        if (expectedClaim != null && !expectedClaim.equals(claim)) {
+            return new Conflict<>(Conflict.Reason.STALE_ENROLLMENT, "stale_enrollment",
+                    "Guild enrollment changed. Reload and try again.");
+        }
+        if (actor instanceof GuildActor.Discord && configuredGuilds.missing(guildId)) {
             return new Conflict<>(Conflict.Reason.BOT_ABSENT, "bot_absent",
                     "Invite the bot to manage shoutouts for this guild.");
         }
@@ -203,6 +218,8 @@ public class ShoutoutSettings {
     private static GuildOperationOutcome<View> staleSession() {
         return new GuildOperationOutcome.Unauthenticated<>("stale_session", "Sign in again to manage shoutouts.");
     }
+
+    private record DashboardAccess(@Nullable ClaimInfo claim, @Nullable GuildOperationOutcome<View> rejection) {}
 
     public enum Operation { DISPLAY, ADD, REMOVE, REMOVE_ALL }
 

@@ -46,7 +46,7 @@ function PublicDashboard() {
   const [twitchNotificationsBusy, setTwitchNotificationsBusy] = useState(false);
   const [twitchPanelBusy, setTwitchPanelBusy] = useState(false);
   const [twitchCheckInBusy, setTwitchCheckInBusy] = useState(false);
-  const [twitchCheckInRev, setTwitchCheckInRev] = useState(0);
+  const [twitchRevision, setTwitchRevision] = useState(0);
   const [twitchShoutoutsBusy, setTwitchShoutoutsBusy] = useState(false);
   const [error, setError] = useState("");
   const [active, setActive] = useState<"guild" | "general" | "reaction-roles" | "tickets" | "twitch" | "youtube" | "account">(() => {
@@ -206,10 +206,10 @@ function PublicDashboard() {
         onBusyChange={setTwitchNotificationsBusy} />
       <TwitchPanel csrf={session.csrfToken} initialOutcome={twitchOutcome}
         onClearOutcome={clearTwitchOutcome} onBusyChange={setTwitchPanelBusy}
-        onStateChange={() => setTwitchCheckInRev(v => v + 1)} />
+        onStateChange={() => setTwitchRevision(v => v + 1)} />
       <TwitchCheckInPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
-        onBusyChange={setTwitchCheckInBusy} externalRevision={twitchCheckInRev} />
-      <TwitchShoutoutsPanel csrf={session.csrfToken} revision={twitchCheckInRev}
+        onBusyChange={setTwitchCheckInBusy} externalRevision={twitchRevision} />
+      <TwitchShoutoutsPanel csrf={session.csrfToken} revision={twitchRevision}
         onBusyChange={setTwitchShoutoutsBusy} />
     </> : active === "youtube" ? <>
       <YouTubeNotificationsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}

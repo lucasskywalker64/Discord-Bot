@@ -24,7 +24,10 @@ Twitch Shared Chat.
 
 PostgreSQL claims each login once per stream session and fences each pending
 send to the streamer binding, stream and chat assignment. New sends expire after
-two minutes. Queue entries that have begun dispatch survive a restart as consumed
+two minutes. A shared-account pause cancels pending sends even if their enqueue
+commits after the pause. An installation interruption requires a fresh stream
+observation before delivery resumes, preserving claims when the same stream is
+still live. Queue entries that have begun dispatch survive a restart as consumed
 claims, so a lost provider response cannot cause another send. Rate limits and
 definite transient failures can reschedule within the original expiry. Native
 raid shoutouts use the streamer's own user grant, with two-minute broadcaster

@@ -51,7 +51,9 @@ public class TwitchChatSender {
         return send(accountId, expectedStreamerBindingId, expectedAssignmentId, message, null);
     }
 
-    /** Rechecks feature-specific delivery authority just before each provider dispatch. */
+    /**
+     * Rechecks feature-specific delivery authority before dispatch and reports unconfirmed attempts separately.
+     */
     public SendResult sendForBinding(UUID accountId, UUID expectedStreamerBindingId,
                                      UUID expectedAssignmentId, String message, BooleanSupplier deliveryAllowed) {
         return send(accountId, expectedStreamerBindingId, expectedAssignmentId, message, deliveryAllowed);
@@ -250,7 +252,7 @@ public class TwitchChatSender {
                 log.warn("twitch_chat_send_transient_failure senderUserId={} channelUserId={} detail={}",
                         target.senderUserId(), target.channelUserId(), message);
                 yield stopOnUnconfirmedDelivery && deliveryUnconfirmed
-                        ? new SendResult.Rejected("DELIVERY_UNCONFIRMED", "Twitch did not confirm delivery.")
+                        ? new SendResult.DeliveryUnconfirmed()
                         : new SendResult.TemporarilyUnavailable();
             }
             case SendHttpResult.Unauthorized _ ->
@@ -266,6 +268,7 @@ public class TwitchChatSender {
         record StaleAssignment(String reason) implements SendResult {}
         record Rejected(String code, String message) implements SendResult {}
         record TemporarilyUnavailable() implements SendResult {}
+        record DeliveryUnconfirmed() implements SendResult {}
     }
 
     private record ActiveStreamer(UUID bindingId, String twitchUserId) {

@@ -8,7 +8,9 @@ import com.github.lucasskywalker64.twitch.shoutout.ShoutoutSettings;
 import com.github.lucasskywalker64.twitch.shoutout.ShoutoutSettings.Operation;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -90,6 +92,11 @@ class GuildTwitchShoutoutsController {
             case GuildOperationOutcome.Conflict(_, var code, var message) -> error(409, code, message);
             case GuildOperationOutcome.Unavailable(_, var code, var message) -> error(503, code, message);
         };
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    ResponseEntity<ErrorBody> malformedBody() {
+        return invalidRequest();
     }
 
     private static boolean hasOnly(JsonNode body, String property) {

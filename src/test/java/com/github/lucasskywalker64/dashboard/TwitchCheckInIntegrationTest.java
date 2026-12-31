@@ -4,6 +4,8 @@ import com.github.lucasskywalker64.DiscordBotApplication;
 import com.github.lucasskywalker64.discord.DiscordGatewayFactory;
 import com.github.lucasskywalker64.discord.DiscordListener;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
+import com.github.lucasskywalker64.installation.InstallationConfiguration.SecretUpdate;
+import com.github.lucasskywalker64.installation.InstallationConfiguration.TwitchUpdate;
 import com.github.lucasskywalker64.installation.InstallationConfigurationService;
 import com.github.lucasskywalker64.installation.OAuthCallbackUrls;
 import com.github.lucasskywalker64.installation.ProviderTestServer;
@@ -65,6 +67,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
+import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -164,13 +167,15 @@ class TwitchCheckInIntegrationTest {
             UUID b = linkAndConfirm(app, ownerB, "link", "streamer-b");
             assignChatAndConfirm(app, ownerA, "chat/streamer", "streamer-a");
             addShoutoutNames(app, ownerA, GUILD_A, "alice", "bob");
-            addShoutoutNames(app, ownerB, GUILD_B, "alice");
+            addShoutoutNames(app, ownerB, GUILD_B, "alice", "bob");
             var subscriptionsA = verifyShoutoutSubscriptions(app, "5001");
             var subscriptionsB = verifyShoutoutSubscriptions(app, "6001");
             var worker = app.context.getBean(ShoutoutWorker.class);
 
             clock.advance(Duration.ofSeconds(1));
-            streamOnline(app, subscriptionsA, "5001", "stream-a1");
+            providers.twitchStreamsByUserId.put("5001", JSON.writeValueAsString(Map.of("id", "stream-a1",
+                    "user_id", "5001", "type", "live", "started_at", clock.instant().toString())));
+            app.context.getBean(ShoutoutLifecycle.class).initializeSessions();
             streamOnline(app, subscriptionsB, "6001", "stream-b1");
             chatEvent(app, subscriptionsA, "mirror", "5001", "alice", "6001");
             worker.processDue();
@@ -195,6 +200,7 @@ class TwitchCheckInIntegrationTest {
             selectSharedShoutoutChat(app, ownerB, b);
             clock.advance(Duration.ofSeconds(1));
             streamOnline(app, subscriptionsA, "5001", "stream-a3");
+            Instant streamAStarted = clock.instant();
             providers.twitchChatHandler = _ -> new ChatResponse(429, "{}", Map.of("Retry-After", "5"));
             chatEvent(app, subscriptionsA, "shared-a", "5001", "alice", "");
             worker.processDue();
@@ -224,6 +230,38 @@ class TwitchCheckInIntegrationTest {
             clock.advance(Duration.ofSeconds(6));
             worker.processDue();
             assertEquals(6, providers.twitchChatRequests().size());
+
+            // A claim committed after the pause trigger still carries the old generation.
+            app.context.getBean(JdbcTemplate.class).update("""
+                    UPDATE twitch_chat_shoutout SET due_at = ?, expires_at = ?
+                    WHERE binding_id = ? AND chatter_login = 'bob'
+                    """, Timestamp.from(clock.instant()), Timestamp.from(clock.instant().plusSeconds(10)), a);
+            worker.processDue();
+            assertEquals(6, providers.twitchChatRequests().size());
+
+            var installation = app.context.getBean(InstallationConfigurationService.class);
+            assertTrue(installation.updateTwitch(new TwitchUpdate(false, TWITCH_CLIENT_ID, SecretUpdate.keep()))
+                    .errors().isEmpty());
+            assertTrue(installation.updateTwitch(new TwitchUpdate(true, TWITCH_CLIENT_ID, SecretUpdate.keep()))
+                    .errors().isEmpty());
+
+            // B ended during the interruption. Chat must wait for the stream to be revalidated.
+            chatEvent(app, subscriptionsB, "before-revalidation", "6001", "bob", "");
+            worker.processDue();
+            assertEquals(6, providers.twitchChatRequests().size());
+            providers.twitchStreamsByUserId.put("5001", JSON.writeValueAsString(Map.of("id", "stream-a3",
+                    "user_id", "5001", "type", "live", "started_at", streamAStarted.toString())));
+            app.context.getBean(ShoutoutLifecycle.class).initializeSessions();
+            chatEvent(app, subscriptionsB, "after-offline-confirmed", "6001", "bob", "");
+            chatEvent(app, subscriptionsA, "same-live-stream", "5001", "alice", "");
+            worker.processDue();
+            assertEquals(6, providers.twitchChatRequests().size());
+
+            clock.advance(Duration.ofSeconds(1));
+            streamOnline(app, subscriptionsB, "6001", "stream-b2");
+            chatEvent(app, subscriptionsB, "new-session-after-revalidation", "6001", "bob", "");
+            worker.processDue();
+            assertChatShoutout(6, "6001", "9001", "!so bob");
         }
     }
 
@@ -253,7 +291,7 @@ class TwitchCheckInIntegrationTest {
             clock.advance(Duration.ofSeconds(1));
             streamOnline(app, subscriptions, "5001", "stream-a1");
 
-            providers.twitchShoutoutStatus = _ -> 429;
+            providers.twitchShoutoutHandler = _ -> new ChatResponse(429, "{}", Map.of("Retry-After", "5"));
             raidEvent(app, subscriptions, "raid-1", "5001", "999");
             raidEvent(app, subscriptions, "raid-1", "5001", "999");
             worker.processDue();
@@ -262,8 +300,11 @@ class TwitchCheckInIntegrationTest {
             assertEquals("Bearer access-5001", request.authorization());
             assertEquals("from_broadcaster_id=5001&to_broadcaster_id=999&moderator_id=5001", request.query());
 
-            providers.twitchShoutoutStatus = _ -> 204;
-            clock.advance(Duration.ofMinutes(2));
+            providers.twitchShoutoutHandler = _ -> new ChatResponse(204, "");
+            clock.advance(Duration.ofSeconds(4));
+            worker.processDue();
+            assertEquals(1, providers.twitchShoutoutRequests.size());
+            clock.advance(Duration.ofSeconds(1));
             worker.processDue();
             assertEquals(2, providers.twitchShoutoutRequests.size());
             raidEvent(app, subscriptions, "same-target", "5001", "999");
@@ -326,7 +367,8 @@ class TwitchCheckInIntegrationTest {
             var owner = signIn(app, OWNER_A);
             enrollGuild(app, owner, GUILD_A);
             linkAndConfirm(app, owner, "link", "shoutout-link");
-            app.context.getBean(ConfiguredGuilds.class).membership(GUILD_A, true);
+            var configuredGuilds = app.context.getBean(ConfiguredGuilds.class);
+            configuredGuilds.membership(GUILD_A, false);
             var other = signIn(app, OWNER_B);
             enrollGuild(app, other, GUILD_B);
 
@@ -351,6 +393,7 @@ class TwitchCheckInIntegrationTest {
             assertEquals(200, owner.postJson(app.publicUri(path + "/removeall"),
                     Map.of("confirmed", true)).statusCode());
             assertEquals(0, JSON.readTree(owner.get(app.publicUri(path)).body()).path("names").size());
+            configuredGuilds.membership(GUILD_A, true);
             var listener = app.context.getBean(DiscordListener.class);
             assertTrue(shoutoutSlash(listener, MEMBER_A, false, "add", "alice", false).contains("permission"));
             assertEquals("Added shoutout names.", shoutoutSlash(listener, ADMIN_A, true, "add", "Alice;Bob", false));

@@ -51,7 +51,7 @@ public final class ProviderTestServer implements AutoCloseable {
     private final List<Received> twitchRevokeRequests = new CopyOnWriteArrayList<>();
     private final List<ChatReceived> twitchChatRequests = new CopyOnWriteArrayList<>();
     public final List<Received> twitchShoutoutRequests = new CopyOnWriteArrayList<>();
-    public volatile Function<Received, Integer> twitchShoutoutStatus = _ -> 204;
+    public volatile Function<Received, ChatResponse> twitchShoutoutHandler = _ -> new ChatResponse(204, "");
     private final AtomicInteger chatMessageSequence = new AtomicInteger();
     public volatile Function<ChatReceived, ChatResponse> twitchChatHandler;
     public final Map<String, String> twitchUsersByLogin = new ConcurrentHashMap<>();
@@ -191,8 +191,9 @@ public final class ProviderTestServer implements AutoCloseable {
             try (request) {
                 var received = receive(request);
                 twitchShoutoutRequests.add(received);
-                int status = twitchShoutoutStatus.apply(received);
-                send(request, status == 204 ? "" : "{\"message\":\"Test shoutout failure\"}", status);
+                var response = twitchShoutoutHandler.apply(received);
+                response.headers().forEach((name, value) -> request.getResponseHeaders().set(name, value));
+                send(request, response.body(), response.status());
             }
         });
         server.createContext("/twitch/helix/users", this::twitchHelixUsers);

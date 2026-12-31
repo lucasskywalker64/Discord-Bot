@@ -7,7 +7,8 @@ CREATE TABLE twitch_auto_shoutout (
 CREATE TABLE twitch_shoutout_session (
     binding_id UUID PRIMARY KEY REFERENCES streamer_link(binding_id) ON DELETE CASCADE,
     stream_id TEXT,
-    boundary_at TIMESTAMPTZ NOT NULL
+    boundary_at TIMESTAMPTZ NOT NULL,
+    twitch_revision BIGINT NOT NULL
 );
 
 CREATE TABLE twitch_chat_shoutout (
@@ -15,6 +16,7 @@ CREATE TABLE twitch_chat_shoutout (
     stream_id TEXT NOT NULL,
     chatter_login VARCHAR(25) NOT NULL,
     assignment_id UUID NOT NULL,
+    shared_pause_generation BIGINT,
     due_at TIMESTAMPTZ,
     expires_at TIMESTAMPTZ NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -67,8 +69,11 @@ FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status OR OLD.scopes IS DISTI
                    OR OLD.twitch_client_id IS DISTINCT FROM NEW.twitch_client_id)
 EXECUTE FUNCTION cancel_chat_shoutouts_on_grant_change();
 
+ALTER TABLE shared_chat_account ADD COLUMN shoutout_pause_generation BIGINT NOT NULL DEFAULT 0;
+
 CREATE FUNCTION cancel_shared_chat_shoutouts() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
+    NEW.shoutout_pause_generation := OLD.shoutout_pause_generation + 1;
     UPDATE twitch_chat_shoutout q
     SET due_at = NULL, expires_at = '-infinity'
     FROM chat_assignment a WHERE a.assignment_id = q.assignment_id AND a.mode = 'SHARED';
@@ -77,7 +82,7 @@ END;
 $$;
 
 CREATE TRIGGER twitch_shoutout_shared_chat_disabled
-AFTER UPDATE OF enabled ON shared_chat_account
+BEFORE UPDATE OF enabled ON shared_chat_account
 FOR EACH ROW WHEN (OLD.enabled AND NOT NEW.enabled)
 EXECUTE FUNCTION cancel_shared_chat_shoutouts();
 

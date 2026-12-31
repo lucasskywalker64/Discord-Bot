@@ -75,6 +75,13 @@ class ShoutoutEventHandler implements EventSubNotificationHandler {
                 || !subscriptions.acceptsNotification(notification, settings.clientId(), settings.webhookUrl())) {
             return;
         }
+        // A concurrent installation pause cancels the work after this ingress transaction commits.
+        if (db.query("""
+                SELECT id FROM installation_configuration
+                WHERE id = 1 AND twitch_enabled AND twitch_oauth_revision = ? FOR SHARE
+                """, (rs, _) -> rs.getInt(1), settings.revision()).isEmpty()) {
+            return;
+        }
         var active = db.query("""
                 SELECT l.binding_id, l.account_id, l.updated_at, g.status, g.twitch_client_id, g.scopes
                 FROM streamer_link l JOIN twitch_grant g ON g.id = l.grant_id
@@ -93,34 +100,35 @@ class ShoutoutEventHandler implements EventSubNotificationHandler {
             case ONLINE -> {
                 String stream = text(event, "id");
                 if (stream != null && "live".equals(text(event, "type"))) {
-                    updateSession(active.bindingId(), stream, startedAt(event, receivedAt));
+                    updateSession(active.bindingId(), stream, startedAt(event, receivedAt), settings.revision());
                 }
             }
-            case OFFLINE -> updateSession(active.bindingId(), null, receivedAt);
+            case OFFLINE -> updateSession(active.bindingId(), null, receivedAt, settings.revision());
             case CHAT -> {
                 if (grantReady && TwitchCapability.CHAT_READ.isSatisfiedBy(active.scopes())) {
-                    handleChat(active, event, broadcasterId, receivedAt);
+                    handleChat(active, event, broadcasterId, receivedAt, settings.revision());
                 }
             }
             case RAID -> {
                 if (grantReady && TwitchCapability.RAID_SHOUTOUTS.isSatisfiedBy(active.scopes())) {
-                    handleRaid(active.bindingId(), broadcasterId, notification);
+                    handleRaid(active.bindingId(), broadcasterId, notification, settings.revision());
                 }
             }
             default -> throw new IllegalArgumentException("Unsupported shoutout event");
         }
     }
 
-    private void updateSession(UUID bindingId, @Nullable String stream, Instant boundary) {
+    private void updateSession(UUID bindingId, @Nullable String stream, Instant boundary, long revision) {
         int changed = db.update("""
-                INSERT INTO twitch_shoutout_session (binding_id, stream_id, boundary_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT (binding_id) DO UPDATE SET stream_id = excluded.stream_id, boundary_at = excluded.boundary_at
+                INSERT INTO twitch_shoutout_session (binding_id, stream_id, boundary_at, twitch_revision)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (binding_id) DO UPDATE SET stream_id = excluded.stream_id,
+                    boundary_at = excluded.boundary_at, twitch_revision = excluded.twitch_revision
                 WHERE (twitch_shoutout_session.boundary_at < excluded.boundary_at
                     OR (twitch_shoutout_session.boundary_at = excluded.boundary_at
                         AND excluded.stream_id IS NULL AND twitch_shoutout_session.stream_id IS NOT NULL))
                   AND (excluded.stream_id IS NULL OR twitch_shoutout_session.stream_id IS DISTINCT FROM excluded.stream_id)
-                """, bindingId, stream, Timestamp.from(boundary));
+                """, bindingId, stream, Timestamp.from(boundary), revision);
         if (changed == 1) {
             db.update("DELETE FROM twitch_chat_shoutout WHERE binding_id = ?", bindingId);
             if (stream == null) {
@@ -132,7 +140,7 @@ class ShoutoutEventHandler implements EventSubNotificationHandler {
         }
     }
 
-    private void handleChat(Active active, JsonNode event, String broadcasterId, Instant receivedAt) {
+    private void handleChat(Active active, JsonNode event, String broadcasterId, Instant receivedAt, long revision) {
         String source = text(event, "source_broadcaster_user_id");
         String login = ShoutoutSettings.normalize(text(event, "chatter_user_login"));
         var expiresAt = receivedAt.plus(CHAT_TTL);
@@ -147,17 +155,20 @@ class ShoutoutEventHandler implements EventSubNotificationHandler {
         }
         db.update("""
                 INSERT INTO twitch_chat_shoutout
-                    (binding_id, stream_id, chatter_login, assignment_id, due_at, expires_at)
-                SELECT s.binding_id, s.stream_id, c.chatter_login, ?, ?, ?
-                FROM twitch_shoutout_session s CROSS JOIN twitch_auto_shoutout c
-                WHERE s.binding_id = ? AND s.stream_id IS NOT NULL AND s.boundary_at <= ?
-                  AND c.account_id = ? AND c.chatter_login = ?
+                    (binding_id, stream_id, chatter_login, assignment_id, shared_pause_generation, due_at, expires_at)
+                SELECT s.binding_id, s.stream_id, c.chatter_login, a.assignment_id, sc.shoutout_pause_generation, ?, ?
+                FROM twitch_shoutout_session s
+                JOIN chat_assignment a ON a.streamer_binding_id = s.binding_id AND a.assignment_id = ?
+                LEFT JOIN shared_chat_account sc ON a.mode = 'SHARED' AND sc.grant_id = a.grant_id
+                CROSS JOIN twitch_auto_shoutout c
+                WHERE s.binding_id = ? AND s.stream_id IS NOT NULL AND s.boundary_at <= ? AND s.twitch_revision = ?
+                  AND c.account_id = ? AND c.chatter_login = ? AND (a.mode <> 'SHARED' OR sc.enabled)
                 ON CONFLICT DO NOTHING
-                """, assignment.assignmentId(), Timestamp.from(clock.instant()), Timestamp.from(expiresAt),
-                active.bindingId(), Timestamp.from(receivedAt), active.accountId(), login);
+                """, Timestamp.from(clock.instant()), Timestamp.from(expiresAt), assignment.assignmentId(),
+                active.bindingId(), Timestamp.from(receivedAt), revision, active.accountId(), login);
     }
 
-    private void handleRaid(UUID bindingId, String broadcasterId, EventSubNotification notification) {
+    private void handleRaid(UUID bindingId, String broadcasterId, EventSubNotification notification, long revision) {
         String raider = text(notification.event(), "from_broadcaster_user_id");
         Instant receivedAt = notification.messageTimestamp();
         Instant expires = receivedAt.plus(RAID_TTL);
@@ -169,10 +180,10 @@ class ShoutoutEventHandler implements EventSubNotificationHandler {
                 INSERT INTO twitch_raid_shoutout (message_id, binding_id, raider_id, received_at, due_at, expires_at)
                 SELECT ?, ?, ?, ?, ?, ?
                 WHERE NOT EXISTS (SELECT 1 FROM twitch_shoutout_session
-                    WHERE binding_id = ? AND (stream_id IS NULL OR boundary_at > ?))
+                    WHERE binding_id = ? AND (stream_id IS NULL OR boundary_at > ? OR twitch_revision <> ?))
                 ON CONFLICT DO NOTHING
                 """, notification.messageId(), bindingId, raider, Timestamp.from(receivedAt),
-                Timestamp.from(clock.instant()), Timestamp.from(expires), bindingId, Timestamp.from(receivedAt));
+                Timestamp.from(clock.instant()), Timestamp.from(expires), bindingId, Timestamp.from(receivedAt), revision);
     }
 
     private static Instant startedAt(JsonNode event, Instant fallback) {

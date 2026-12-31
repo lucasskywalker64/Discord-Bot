@@ -114,8 +114,11 @@ public class ShoutoutWorker {
                     JOIN streamer_link l ON l.binding_id = s.binding_id AND l.state = 'ACTIVE'
                     JOIN twitch_grant g ON g.id = l.grant_id AND g.status = 'ACTIVE'
                     JOIN chat_assignment a ON a.assignment_id = q.assignment_id
+                    LEFT JOIN shared_chat_account sc ON a.mode = 'SHARED' AND sc.grant_id = a.grant_id
                     JOIN installation_configuration i ON i.twitch_enabled AND i.twitch_client_id = g.twitch_client_id
                     WHERE q.binding_id = ? AND q.stream_id = ? AND q.chatter_login = ? AND q.expires_at > ?
+                      AND s.twitch_revision = i.twitch_oauth_revision
+                      AND (a.mode <> 'SHARED' OR (sc.enabled AND sc.shoutout_pause_generation = q.shared_pause_generation))
                       AND regexp_split_to_array(g.scopes, '\\s+') @> ARRAY['user:read:chat', 'user:bot']
                 )
                 """, Boolean.class, entry.bindingId(), entry.streamId(), entry.login(), Timestamp.from(clock.instant())));
@@ -163,11 +166,19 @@ public class ShoutoutWorker {
             }
             case ShoutoutResult.RateLimited(var wait, var resetAt) -> {
                 releaseReservation(entry.broadcasterId(), entry.raiderId(), targetReservedUntil);
-                Instant retry = now.plus(wait == null ? BROADCASTER_COOLDOWN : wait);
+                Instant retry = wait == null ? now : now.plus(wait);
                 if (resetAt != null && resetAt.isAfter(retry)) {
                     retry = resetAt;
                 }
-                extendCooldown(entry.broadcasterId(), ALL_TARGETS, retry);
+                if (!retry.isAfter(now)) {
+                    retry = now.plus(BROADCASTER_COOLDOWN);
+                }
+                if (db.update("""
+                        UPDATE twitch_raid_shoutout_cooldown SET eligible_at = ?
+                        WHERE broadcaster_id = ? AND target_id = ? AND eligible_at = ?
+                        """, Timestamp.from(retry), entry.broadcasterId(), ALL_TARGETS, Timestamp.from(reservedUntil)) == 0) {
+                    extendCooldown(entry.broadcasterId(), ALL_TARGETS, retry);
+                }
                 retryRaid(entry, eligibleAt(entry, retry));
             }
             case ShoutoutResult.TransientFailure _ -> {

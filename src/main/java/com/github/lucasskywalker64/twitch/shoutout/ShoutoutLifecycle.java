@@ -18,6 +18,7 @@ import org.springframework.web.client.RestClientException;
 
 import java.sql.Timestamp;
 import java.time.Clock;
+import java.time.temporal.ChronoUnit;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -31,6 +32,7 @@ public class ShoutoutLifecycle implements StreamerLifecycleHook, ChatLifecycleHo
     static final String RAID = "channel.raid";
     static final String ONLINE = "stream.online";
     static final String OFFLINE = "stream.offline";
+    private static final int PAGE_SIZE = 100;
 
     private final InstallationConfigurationService installation;
     private final EventSubSubscriptionRepository subscriptions;
@@ -70,15 +72,23 @@ public class ShoutoutLifecycle implements StreamerLifecycleHook, ChatLifecycleHo
 
     @Scheduled(fixedDelayString = "${dashboard.twitch.shoutout-sub-sync-interval-ms:5000}")
     public void reconcileSubscriptions() {
-        var ids = db.queryForList("""
-                SELECT twitch_user_id FROM streamer_link WHERE state = 'ACTIVE'
-                UNION
-                SELECT broadcaster_user_id FROM twitch_eventsub_subscription
-                    WHERE desired AND subscription_type IN ('channel.chat.message', 'channel.raid')
-                ORDER BY 1
-                """, String.class);
-        for (String id : ids) {
-            tx.executeWithoutResult(_ -> sync(id));
+        String cursor = "";
+        while (true) {
+            var ids = db.queryForList("""
+                    SELECT twitch_user_id FROM streamer_link WHERE state = 'ACTIVE' AND twitch_user_id > ?
+                    UNION
+                    SELECT broadcaster_user_id FROM twitch_eventsub_subscription
+                        WHERE desired AND subscription_type IN ('channel.chat.message', 'channel.raid')
+                          AND broadcaster_user_id > ?
+                    ORDER BY 1 LIMIT ?
+                    """, String.class, cursor, cursor, PAGE_SIZE);
+            for (String id : ids) {
+                tx.executeWithoutResult(_ -> sync(id));
+            }
+            if (ids.size() < PAGE_SIZE) {
+                return;
+            }
+            cursor = ids.getLast();
         }
     }
 
@@ -88,28 +98,56 @@ public class ShoutoutLifecycle implements StreamerLifecycleHook, ChatLifecycleHo
         if (!settings.isReady()) {
             return;
         }
-        var missing = db.query("""
-                SELECT l.binding_id, l.twitch_user_id, l.updated_at
-                FROM streamer_link l
-                WHERE l.state = 'ACTIVE' AND NOT EXISTS (
-                    SELECT 1 FROM twitch_shoutout_session s WHERE s.binding_id = l.binding_id)
-                """, (rs, _) -> new MissingSession(rs.getObject(1, UUID.class), rs.getString(2), rs.getTimestamp(3)));
-        for (var candidate : missing) {
-            try {
-                var stream = helix.lookupStreamByUserId(candidate.broadcasterId())
-                        .filter(item -> item.userId().equals(candidate.broadcasterId()) && "live".equals(item.type()));
-                db.update("""
-                        INSERT INTO twitch_shoutout_session (binding_id, stream_id, boundary_at)
-                        SELECT binding_id, ?, ? FROM streamer_link
-                        WHERE binding_id = ? AND state = 'ACTIVE'
-                        ON CONFLICT DO NOTHING
-                        """, stream.map(TwitchHelixClient.HelixStream::id).orElse(null),
-                        stream.map(TwitchHelixClient.HelixStream::startedAt).map(Timestamp::from)
-                                .orElse(candidate.activatedAt()), candidate.bindingId());
-            } catch (RestClientException failure) {
-                log.warn("Twitch stream lookup failed while initializing shoutouts bindingId={}",
-                        candidate.bindingId());
+        String cursor = "";
+        while (true) {
+            // Wait for stream callbacks before recording an offline observation from Helix.
+            var missing = db.query("""
+                    SELECT l.binding_id, l.twitch_user_id
+                    FROM streamer_link l LEFT JOIN twitch_shoutout_session s ON s.binding_id = l.binding_id
+                    WHERE l.state = 'ACTIVE' AND l.twitch_user_id > ?
+                      AND s.twitch_revision IS DISTINCT FROM ?
+                      AND 2 = (SELECT COUNT(*) FROM twitch_eventsub_subscription e
+                         WHERE e.broadcaster_user_id = l.twitch_user_id
+                           AND e.subscription_type IN ('stream.online', 'stream.offline')
+                           AND e.desired AND e.state = 'ENABLED' AND e.twitch_client_id = ? AND e.callback_url = ?)
+                    ORDER BY l.twitch_user_id LIMIT ?
+                    """, (rs, _) -> new MissingSession(rs.getObject(1, UUID.class), rs.getString(2)),
+                    cursor, settings.revision(), settings.clientId(), settings.webhookUrl(), PAGE_SIZE);
+            missing.forEach(candidate -> initializeSession(candidate, settings.revision()));
+            if (missing.size() < PAGE_SIZE) {
+                return;
             }
+            cursor = missing.getLast().broadcasterId();
+        }
+    }
+
+    private void initializeSession(MissingSession candidate, long revision) {
+        try {
+            var observedAt = clock.instant();
+            var stream = helix.lookupStreamByUserId(candidate.broadcasterId())
+                    .filter(item -> item.userId().equals(candidate.broadcasterId()) && "live".equals(item.type()));
+            // Twitch stream start times have second precision. Accept a go-live in the observation's second.
+            var boundary = stream.map(TwitchHelixClient.HelixStream::startedAt)
+                    .orElse(observedAt.truncatedTo(ChronoUnit.SECONDS).minusMillis(1));
+            db.update("""
+                    WITH observed AS (
+                        INSERT INTO twitch_shoutout_session (binding_id, stream_id, boundary_at, twitch_revision)
+                        SELECT l.binding_id, ?, ?, i.twitch_oauth_revision
+                        FROM streamer_link l CROSS JOIN installation_configuration i
+                        WHERE l.binding_id = ? AND l.state = 'ACTIVE'
+                          AND i.twitch_enabled AND i.twitch_oauth_revision = ?
+                        ON CONFLICT (binding_id) DO UPDATE SET stream_id = excluded.stream_id,
+                            boundary_at = excluded.boundary_at, twitch_revision = excluded.twitch_revision
+                        WHERE twitch_shoutout_session.twitch_revision < excluded.twitch_revision
+                        RETURNING binding_id, stream_id
+                    )
+                    DELETE FROM twitch_chat_shoutout q USING observed s
+                    WHERE q.binding_id = s.binding_id AND q.stream_id IS DISTINCT FROM s.stream_id
+                    """, stream.map(TwitchHelixClient.HelixStream::id).orElse(null),
+                    Timestamp.from(boundary),
+                    candidate.bindingId(), revision);
+        } catch (RestClientException _) {
+            log.warn("Twitch stream lookup failed while initializing shoutouts bindingId={}", candidate.bindingId());
         }
     }
 
@@ -138,7 +176,7 @@ public class ShoutoutLifecycle implements StreamerLifecycleHook, ChatLifecycleHo
         return Map.of("to_broadcaster_user_id", id);
     }
 
-    private record MissingSession(UUID bindingId, String broadcasterId, Timestamp activatedAt) {}
+    private record MissingSession(UUID bindingId, String broadcasterId) {}
 
     private record Grant(String status, String clientId, String scopes) {}
 }

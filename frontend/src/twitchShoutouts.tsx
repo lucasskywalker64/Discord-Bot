@@ -127,7 +127,12 @@ export function TwitchShoutoutsPanel({ csrf, revision, onBusyChange }: {
     {!loading && !error && !settings && <p>Enroll a Discord guild to manage shoutouts.</p>}
     {settings && !settings.streamerLinked && <p>Connect a primary Twitch streamer to manage shoutouts.</p>}
     {settings?.streamerLinked && <>
-      <p>{settings.chatMode ? `${chatModes[settings.chatMode]}. ` : ""}{chatStatuses[settings.chatStatus]}</p>
+      <p>
+        {settings.chatMode ? `${chatModes[settings.chatMode]}. ` : ""}
+        {settings.chatMode === "SHARED" && settings.chatStatus === "REAUTHORIZATION_REQUIRED"
+          ? "The installation administrator must reauthorize this chat account."
+          : chatStatuses[settings.chatStatus]}
+      </p>
       {!settings.chatReadReady && <p>Reauthorize the primary streamer to enable chat-triggered shoutouts.</p>}
       {!settings.raidShoutoutsReady && <p>Reauthorize the primary streamer to enable raid shoutouts.</p>}
       {settings.names.length
