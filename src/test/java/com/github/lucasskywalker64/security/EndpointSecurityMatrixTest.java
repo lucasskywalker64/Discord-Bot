@@ -184,6 +184,9 @@ class EndpointSecurityMatrixTest {
         // Public dashboard - guild-scoped settings (requires guild ownership)
         put(m, "GET", "/dashboard/api/guilds/{guildId}/settings/general", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.NOT_APPLICABLE);
         put(m, "PUT", "/dashboard/api/guilds/{guildId}/settings/general", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
+        put(m, "GET", "/dashboard/api/guilds/{guildId}/settings/reaction-roles", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.NOT_APPLICABLE);
+        put(m, "POST", "/dashboard/api/guilds/{guildId}/settings/reaction-roles", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
+        put(m, "DELETE", "/dashboard/api/guilds/{guildId}/settings/reaction-roles/{roleId}", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
         put(m, "GET", "/dashboard/api/guilds/{guildId}/settings/tickets", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.NOT_APPLICABLE);
         put(m, "POST", "/dashboard/api/guilds/{guildId}/settings/tickets/setup", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
         put(m, "PUT", "/dashboard/api/guilds/{guildId}/settings/tickets", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
@@ -350,7 +353,7 @@ class EndpointSecurityMatrixTest {
                                     + "\"categoryId\":\"1\",\"supportRoleId\":\"2\",\"logChannelId\":\"3\","
                                     + "\"maxOpenTicketsPerUser\":1,\"autoCloseAfterHours\":24,"
                                     + "\"username\":\"streamer\",\"channelId\":\"4\",\"source\":\"UC1234567890123456789012\","
-                                    + "\"destinationId\":\"4\"}";
+                                    + "\"destinationId\":\"4\",\"messageInput\":\"5\",\"roleId\":\"2\",\"emoji\":\"👍\"}";
                             default -> null;
                         };
                         var resp = intruderClient.send(route.method(), idorPath, dashboardCsrf(intruderClient), body);
@@ -438,7 +441,8 @@ class EndpointSecurityMatrixTest {
                 .replace("{id}", RANDOM_UUID)
                 .replace("{callbackId}", RANDOM_UUID)
                 .replace("{twitchUserId}", "99999")
-                .replace("{channelId}", "UC1234567890123456789012");
+                .replace("{channelId}", "UC1234567890123456789012")
+                .replace("{roleId}", "2");
     }
 
     private static HttpRequest.BodyPublisher bodyFor(String method) {

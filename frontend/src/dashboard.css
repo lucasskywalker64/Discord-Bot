@@ -385,3 +385,53 @@ fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
+.reaction-emoji-input-row {
+  display: flex;
+  gap: 0.5rem;
+  align-items: stretch;
+}
+.reaction-emoji-input-row input {
+  flex: 1 1 auto;
+}
+.reaction-emoji-input-row button {
+  flex: none;
+  white-space: nowrap;
+}
+.reaction-emoji-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.reaction-emoji-unicode {
+  font-size: 1.15em;
+}
+.reaction-emoji-preview {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  border-radius: 0.4rem;
+  background: var(--neutral-bg);
+  font-weight: 400;
+}
+.reaction-unicode-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.35rem;
+}
+.reaction-unicode-btn {
+  display: grid;
+  place-items: center;
+  width: 2.2rem;
+  height: 2.2rem;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 0.35rem;
+  background: var(--surface);
+  font-size: 1.15rem;
+}
+.reaction-unicode-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent);
+}

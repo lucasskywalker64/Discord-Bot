@@ -37,7 +37,9 @@ public final class ProviderTestServer implements AutoCloseable {
     public final Map<String, String> guildChannels = new ConcurrentHashMap<>();
     public final Map<String, String> guildThreads = new ConcurrentHashMap<>();
     public final Map<String, String> guildRoles = new ConcurrentHashMap<>();
+    public final Map<String, String> guildBotMembers = new ConcurrentHashMap<>();
     public final Map<String, String> guildEmojis = new ConcurrentHashMap<>();
+    public final Map<String, String> channelMessages = new ConcurrentHashMap<>();
     private final List<Received> discordMutations = new CopyOnWriteArrayList<>();
     private final AtomicInteger discordIdSequence = new AtomicInteger(70000);
     private final Map<String, String> discordChallenges = new ConcurrentHashMap<>();
@@ -114,6 +116,15 @@ public final class ProviderTestServer implements AutoCloseable {
                 }
                 return;
             }
+            if (rest.contains("/members/")) {
+                String id = rest.substring(0, rest.indexOf("/members/"));
+                if (!guildOwners.containsKey(id)) {
+                    sendAbsentGuild(request, id);
+                } else {
+                    respond(request, guildBotMembers.getOrDefault(id, "{\"roles\":[]}"));
+                }
+                return;
+            }
             if (rest.contains("/roles/") && "DELETE".equals(request.getRequestMethod())) {
                 handleDiscordMutation(request, "", 204);
                 return;
@@ -130,8 +141,18 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/discord/channels/", request -> {
             if (!bot(request)) return;
             String method = request.getRequestMethod();
-            if ("POST".equals(method) && request.getRequestURI().getPath().endsWith("/messages")) {
+            String path = request.getRequestURI().getPath();
+            String rest = path.substring("/discord/channels/".length());
+            if ("POST".equals(method) && path.endsWith("/messages")) {
                 handleDiscordMutation(request, "{\"id\":\"" + discordIdSequence.incrementAndGet() + "\"}", 200);
+                return;
+            }
+            if (("PUT".equals(method) || "DELETE".equals(method)) && rest.contains("/reactions/") && rest.endsWith("/@me")) {
+                handleReactionMutation(request, rest);
+                return;
+            }
+            if ("GET".equals(method) && rest.contains("/messages/")) {
+                handleMessageLookup(request, rest);
                 return;
             }
             if ("DELETE".equals(method)) {
@@ -291,6 +312,68 @@ public final class ProviderTestServer implements AutoCloseable {
 
     public void clearDiscordMutations() {
         discordMutations.clear();
+    }
+
+    private void handleMessageLookup(HttpExchange request, String rest) throws IOException {
+        try (request) {
+            var received = receive(request);
+            requests.put(received.path(), received);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer override = statuses.get(received.path());
+            if (override != null && override != 200) {
+                String body = override == 403 ? "{\"code\":50001,\"message\":\"Missing Access\"}"
+                        : override == 404 ? "{\"code\":10008,\"message\":\"Unknown Message\"}"
+                        : "{\"message\":\"error\"}";
+                send(request, body, override);
+                return;
+            }
+            int idx = rest.indexOf("/messages/");
+            String channelId = rest.substring(0, idx);
+            String messageId = rest.substring(idx + "/messages/".length());
+            String stored = channelMessages.get(channelId + ":" + messageId);
+            if (stored == null) {
+                send(request, "{\"code\":10008,\"message\":\"Unknown Message\"}", 404);
+            } else {
+                send(request, stored, 200);
+            }
+        }
+    }
+
+    private void handleReactionMutation(HttpExchange request, String rest) throws IOException {
+        try (request) {
+            var received = receive(request);
+            requests.put(received.path(), received);
+            discordMutations.add(received);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer override = statuses.get(received.path());
+            if (override == null) {
+                override = statuses.get(received.method() + " " + received.path());
+            }
+            if (override == null) {
+                String prefix = "/discord/channels/" + rest.substring(0, rest.indexOf("/reactions/")) + "/reactions";
+                override = statuses.get(received.method() + " " + prefix);
+                if (override == null) {
+                    override = statuses.get(prefix);
+                }
+            }
+            if (override != null && override != 200 && override != 204) {
+                String body = override == 400 ? "{\"code\":10014,\"message\":\"Unknown Emoji\"}"
+                        : override == 403 ? "{\"code\":50013,\"message\":\"Missing Permissions\"}"
+                        : override == 404 ? "{\"code\":10008,\"message\":\"Unknown Message\"}"
+                        : "{\"message\":\"error\"}";
+                send(request, body, override);
+                return;
+            }
+            int msgIdx = rest.indexOf("/messages/");
+            int reactIdx = rest.indexOf("/reactions/");
+            String channelId = rest.substring(0, msgIdx);
+            String messageId = rest.substring(msgIdx + "/messages/".length(), reactIdx);
+            if (!channelMessages.containsKey(channelId + ":" + messageId)) {
+                send(request, "{\"code\":10008,\"message\":\"Unknown Message\"}", 404);
+                return;
+            }
+            send(request, "", 204);
+        }
     }
 
     private void handleDiscordMutation(HttpExchange request, String okJson, int okStatus) throws IOException {

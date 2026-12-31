@@ -49,6 +49,9 @@ An exclusive claim on a **Guild** for a confirmed **Guild replacement**. It hold
 **Core guild settings**:
 Guild-scoped bot configuration requiring both current Discord guild ownership and the matching enrolled **Dashboard account** to read or change. Distinct from feature-specific Discord commands that operate under their own Discord permissions without a **Dashboard account**.
 
+**Reaction-role mapping**:
+A **Guild**-scoped association between one Discord message reaction (channel, message, and Unicode or guild-owned custom emoji) and one assignable guild role, unique per role and per message-emoji pair within the **Guild**.
+
 **Support ticket**:
 A **Guild**-scoped private Discord support channel numbered sequentially within its **Guild** and owned by its opener's raw Discord identity without requiring a **Dashboard account**.
 _Avoid_: Dashboard ticket, account ticket.
