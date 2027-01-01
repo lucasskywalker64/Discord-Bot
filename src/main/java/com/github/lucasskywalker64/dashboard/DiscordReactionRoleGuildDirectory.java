@@ -2,12 +2,16 @@ package com.github.lucasskywalker64.dashboard;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleEmoji;
-import com.github.lucasskywalker64.guild.reaction.ReactionRoleGuildDirectory;
+import com.github.lucasskywalker64.guild.message.GuildMessageDirectory;
+import com.github.lucasskywalker64.guild.message.GuildMessageHandler;
 import org.jspecify.annotations.Nullable;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClientException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.node.JsonNodeFactory;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -19,7 +23,7 @@ import java.util.Map;
 import java.util.Optional;
 
 @Component
-class DiscordReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
+class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
 
     private static final int GUILD_TEXT_TYPE = 0;
     private static final int GUILD_NEWS_TYPE = 5;
@@ -151,6 +155,128 @@ class DiscordReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
         } catch (RestClientException _) {
             return new ReactionResult.Unavailable();
         }
+    }
+
+    @Override
+    public Result createMessage(String guildId, @Nullable String applicationId, String channelId, Draft draft) {
+        try {
+            String token = verifiedToken(applicationId);
+            if (token == null) {
+                return Result.Failure.UNAVAILABLE;
+            }
+            var body = payload(draft);
+            if (draft.embed()) {
+                applyDraft(body.putArray("embeds").addObject(), draft);
+            }
+            var response = discord.api().post().uri("/channels/{channelId}/messages", channelId)
+                    .header("Authorization", token).body(body)
+                    .retrieve().body(JsonNode.class);
+            String messageId = response == null ? null : response.path("id").asString(null);
+            return GuildMessageHandler.isId(messageId) && channelId.equals(response.path("channel_id").asString())
+                    ? new Result.Success(messageId) : Result.Failure.UNAVAILABLE;
+        } catch (HttpClientErrorException failure) {
+            return classifyMessageFailure(failure);
+        } catch (RestClientException _) {
+            return Result.Failure.UNAVAILABLE;
+        }
+    }
+
+    @Override
+    public Result editMessage(String guildId, @Nullable String applicationId, String channelId,
+                              String messageId, Draft draft) {
+        try {
+            var bot = verifiedBot(applicationId);
+            if (bot == null || bot.botUserId() == null) {
+                return Result.Failure.UNAVAILABLE;
+            }
+            var old = discord.api().get().uri("/channels/{channelId}/messages/{messageId}", channelId, messageId)
+                    .header("Authorization", bot.token())
+                    .retrieve().body(JsonNode.class);
+            if (old == null || !messageId.equals(old.path("id").asString())
+                    || !channelId.equals(old.path("channel_id").asString())) {
+                return Result.Failure.UNAVAILABLE;
+            }
+            if (!bot.botUserId().equals(old.path("author").path("id").asString())) {
+                return Result.Failure.NOT_BOT_MESSAGE;
+            }
+            var body = payload(draft);
+            if (draft.embed()) {
+                var embeds = body.putArray("embeds");
+                for (JsonNode embed : old.path("embeds")) {
+                    if (!"rich".equals(embed.path("type").asString()) || !(embed instanceof ObjectNode object)) {
+                        return Result.Failure.INVALID_CONTENT;
+                    }
+                    embeds.add(object.deepCopy());
+                }
+                ObjectNode first = embeds.isEmpty() ? embeds.addObject() : (ObjectNode) embeds.get(0);
+                applyDraft(first, draft);
+            }
+            var edited = discord.api().patch().uri("/channels/{channelId}/messages/{messageId}", channelId, messageId)
+                    .header("Authorization", bot.token()).body(body)
+                    .retrieve().body(JsonNode.class);
+            return edited != null && messageId.equals(edited.path("id").asString())
+                    && channelId.equals(edited.path("channel_id").asString())
+                    ? new Result.Success(messageId) : Result.Failure.UNAVAILABLE;
+        } catch (HttpClientErrorException failure) {
+            return classifyMessageFailure(failure);
+        } catch (RestClientException _) {
+            return Result.Failure.UNAVAILABLE;
+        }
+    }
+
+    @Override
+    public Result deleteMessage(String guildId, @Nullable String applicationId, String channelId, String messageId) {
+        try {
+            String token = verifiedToken(applicationId);
+            if (token == null) {
+                return Result.Failure.UNAVAILABLE;
+            }
+            var response = discord.api().delete().uri("/channels/{channelId}/messages/{messageId}", channelId, messageId)
+                    .header("Authorization", token).retrieve().toBodilessEntity();
+            return response.getStatusCode() == HttpStatus.NO_CONTENT
+                    ? new Result.Success(messageId) : Result.Failure.UNAVAILABLE;
+        } catch (HttpClientErrorException failure) {
+            return classifyMessageFailure(failure);
+        } catch (RestClientException _) {
+            return Result.Failure.UNAVAILABLE;
+        }
+    }
+
+    private static ObjectNode payload(Draft draft) {
+        var body = JsonNodeFactory.instance.objectNode();
+        if (!draft.embed()) {
+            body.put("content", draft.message());
+        }
+        return body;
+    }
+
+    private static void applyDraft(ObjectNode embed, Draft draft) {
+        if (draft.message() != null) {
+            embed.put("description", draft.message());
+        }
+        if (draft.title() != null) {
+            embed.put("title", draft.title());
+        }
+        if (draft.image() != null) {
+            embed.putObject("thumbnail").put("url", draft.image());
+        }
+    }
+
+    private static Result.Failure classifyMessageFailure(HttpClientErrorException failure) {
+        int code = errorCode(failure);
+        if (failure.getStatusCode() == HttpStatus.FORBIDDEN
+                || code == DISCORD_ERR_MISSING_ACCESS || code == DISCORD_ERR_MISSING_PERMISSIONS) {
+            return Result.Failure.PERMISSION_DENIED;
+        }
+        if (failure.getStatusCode() == HttpStatus.NOT_FOUND) {
+            return switch (code) {
+                case DISCORD_ERR_UNKNOWN_MESSAGE -> Result.Failure.MESSAGE_ABSENT;
+                case DISCORD_ERR_UNKNOWN_CHANNEL -> Result.Failure.CHANNEL_ABSENT;
+                default -> Result.Failure.UNAVAILABLE;
+            };
+        }
+        return failure.getStatusCode() == HttpStatus.BAD_REQUEST
+                ? Result.Failure.INVALID_CONTENT : Result.Failure.UNAVAILABLE;
     }
 
     private @Nullable VerifiedBot verifiedBot(@Nullable String expectedApplicationId) {

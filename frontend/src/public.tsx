@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { DashboardShell, Field, Panel } from "./dashboard";
 import { GeneralSettingsPanel } from "./general";
 import { GuildPanel } from "./guilds";
+import { MessagesPanel } from "./messages";
 import { ReactionRolesPanel } from "./reactionRoles";
 import { TicketsSettingsPanel } from "./tickets";
 import { TwitchPanel } from "./twitch";
@@ -49,10 +50,11 @@ function PublicDashboard() {
   const [twitchRevision, setTwitchRevision] = useState(0);
   const [twitchShoutoutsBusy, setTwitchShoutoutsBusy] = useState(false);
   const [error, setError] = useState("");
-  const [active, setActive] = useState<"guild" | "general" | "reaction-roles" | "tickets" | "twitch" | "youtube" | "account">(() => {
+  const [active, setActive] = useState<"guild" | "general" | "messages" | "reaction-roles" | "tickets" | "twitch" | "youtube" | "account">(() => {
     const params = new URLSearchParams(location.search);
     if (params.get("section") === "twitch" || params.has("twitch")) return "twitch";
     if (params.get("section") === "tickets") return "tickets";
+    if (params.get("section") === "messages") return "messages";
     if (params.get("section") === "reaction-roles") return "reaction-roles";
     if (params.get("section") === "youtube") return "youtube";
     return "guild";
@@ -141,6 +143,7 @@ function PublicDashboard() {
   const heading = !account ? "Discord dashboard"
     : replacement ? "Your account"
     : active === "general" ? "General settings"
+    : active === "messages" ? "Messages"
     : active === "reaction-roles" ? "Reaction roles"
     : active === "tickets" ? "Tickets"
     : active === "twitch" ? "Twitch"
@@ -156,6 +159,8 @@ function PublicDashboard() {
         onClick={() => setActive("guild")}>Guild</button>
       <button aria-current={active === "general" ? "page" : undefined} disabled={navBusy}
         onClick={() => setActive("general")}>General</button>
+      <button aria-current={active === "messages" ? "page" : undefined} disabled={navBusy}
+        onClick={() => setActive("messages")}>Messages</button>
       <button aria-current={active === "reaction-roles" ? "page" : undefined} disabled={navBusy}
         onClick={() => setActive("reaction-roles")}>Reaction roles</button>
       <button aria-current={active === "tickets" ? "page" : undefined} disabled={navBusy}
@@ -194,6 +199,9 @@ function PublicDashboard() {
       <GuildPanel csrf={session.csrfToken} recent={session.recent} />
     ) : active === "general" ? (
       <GeneralSettingsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
+        onBusyChange={setSectionBusy} />
+    ) : active === "messages" ? (
+      <MessagesPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
         onBusyChange={setSectionBusy} />
     ) : active === "reaction-roles" ? (
       <ReactionRolesPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}

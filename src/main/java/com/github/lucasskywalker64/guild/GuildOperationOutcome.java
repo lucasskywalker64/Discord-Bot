@@ -3,6 +3,22 @@ package com.github.lucasskywalker64.guild;
 import java.util.Objects;
 
 public sealed interface GuildOperationOutcome<T> {
+    static <T, U> GuildOperationOutcome<U> propagateFailure(GuildOperationOutcome<T> failure) {
+        return switch (failure) {
+            case GuildOperationOutcome.Success<T> _ -> throw new IllegalStateException("Expected failure outcome");
+            case GuildOperationOutcome.ValidationFailed<T>(var code, var message) ->
+                    new GuildOperationOutcome.ValidationFailed<>(code, message);
+            case GuildOperationOutcome.Unauthenticated<T>(var code, var message) ->
+                    new GuildOperationOutcome.Unauthenticated<>(code, message);
+            case GuildOperationOutcome.Forbidden<T>(var reason, var code, var message) ->
+                    new GuildOperationOutcome.Forbidden<>(reason, code, message);
+            case GuildOperationOutcome.Conflict<T>(var reason, var code, var message) ->
+                    new GuildOperationOutcome.Conflict<>(reason, code, message);
+            case GuildOperationOutcome.Unavailable<T>(var reason, var code, var message) ->
+                    new GuildOperationOutcome.Unavailable<>(reason, code, message);
+        };
+    }
+
     record Success<T>(T value) implements GuildOperationOutcome<T> {
         public Success {
             Objects.requireNonNull(value, "value");
