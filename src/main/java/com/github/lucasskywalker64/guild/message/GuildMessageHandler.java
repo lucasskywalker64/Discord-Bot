@@ -116,12 +116,25 @@ public class GuildMessageHandler {
         if (!isId(messageId)) {
             return invalidMessage();
         }
+        if (!isId(channelId)) {
+            return invalidChannel();
+        }
         return reactionRoles.withMessageGuild(access.actor(), access.guildId(), access.enrollment(), directory, guild -> {
-            var targetError = checkChannel(access, directory, guild, channelId);
-            if (targetError != null) {
-                return targetError;
+            Result deleted;
+            if (guild.view().hasTargetChannel(channelId)) {
+                var targetError = checkChannel(access, directory, guild, channelId);
+                if (targetError != null) {
+                    return targetError;
+                }
+                deleted = directory.deleteMessage(access.guildId(), guild.applicationId(), channelId, messageId);
+            } else {
+                var ownerFailure = guild.verifyDashboardOwner();
+                if (ownerFailure != null) {
+                    return GuildOperationOutcome.propagateFailure(ownerFailure);
+                }
+                deleted = directory.checkArchivedMessage(
+                        access.guildId(), guild.applicationId(), channelId, messageId, access.actor().discordId());
             }
-            var deleted = directory.deleteMessage(access.guildId(), guild.applicationId(), channelId, messageId);
             if (!confirmedAbsent(deleted)) {
                 return respond(deleted, "Message removed.");
             }
@@ -145,16 +158,15 @@ public class GuildMessageHandler {
             return false;
         }
     }
+
     private static @Nullable GuildOperationOutcome<MessageChange> checkChannel(
             Access access, GuildMessageDirectory directory, ReactionRoleHandler.MessageGuild guild, String channelId) {
         if (!isId(channelId) || !guild.view().hasTargetChannel(channelId)) {
-            return new GuildOperationOutcome.ValidationFailed<>("invalid_channel",
-                    "Choose a text channel, announcement channel, or active public thread in this guild.");
+            return invalidChannel();
         }
         if (access.actor() instanceof GuildActor.Discord
                 && !directory.canUseMessageChannel(access.guildId(), channelId, access.actor().discordId())) {
-            return new GuildOperationOutcome.Forbidden<>(GuildOperationOutcome.Forbidden.Reason.NOT_AUTHORIZED,
-                    "channel_access_denied", "You cannot manage messages in the selected channel.");
+            return channelAccessDenied();
         }
         var ownerFailure = guild.verifyDashboardOwner();
         return ownerFailure == null ? null : GuildOperationOutcome.propagateFailure(ownerFailure);
@@ -170,6 +182,9 @@ public class GuildMessageHandler {
             case Result.Failure failure -> switch (failure) {
                 case MESSAGE_ABSENT -> new GuildOperationOutcome.ValidationFailed<>(
                         "message_not_found", "The message was not found in the selected channel.");
+                case ARCHIVED_MESSAGE_EXISTS -> new GuildOperationOutcome.ValidationFailed<>(
+                        "archived_message_exists", "This message still exists in an archived public thread.");
+                case ACTOR_DENIED -> channelAccessDenied();
                 case CHANNEL_ABSENT -> new GuildOperationOutcome.ValidationFailed<>(
                         "invalid_channel", "The selected channel is no longer available.");
                 case NOT_BOT_MESSAGE -> new GuildOperationOutcome.Forbidden<>(
@@ -194,6 +209,16 @@ public class GuildMessageHandler {
     private static GuildOperationOutcome<MessageChange> invalidContent() {
         return new GuildOperationOutcome.ValidationFailed<>("invalid_content",
                 "Check the message content, embed title, and thumbnail URL.");
+    }
+
+    private static GuildOperationOutcome<MessageChange> invalidChannel() {
+        return new GuildOperationOutcome.ValidationFailed<>("invalid_channel",
+                "Choose a text channel, announcement channel, or active public thread in this guild.");
+    }
+
+    private static GuildOperationOutcome<MessageChange> channelAccessDenied() {
+        return new GuildOperationOutcome.Forbidden<>(GuildOperationOutcome.Forbidden.Reason.NOT_AUTHORIZED,
+                "channel_access_denied", "You cannot manage messages in the selected channel.");
     }
 
     private static GuildOperationOutcome<MessageChange> invalidMessage() {

@@ -188,8 +188,8 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
             var response = discord.api().post().uri("/channels/{channelId}/messages", channelId)
                     .header("Authorization", token).body(body)
                     .retrieve().body(JsonNode.class);
-            String messageId = response == null ? null : response.path("id").asString(null);
-            return GuildMessageHandler.isId(messageId) && channelId.equals(response.path("channel_id").asString())
+            String messageId = response == null ? null : response.path("id").stringValue(null);
+            return GuildMessageHandler.isId(messageId) && channelId.equals(response.path("channel_id").stringValue(null))
                     ? new Result.Success(messageId) : Result.Failure.UNAVAILABLE;
         } catch (HttpClientErrorException failure) {
             return classifyMessageFailure(failure);
@@ -209,11 +209,14 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
             var old = discord.api().get().uri("/channels/{channelId}/messages/{messageId}", channelId, messageId)
                     .header("Authorization", bot.token())
                     .retrieve().body(JsonNode.class);
-            if (old == null || !messageId.equals(old.path("id").asString())
-                    || !channelId.equals(old.path("channel_id").asString())) {
+            if (old == null || !matchesMessage(old, channelId, messageId)) {
                 return Result.Failure.UNAVAILABLE;
             }
-            if (!bot.botUserId().equals(old.path("author").path("id").asString())) {
+            String authorId = old.path("author").path("id").stringValue(null);
+            if (authorId == null || authorId.isBlank()) {
+                return Result.Failure.UNAVAILABLE;
+            }
+            if (!bot.botUserId().equals(authorId)) {
                 return Result.Failure.NOT_BOT_MESSAGE;
             }
             var body = payload(draft);
@@ -224,7 +227,11 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
                 }
                 var embeds = body.putArray("embeds");
                 for (JsonNode embed : originalEmbeds) {
-                    if (!"rich".equals(embed.path("type").asString()) || !(embed instanceof ObjectNode object)) {
+                    String type = embed.path("type").stringValue(null);
+                    if (type == null || !(embed instanceof ObjectNode object)) {
+                        return Result.Failure.UNAVAILABLE;
+                    }
+                    if (!"rich".equals(type)) {
                         return Result.Failure.INVALID_CONTENT;
                     }
                     embeds.add(editableEmbed(object));
@@ -235,8 +242,7 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
             var edited = discord.api().patch().uri("/channels/{channelId}/messages/{messageId}", channelId, messageId)
                     .header("Authorization", bot.token()).body(body)
                     .retrieve().body(JsonNode.class);
-            return edited != null && messageId.equals(edited.path("id").asString())
-                    && channelId.equals(edited.path("channel_id").asString())
+            return matchesMessage(edited, channelId, messageId)
                     ? new Result.Success(messageId) : Result.Failure.UNAVAILABLE;
         } catch (HttpClientErrorException failure) {
             return classifyMessageFailure(failure);
@@ -261,6 +267,44 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
         } catch (RestClientException _) {
             return Result.Failure.UNAVAILABLE;
         }
+    }
+
+    @Override
+    public Result.Failure checkArchivedMessage(
+            String guildId, @Nullable String applicationId, String channelId, String messageId, String actorId) {
+        try {
+            String token = verifiedToken(applicationId);
+            if (token == null) {
+                return Result.Failure.UNAVAILABLE;
+            }
+            var thread = discord.api().get().uri("/channels/{channelId}", channelId)
+                    .header("Authorization", token).retrieve().body(JsonNode.class);
+            if (thread == null || !channelId.equals(thread.path("id").stringValue(null))
+                    || !guildId.equals(thread.path("guild_id").stringValue(null))
+                    || !thread.path("type").isIntegralNumber() || thread.path("type").intValue(-1) != PUBLIC_THREAD_TYPE
+                    || !thread.path("thread_metadata").path("archived").booleanValue(false)) {
+                return Result.Failure.CHANNEL_ABSENT;
+            }
+
+            try {
+                var message = discord.api().get().uri("/channels/{channelId}/messages/{messageId}", channelId, messageId)
+                        .header("Authorization", token).retrieve().body(JsonNode.class);
+                return matchesMessage(message, channelId, messageId)
+                        ? Result.Failure.ARCHIVED_MESSAGE_EXISTS : Result.Failure.UNAVAILABLE;
+            } catch (HttpClientErrorException failure) {
+                return classifyMessageFailure(failure);
+            }
+        } catch (HttpClientErrorException failure) {
+            var result = classifyMessageFailure(failure);
+            return result == Result.Failure.MESSAGE_ABSENT ? Result.Failure.CHANNEL_ABSENT : result;
+        } catch (RestClientException _) {
+            return Result.Failure.UNAVAILABLE;
+        }
+    }
+
+    private static boolean matchesMessage(@Nullable JsonNode message, String channelId, String messageId) {
+        return message != null && messageId.equals(message.path("id").stringValue(null))
+                && channelId.equals(message.path("channel_id").stringValue(null));
     }
 
     private static ObjectNode payload(Draft draft) {

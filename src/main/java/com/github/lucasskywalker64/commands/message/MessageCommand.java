@@ -83,7 +83,9 @@ public class MessageCommand implements SubcommandModule {
 
         var actor = new GuildActor.Discord(context.actorId(), context.enrollment());
         var access = new Access(actor, context.guildId(), context.enrollment());
-        var directory = new JdaReactionRoleGuildDirectory(guild, event.getMember());
+        var selectedThread = channel.getType() == ChannelType.GUILD_PUBLIC_THREAD
+                ? channel.asThreadChannel() : null;
+        var directory = new JdaReactionRoleGuildDirectory(guild, event.getMember(), selectedThread);
         var embedOption = event.getOption("embed");
         var draft = new Draft(embedOption != null && embedOption.getAsBoolean(),
                 option(event, "message"), option(event, "title"), option(event, "image"));

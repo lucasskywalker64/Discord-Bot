@@ -49,6 +49,7 @@ export function MessagesPanel({ csrf, onManageGuild, onBusyChange }: {
   const [reload, setReload] = useState(0);
   const [action, setAction] = useState<Action>("create");
   const [channelId, setChannelId] = useState("");
+  const [manualChannelId, setManualChannelId] = useState("");
   const [messageId, setMessageId] = useState("");
   const [embed, setEmbed] = useState(false);
   const [message, setMessage] = useState("");
@@ -131,16 +132,17 @@ export function MessagesPanel({ csrf, onManageGuild, onBusyChange }: {
     event.preventDefault();
     if (!guild || busy || removal) return;
     const channel = guild.channels.find(item => item.id === channelId);
-    if (!channel) return;
+    const targetChannelId = channel?.id ?? (action === "remove" && channelId === "manual" ? manualChannelId : "");
+    if (!targetChannelId) return;
     const base = settingsPath(guild.id);
-    const target = `${base}/${encodeURIComponent(channel.id)}/${encodeURIComponent(messageId)}`;
+    const target = `${base}/${encodeURIComponent(targetChannelId)}/${encodeURIComponent(messageId)}`;
     setError("");
     setNotice("");
     if (action === "remove") {
       setRemoval({
         path: `${target}?enrollment=${encodeURIComponent(guild.enrollment)}`,
         guild: `${guild.name} (${guild.id})`,
-        channel: `${channelLabel(channel)} (${channel.id})`,
+        channel: channel ? `${channelLabel(channel)} (${channel.id})` : `channel ${targetChannelId}`,
         message: messageId,
       });
       return;
@@ -190,6 +192,8 @@ export function MessagesPanel({ csrf, onManageGuild, onBusyChange }: {
         <span>Action</span>
         <select value={action} disabled={busy || !!removal} onChange={event => {
           setAction(event.target.value as Action);
+          if (channelId === "manual") setChannelId("");
+          setManualChannelId("");
           setMessageId("");
           setMessage("");
           setTitle("");
@@ -208,8 +212,15 @@ export function MessagesPanel({ csrf, onManageGuild, onBusyChange }: {
         <select required disabled={busy || !!removal} value={channelId} onChange={event => setChannelId(event.target.value)}>
           <option value="">Select a channel</option>
           {guild.channels.map(channel => <option key={channel.id} value={channel.id}>{channelLabel(channel)}</option>)}
+          {action === "remove" && <option value="manual">Enter channel ID</option>}
         </select>
       </label>
+      {action === "remove" && channelId === "manual" && <label className="field">
+        <span>Channel ID</span>
+        <input required inputMode="numeric" pattern="[1-9][0-9]{0,19}" disabled={busy || !!removal}
+          value={manualChannelId} onChange={event => setManualChannelId(event.target.value)} />
+        <small>Use the exact channel ID when retrying removal in an archived public thread.</small>
+      </label>}
       {action !== "create" && <label className="field">
         <span>Message ID</span>
         <input required inputMode="numeric" pattern="[1-9][0-9]{0,19}" disabled={busy || !!removal}
@@ -253,7 +264,7 @@ export function MessagesPanel({ csrf, onManageGuild, onBusyChange }: {
         </>}
       </>}
       {!removal && <div className="form-actions">
-        <button className="primary" type="submit" disabled={busy || guild.channels.length === 0}>{actionLabels[action]}</button>
+        <button className="primary" type="submit" disabled={busy || (action !== "remove" && guild.channels.length === 0)}>{actionLabels[action]}</button>
       </div>}
     </form>
     {removal && <section aria-label="Confirm message removal">

@@ -40,6 +40,8 @@ public final class ProviderTestServer implements AutoCloseable {
     public final Map<String, String> guildRoles = new ConcurrentHashMap<>();
     public final Map<String, String> guildBotMembers = new ConcurrentHashMap<>();
     public final Map<String, String> guildEmojis = new ConcurrentHashMap<>();
+    public final Map<String, String> channelDetails = new ConcurrentHashMap<>();
+    public final Map<String, String> messageResponseOverrides = new ConcurrentHashMap<>();
     public final Map<String, String> channelMessages = new ConcurrentHashMap<>();
     private final List<Received> discordMutations = new CopyOnWriteArrayList<>();
     private final AtomicInteger discordIdSequence = new AtomicInteger(70000);
@@ -163,6 +165,10 @@ public final class ProviderTestServer implements AutoCloseable {
             }
             if (("PATCH".equals(method) || "DELETE".equals(method)) && rest.contains("/messages/")) {
                 handleMessageChange(request, rest);
+                return;
+            }
+            if ("GET".equals(method) && channelDetails.containsKey(rest)) {
+                respond(request, channelDetails.get(rest));
                 return;
             }
             if ("DELETE".equals(method)) {
@@ -375,7 +381,9 @@ public final class ProviderTestServer implements AutoCloseable {
             }
 
             var message = JSON.createObjectNode();
-            if (!create) {
+            if (create) {
+                message.putArray("embeds");
+            } else {
                 String original = channelMessages.get(key);
                 if (original == null) {
                     send(request, "{\"code\":10008}", 404);
@@ -397,7 +405,7 @@ public final class ProviderTestServer implements AutoCloseable {
             }
             String response = JSON.writeValueAsString(message);
             channelMessages.put(key, response);
-            send(request, response, 200);
+            send(request, messageResponseOverrides.getOrDefault(received.method() + " " + received.path(), response), 200);
         }
     }
 
@@ -411,7 +419,7 @@ public final class ProviderTestServer implements AutoCloseable {
                 String body = override == 403 ? "{\"code\":50001,\"message\":\"Missing Access\"}"
                         : override == 404 ? "{\"code\":10008,\"message\":\"Unknown Message\"}"
                         : "{\"message\":\"error\"}";
-                send(request, body, override);
+                send(request, messageResponseOverrides.getOrDefault("GET " + received.path(), body), override);
                 return;
             }
             int idx = rest.indexOf("/messages/");

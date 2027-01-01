@@ -32,10 +32,16 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
 
     private final Guild guild;
     private final @Nullable Member invokingMember;
+    private final @Nullable ThreadChannel selectedThread;
 
     public JdaReactionRoleGuildDirectory(Guild guild, @Nullable Member invokingMember) {
+        this(guild, invokingMember, null);
+    }
+
+    public JdaReactionRoleGuildDirectory(Guild guild, @Nullable Member invokingMember, @Nullable ThreadChannel selectedThread) {
         this.guild = Objects.requireNonNull(guild, "guild");
         this.invokingMember = invokingMember;
+        this.selectedThread = selectedThread;
     }
 
     @Override
@@ -46,7 +52,8 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
         if (expectedApplicationId != null && !expectedApplicationId.equals(guild.getJDA().getSelfUser().getApplicationId())) {
             return new LookupResult.Unavailable();
         }
-        return new LookupResult.Present(new JdaGuildView(guild, invokingMember));
+        String archivedSelection = selectedThread != null && selectedThread.isArchived() ? selectedThread.getId() : null;
+        return new LookupResult.Present(new JdaGuildView(guild, invokingMember, archivedSelection));
     }
 
     @Override
@@ -106,8 +113,12 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
     @Override
     public boolean canUseMessageChannel(String guildId, String channelId, String actorId) {
         var channel = messageChannel(guildId, channelId);
+        return channel != null && canViewChannel(channel, guildId, actorId);
+    }
+
+    private boolean canViewChannel(GuildMessageChannel channel, String guildId, String actorId) {
         // Discord grants access to the slash command before delivery, including guild command overrides.
-        return channel != null && invokingMember != null && actorId.equals(invokingMember.getId())
+        return invokingMember != null && actorId.equals(invokingMember.getId())
                 && guildId.equals(invokingMember.getGuild().getId())
                 && invokingMember.hasPermission(channel, Permission.VIEW_CHANNEL);
     }
@@ -174,6 +185,27 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
         try {
             channel.deleteMessageById(messageId).complete();
             return new Result.Success(messageId);
+        } catch (RuntimeException failure) {
+            return classifyMessageFailure(failure);
+        }
+    }
+
+    @Override
+    public Result.Failure checkArchivedMessage(
+            String guildId, @Nullable String applicationId, String channelId, String messageId, String actorId) {
+        // The channel resolved by Discord for this interaction can be an archived thread outside the gateway cache.
+        if (selectedThread == null || !guildId.equals(guild.getId())
+                || !guildId.equals(selectedThread.getGuild().getId()) || !channelId.equals(selectedThread.getId())
+                || selectedThread.getType() != ChannelType.GUILD_PUBLIC_THREAD || !selectedThread.isArchived()) {
+            return Result.Failure.CHANNEL_ABSENT;
+        }
+        if (!canViewChannel(selectedThread, guildId, actorId)) {
+            return Result.Failure.ACTOR_DENIED;
+        }
+        try {
+            var message = selectedThread.retrieveMessageById(messageId).complete();
+            return message != null && messageId.equals(message.getId()) && channelId.equals(message.getChannelId())
+                    ? Result.Failure.ARCHIVED_MESSAGE_EXISTS : Result.Failure.UNAVAILABLE;
         } catch (RuntimeException failure) {
             return classifyMessageFailure(failure);
         }
@@ -300,7 +332,8 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
         return self != null && self.canInteract(role);
     }
 
-    private record JdaGuildView(Guild guild, @Nullable Member invokingMember) implements GuildView {
+    private record JdaGuildView(Guild guild, @Nullable Member invokingMember, @Nullable String archivedSelection)
+            implements GuildView {
         @Override
         public String ownerId() {
             return Long.toUnsignedString(guild.getOwnerIdLong());
@@ -317,7 +350,7 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
 
         @Override
         public boolean hasTargetChannel(String channelId) {
-            return resolveSupportedChannel(guild, channelId) != null;
+            return !channelId.equals(archivedSelection) && resolveSupportedChannel(guild, channelId) != null;
         }
 
         @Override

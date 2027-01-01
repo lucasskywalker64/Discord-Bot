@@ -248,6 +248,45 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             var posted = providers.discordMutations().getLast();
             assertEquals("/discord/channels/" + TEXT_A + "/messages", posted.path());
             assertEquals("First line\nSecond line", JSON.readTree(posted.body()).path("content").asString());
+
+            String id = JSON.readTree(created.body()).path("messageId").asString();
+            String key = TEXT_A + ":" + id;
+            String target = messageSettings(GUILD_A) + "/" + TEXT_A + "/" + id;
+            String edit = JSON.writeValueAsString(Map.of("enrollment", enrollment, "embed", true, "title", "First embed"));
+            var addedEmbed = owner.patchJson(target, edit);
+            assertEquals(200, addedEmbed.statusCode(), addedEmbed::body);
+            String original = providers.channelMessages.get(key);
+            var withEmbed = JSON.readTree(original);
+            assertEquals("First embed", withEmbed.path("embeds").get(0).path("title").asString());
+            assertEquals("First line\nSecond line", withEmbed.path("content").asString());
+
+            providers.clearDiscordMutations();
+            for (String malformed : List.of(
+                    original.replace("\"" + id + "\"", id),
+                    original.replace("\"" + TEXT_A + "\"", "[]"),
+                    original.replace("\"test-bot-user\"", "{}"),
+                    original.replace("\"rich\"", "[]"))) {
+                providers.channelMessages.put(key, malformed);
+                var rejected = owner.patchJson(target, edit);
+                assertEquals(503, rejected.statusCode(), rejected::body);
+            }
+            assertTrue(providers.discordMutations().isEmpty());
+            providers.channelMessages.put(key, original);
+            providers.messageResponseOverrides.put("PATCH " + posted.path() + "/" + id, original.replace("\"" + id + "\"", id));
+            var uncertainEdit = owner.patchJson(target, edit);
+            assertEquals(503, uncertainEdit.statusCode(), uncertainEdit::body);
+
+            String createPath = "POST " + posted.path();
+            String createBody = JSON.writeValueAsString(Map.of("enrollment", enrollment, "channelId", TEXT_A,
+                    "embed", false, "message", "Unknown delivery"));
+            for (String malformed : List.of(
+                    "{\"id\":700123,\"channel_id\":\"9001\"}",
+                    "{\"id\":{},\"channel_id\":\"9001\"}",
+                    "{\"id\":\"700123\",\"channel_id\":[]}")) {
+                providers.messageResponseOverrides.put(createPath, malformed);
+                var uncertainPost = owner.postJson(messageSettings(GUILD_A), createBody);
+                assertEquals(503, uncertainPost.statusCode(), uncertainPost::body);
+            }
         }
     }
 
@@ -374,6 +413,82 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             assertTrue(mappings.findByMessage(GUILD_A, NEWS_A, messageId).isEmpty());
             assertTrue(mappings.findByGuildAndRole(GUILD_B, ROLE_B1).isPresent());
             assertTrue(providers.channelMessages.containsKey(TEXT_B + ":" + MSG_B1));
+        }
+    }
+
+    @Test
+    void dashboardRetriesCleanupAfterThePublicThreadArchives() throws Exception {
+        var gateway = mockGateway();
+        try (var application = startApplication(gateway.factory());
+             var admin = new Browser(adminPort(webServer(application)));
+             var owner = new Browser(webServer(application).getPort())) {
+            saveDiscordOAuth(admin, owner.port);
+            awaitListener(application, gateway);
+            owner.signInAs(OWNER_A);
+            String enrollment = enrollGuild(owner, GUILD_A);
+            String base = messageSettings(GUILD_A);
+            String draft = JSON.writeValueAsString(Map.of("channelId", THREAD_A, "enrollment", enrollment,
+                    "embed", false, "message", "Pick a role", "roles", "<@&8010>", "emojis", "👍"));
+            var created = owner.postJson(base, draft);
+            assertEquals(200, created.statusCode(), created::body);
+            String messageId = JSON.readTree(created.body()).path("messageId").asString();
+            String target = base + "/" + THREAD_A + "/" + messageId;
+            String removal = target + "?enrollment=" + enrollment;
+            var repo = application.getBean(ReactionRoleRepository.class);
+            var db = application.getBean(JdbcTemplate.class);
+            db.execute("""
+                    CREATE FUNCTION block_mapping_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'fixture refused cleanup'; END; $$
+                    """);
+            db.execute("""
+                    CREATE TRIGGER block_mapping_delete BEFORE DELETE ON reaction_role_mapping
+                    FOR EACH ROW EXECUTE FUNCTION block_mapping_delete()
+                    """);
+            var failed = owner.delete(removal);
+            assertEquals(503, failed.statusCode(), failed::body);
+            assertTrue(failed.body().contains(messageId));
+            assertFalse(providers.channelMessages.containsKey(THREAD_A + ":" + messageId));
+            assertEquals(1, repo.findByMessage(GUILD_A, THREAD_A, messageId).size());
+            db.execute("DROP TRIGGER block_mapping_delete ON reaction_role_mapping");
+
+            providers.guildThreads.put(GUILD_A, "{\"threads\":[]}");
+            String threadDetails = """
+                    {"id":"9003","guild_id":"111","type":11,"thread_metadata":{"archived":true}}
+                    """;
+            providers.clearDiscordMutations();
+            assertEquals(503, owner.delete(removal).statusCode());
+            assertEquals(1, repo.findByMessage(GUILD_A, THREAD_A, messageId).size());
+            providers.channelDetails.put(THREAD_A, threadDetails.replace(GUILD_A, GUILD_B));
+            assertEquals(400, owner.delete(removal).statusCode());
+            providers.channelDetails.put(THREAD_A, threadDetails);
+            assertEquals(400, owner.postJson(base, draft).statusCode());
+            assertEquals(400, owner.patchJson(target, JSON.writeValueAsString(
+                    Map.of("enrollment", enrollment, "embed", false, "message", "Changed"))).statusCode());
+
+            providers.guildOwners.put(GUILD_A, MEMBER_A);
+            assertEquals(403, owner.delete(removal).statusCode());
+            providers.guildOwners.put(GUILD_A, OWNER_A);
+            String lookup = "/discord/channels/" + THREAD_A + "/messages/" + messageId;
+            for (var failure : Map.of(403, 409, 503, 503).entrySet()) {
+                providers.status(lookup, failure.getKey());
+                assertEquals(failure.getValue(), owner.delete(removal).statusCode());
+            }
+            providers.status(lookup, 404);
+            providers.messageResponseOverrides.put("GET " + lookup, "{\"code\":10003}");
+            assertEquals(400, owner.delete(removal).statusCode());
+            providers.status(lookup, 200);
+            providers.channelMessages.put(THREAD_A + ":" + messageId,
+                    JSON.writeValueAsString(Map.of("id", messageId, "channel_id", THREAD_A)));
+            var stillPresent = owner.delete(removal);
+            assertEquals(400, stillPresent.statusCode(), stillPresent::body);
+            assertEquals("archived_message_exists", JSON.readTree(stillPresent.body()).path("code").asString());
+            assertEquals(1, repo.findByMessage(GUILD_A, THREAD_A, messageId).size());
+
+            providers.channelMessages.remove(THREAD_A + ":" + messageId);
+            var retried = owner.delete(removal);
+            assertEquals(200, retried.statusCode(), retried::body);
+            assertTrue(repo.findByMessage(GUILD_A, THREAD_A, messageId).isEmpty());
+            assertTrue(providers.discordMutations().isEmpty(), "Archived cleanup must only read Discord state");
         }
     }
 
@@ -551,8 +666,7 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             var missing = discordError(ErrorResponse.UNKNOWN_MESSAGE);
             when(delete.complete())
                     .thenThrow(denied)
-                    .thenThrow(new IllegalStateException("Provider response lost"))
-                    .thenThrow(missing);
+                    .thenThrow(new IllegalStateException("Provider response lost"));
             var remove = Map.<String, Object>of("messageid", MSG_A2);
             String permission = invokeMessage(gateway.jda(), listener, guild, guild, thread, OWNER_A, true, "remove", remove);
             assertTrue(permission.contains("lacks permission"), permission);
@@ -560,8 +674,34 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             String uncertain = invokeMessage(gateway.jda(), listener, guild, guild, thread, OWNER_A, true, "remove", remove);
             assertTrue(uncertain.contains("did not confirm"), uncertain);
             assertEquals(2, mappings.findByMessage(GUILD_A, THREAD_A, MSG_A2).size());
+            when(guild.getThreadChannelById(THREAD_A)).thenReturn(null);
+            when(thread.getGuild()).thenReturn(guild);
+            when(thread.isArchived()).thenReturn(true);
+            org.mockito.Mockito.clearInvocations(retrieve);
+            String unauthorizedCleanup = invokeMessage(gateway.jda(), listener, guild, guild, thread,
+                    MEMBER_A, false, "remove", remove);
+            assertTrue(unauthorizedCleanup.contains("cannot manage messages"), unauthorizedCleanup);
+            verify(retrieve, never()).complete();
+            String existingMessage = invokeMessage(gateway.jda(), listener, guild, guild, thread, OWNER_A, true, "remove", remove);
+            assertTrue(existingMessage.contains("still exists"), existingMessage);
+            var unknownChannel = discordError(ErrorResponse.UNKNOWN_CHANNEL);
+            var staleThread = mock(ThreadChannel.class);
+            when(staleThread.getType()).thenReturn(ChannelType.GUILD_PUBLIC_THREAD);
+            when(guild.getThreadChannelById(THREAD_A)).thenReturn(staleThread);
+            var rejectedEdit = invokeMessage(gateway.jda(), listener, guild, guild, thread,
+                    OWNER_A, true, "edit", Map.of("messageid", MSG_A2, "embed", false, "message", "Edited"));
+            assertTrue(rejectedEdit.contains("active public thread"), rejectedEdit);
+            verify(staleThread, never()).editMessageById(anyString(), anyString());
+            when(retrieve.complete()).thenThrow(denied, unknownChannel, missing);
+            assertTrue(invokeMessage(gateway.jda(), listener, guild, guild, thread, OWNER_A, true, "remove", remove)
+                    .contains("lacks permission"));
+            assertTrue(invokeMessage(gateway.jda(), listener, guild, guild, thread, OWNER_A, true, "remove", remove)
+                    .contains("channel is no longer available"));
+            assertEquals(2, mappings.findByMessage(GUILD_A, THREAD_A, MSG_A2).size());
             String retried = invokeMessage(gateway.jda(), listener, guild, guild, thread, OWNER_A, true, "remove", remove);
             assertTrue(retried.contains("already absent"), retried);
+            verify(delete, org.mockito.Mockito.times(2)).complete();
+            verify(staleThread, never()).deleteMessageById(anyString());
             assertTrue(mappings.findByMessage(GUILD_A, THREAD_A, MSG_A2).isEmpty());
 
             var news = guild.getNewsChannelById(NEWS_A);
@@ -601,6 +741,10 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
         String channelId = channel.getId();
         when(selected.getId()).thenReturn(channelId);
         when(selected.getGuild()).thenReturn(channelGuild);
+        if (channel instanceof ThreadChannel thread) {
+            when(selected.getType()).thenReturn(ChannelType.GUILD_PUBLIC_THREAD);
+            when(selected.asThreadChannel()).thenReturn(thread);
+        }
         var channelOption = mock(OptionMapping.class);
         when(channelOption.getName()).thenReturn("channel");
         when(channelOption.getAsChannel()).thenReturn(selected);
