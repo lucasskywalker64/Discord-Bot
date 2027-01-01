@@ -21,6 +21,12 @@ import java.util.regex.Pattern;
 public class GuildMessageHandler {
 
     private static final int MAX_REACTIONS = 20;
+    private static final int MAX_TEXT_LENGTH = 2000;
+    private static final int MAX_EMBED_DESCRIPTION_LENGTH = 4096;
+    private static final int MAX_EMBED_TITLE_LENGTH = 256;
+    private static final int MAX_THUMBNAIL_URL_LENGTH = 2000;
+    private static final int MAX_ROLE_MENTIONS_LENGTH = 6000;
+    private static final int MAX_EMOJI_LIST_LENGTH = 17000;
     private static final Pattern ID = Pattern.compile("[1-9][0-9]{0,19}");
     private static final Pattern ROLE = Pattern.compile("<@&([1-9][0-9]{0,19})>");
 
@@ -128,6 +134,17 @@ public class GuildMessageHandler {
         });
     }
 
+    public static boolean isId(@Nullable String value) {
+        if (value == null || !ID.matcher(value).matches()) {
+            return false;
+        }
+        try {
+            Long.parseUnsignedLong(value);
+            return true;
+        } catch (NumberFormatException _) {
+            return false;
+        }
+    }
     private static @Nullable GuildOperationOutcome<MessageChange> checkChannel(
             Access access, GuildMessageDirectory directory, ReactionRoleHandler.MessageGuild guild, String channelId) {
         if (!isId(channelId) || !guild.view().hasTargetChannel(channelId)) {
@@ -139,7 +156,8 @@ public class GuildMessageHandler {
             return new GuildOperationOutcome.Forbidden<>(GuildOperationOutcome.Forbidden.Reason.NOT_AUTHORIZED,
                     "channel_access_denied", "You cannot manage messages in the selected channel.");
         }
-        return null;
+        var ownerFailure = guild.verifyDashboardOwner();
+        return ownerFailure == null ? null : GuildOperationOutcome.propagateFailure(ownerFailure);
     }
 
     private static boolean confirmedAbsent(Result result) {
@@ -189,7 +207,7 @@ public class GuildMessageHandler {
 
     private static boolean validDraft(Draft draft, boolean create) {
         String message = draft.message();
-        if (message != null && (message.isBlank() || message.length() > (draft.embed() ? 4096 : 2000))) {
+        if (message != null && (message.isBlank() || message.length() > (draft.embed() ? MAX_EMBED_DESCRIPTION_LENGTH : MAX_TEXT_LENGTH))) {
             return false;
         }
         if (create || !draft.embed()) {
@@ -199,12 +217,12 @@ public class GuildMessageHandler {
         } else if (message == null && draft.title() == null && draft.image() == null) {
             return false;
         }
-        return (draft.title() == null || (!draft.title().isBlank() && draft.title().length() <= 256))
+        return (draft.title() == null || (!draft.title().isBlank() && draft.title().length() <= MAX_EMBED_TITLE_LENGTH))
                 && (draft.image() == null || validImage(draft.image()));
     }
 
     private static boolean validImage(String image) {
-        if (image.length() > 2000) {
+        if (image.length() > MAX_THUMBNAIL_URL_LENGTH) {
             return false;
         }
         try {
@@ -220,7 +238,8 @@ public class GuildMessageHandler {
         if (roles == null && emojis == null) {
             return List.of();
         }
-        if (roles == null || emojis == null || roles.length() > 6000 || emojis.length() > 17000) {
+        if (roles == null || emojis == null || roles.length() > MAX_ROLE_MENTIONS_LENGTH
+                || emojis.length() > MAX_EMOJI_LIST_LENGTH) {
             return null;
         }
         var mentions = ROLE.matcher(roles);
@@ -246,15 +265,4 @@ public class GuildMessageHandler {
         return result.size() == orderedEmojis.length && roles.substring(end).isBlank() ? List.copyOf(result) : null;
     }
 
-    public static boolean isId(@Nullable String value) {
-        if (value == null || !ID.matcher(value).matches()) {
-            return false;
-        }
-        try {
-            Long.parseUnsignedLong(value);
-            return true;
-        } catch (NumberFormatException _) {
-            return false;
-        }
-    }
 }

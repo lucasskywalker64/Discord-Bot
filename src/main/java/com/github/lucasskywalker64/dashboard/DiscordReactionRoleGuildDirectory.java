@@ -158,6 +158,23 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
     }
 
     @Override
+    public Ownership verifyOwner(String guildId, @Nullable String applicationId, String ownerId) {
+        try {
+            String token = verifiedToken(applicationId);
+            if (token == null) {
+                return Ownership.UNAVAILABLE;
+            }
+            String currentOwner = discord.owner(guildId, token);
+            if (currentOwner == null) {
+                return Ownership.UNAVAILABLE;
+            }
+            return ownerId.equals(currentOwner) ? Ownership.CONFIRMED : Ownership.CHANGED;
+        } catch (RestClientException _) {
+            return Ownership.UNAVAILABLE;
+        }
+    }
+
+    @Override
     public Result createMessage(String guildId, @Nullable String applicationId, String channelId, Draft draft) {
         try {
             String token = verifiedToken(applicationId);
@@ -201,12 +218,16 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
             }
             var body = payload(draft);
             if (draft.embed()) {
+                JsonNode originalEmbeds = old.path("embeds");
+                if (!originalEmbeds.isArray()) {
+                    return Result.Failure.UNAVAILABLE;
+                }
                 var embeds = body.putArray("embeds");
-                for (JsonNode embed : old.path("embeds")) {
+                for (JsonNode embed : originalEmbeds) {
                     if (!"rich".equals(embed.path("type").asString()) || !(embed instanceof ObjectNode object)) {
                         return Result.Failure.INVALID_CONTENT;
                     }
-                    embeds.add(object.deepCopy());
+                    embeds.add(editableEmbed(object));
                 }
                 ObjectNode first = embeds.isEmpty() ? embeds.addObject() : (ObjectNode) embeds.get(0);
                 applyDraft(first, draft);
@@ -248,6 +269,17 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
             body.put("content", draft.message());
         }
         return body;
+    }
+
+    private static ObjectNode editableEmbed(ObjectNode original) {
+        var embed = original.deepCopy();
+        embed.remove(List.of("type", "provider", "video"));
+        for (String section : List.of("author", "footer", "image", "thumbnail")) {
+            if (embed.path(section) instanceof ObjectNode media) {
+                media.remove(List.of("proxy_url", "proxy_icon_url", "height", "width"));
+            }
+        }
+        return embed;
     }
 
     private static void applyDraft(ObjectNode embed, Draft draft) {

@@ -9,6 +9,14 @@ public interface GuildMessageDirectory extends ReactionRoleGuildDirectory {
         return false;
     }
 
+    default Ownership verifyOwner(String guildId, @Nullable String applicationId, String ownerId) {
+        return Ownership.UNAVAILABLE;
+    }
+
+    enum Ownership {
+        CONFIRMED, CHANGED, UNAVAILABLE
+    }
+
     Result createMessage(String guildId, @Nullable String applicationId, String channelId, Draft draft);
 
     Result editMessage(String guildId, @Nullable String applicationId, String channelId, String messageId, Draft draft);

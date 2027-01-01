@@ -462,7 +462,9 @@ public class ReactionRoleHandler {
             GuildActor actor, String guildId, @Nullable UUID expectedEnrollment, GuildMessageDirectory directory,
             Function<MessageGuild, GuildOperationOutcome<T>> action) {
         return withGuildLock(guildId, () -> {
-            Precheck precheck = precheck(actor, guildId, expectedEnrollment);
+            Precheck precheck = actor instanceof GuildActor.Discord discord
+                    ? precheckDiscordMessage(guildId, discord.enrollment())
+                    : precheck(actor, guildId, expectedEnrollment);
             if (precheck instanceof Precheck.Rejected(var outcome)) {
                 return propagateFailure(outcome);
             }
@@ -481,6 +483,16 @@ public class ReactionRoleHandler {
                 case TxAuth.Rejected(var outcome) -> propagateFailure(outcome);
             };
         });
+    }
+
+    private Precheck precheckDiscordMessage(String guildId, UUID enrollment) {
+        if (!enrollment.equals(configuredGuilds.enrollment(guildId))) {
+            return new Precheck.Rejected(guildNotConfigured());
+        }
+        return runBounded(readTransactions, () -> configurations.findActiveApplicationId(guildId, enrollment)
+                .<Precheck>map(Precheck.Valid::new)
+                .orElseGet(() -> new Precheck.Rejected(discordUnavailable())),
+                () -> new Precheck.Rejected(storageUnavailable()));
     }
 
     public record RoleEmoji(String roleId, String emoji) {}
@@ -529,17 +541,19 @@ public class ReactionRoleHandler {
             if (pairs.isEmpty()) {
                 return new GuildOperationOutcome.Success<>(new NewMappings(List.of()));
             }
+            if (actor instanceof GuildActor.Discord && !view.ownerId().equals(actor.discordId())
+                    && !view.isAdministrator(actor.discordId())) {
+                return notAuthorized();
+            }
             var checked = new ArrayList<CheckedPair>();
             var roles = new HashSet<String>();
-            var emojis = new HashSet<String>();
             for (RoleEmoji pair : pairs) {
                 var result = checkPair(guildId, actor.discordId(), view, pair);
                 if (!(result instanceof GuildOperationOutcome.Success(var valid))) {
                     return propagateFailure(result);
                 }
-                String emojiKey = valid.customEmojiId() == null
-                        ? valid.emoji().replace("\uFE0F", "") : valid.customEmojiId();
-                if (!roles.add(valid.roleId()) || !emojis.add(emojiKey)) {
+                if (!roles.add(valid.roleId()) || checked.stream().anyMatch(existing ->
+                        ReactionRoleEmoji.matches(existing.emoji(), valid.emoji(), valid.customEmojiId()))) {
                     return new GuildOperationOutcome.ValidationFailed<>(
                             "duplicate_pair", "Use each role and emoji only once on the new message.");
                 }
@@ -563,6 +577,17 @@ public class ReactionRoleHandler {
             }, ReactionRoleHandler::storageUnavailable);
         }
 
+        public @Nullable GuildOperationOutcome<Void> verifyDashboardOwner() {
+            if (!(actor instanceof GuildActor.Dashboard dashboard)) {
+                return null;
+            }
+            return switch (directory.verifyOwner(guildId, applicationId, dashboard.discordId())) {
+                case CONFIRMED -> null;
+                case CHANGED -> notMessageOwner();
+                case UNAVAILABLE -> discordUnavailable();
+            };
+        }
+
         public GuildOperationOutcome<Boolean> addNewMappings(String channelId, String messageId, NewMappings mappings) {
             if (mappings.pairs.isEmpty()) {
                 return new GuildOperationOutcome.Success<>(true);
@@ -574,6 +599,10 @@ public class ReactionRoleHandler {
                 if (failure != null) {
                     return propagateFailure(failure);
                 }
+            }
+            var ownerFailure = verifyDashboardOwner();
+            if (ownerFailure != null) {
+                return propagateFailure(ownerFailure);
             }
             return runBounded(writeTransactions, () -> {
                 TxAuth verified = verifyInTransaction(actor, guildId, enrollment, true);
@@ -790,9 +819,7 @@ public class ReactionRoleHandler {
         return switch (actor) {
             case GuildActor.Dashboard dashboard -> {
                 if (!guildView.ownerId().equals(dashboard.discordId())) {
-                    yield new Inspection.Rejected(reactionRoles ? notOwner() : new GuildOperationOutcome.Forbidden<>(
-                            GuildOperationOutcome.Forbidden.Reason.NOT_OWNER, "not_guild_owner",
-                            "Only the current guild owner can manage messages from the dashboard."));
+                    yield new Inspection.Rejected(reactionRoles ? notOwner() : notMessageOwner());
                 }
                 yield new Inspection.Valid(guildView);
             }
@@ -927,6 +954,12 @@ public class ReactionRoleHandler {
                 GuildOperationOutcome.Forbidden.Reason.NOT_OWNER,
                 "not_guild_owner",
                 "Only the current guild owner can read or change reaction roles from the dashboard.");
+    }
+
+    private static <T> GuildOperationOutcome.Forbidden<T> notMessageOwner() {
+        return new GuildOperationOutcome.Forbidden<>(
+                GuildOperationOutcome.Forbidden.Reason.NOT_OWNER, "not_guild_owner",
+                "Only the current guild owner can manage messages from the dashboard.");
     }
 
     private static <T> GuildOperationOutcome.Forbidden<T> notAuthorized() {

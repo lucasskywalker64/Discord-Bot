@@ -18,6 +18,7 @@ import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.SelfMember;
+import net.dv8tion.jda.api.entities.SelfUser;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.entities.channel.concrete.NewsChannel;
@@ -291,6 +292,11 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             assertEquals(400, ownerA.postJson(base, post.replace("8011", "8010")).statusCode());
             assertEquals(400, ownerA.postJson(base, post.replace("<@&8011>", "<@101>")).statusCode());
             assertEquals(400, ownerA.postJson(base, post.replace("emojis", "omitted")).statusCode());
+            assertEquals(400, ownerA.postJson(base, post.replace("https://example.test/thumbnail.png",
+                    "file:///thumbnail.png")).statusCode());
+            var tooManyPairs = ownerA.postJson(base, post.replace("👍;❤️", "👍;".repeat(20) + "❤️"));
+            assertEquals(400, tooManyPairs.statusCode());
+            assertEquals("invalid_pairs", JSON.readTree(tooManyPairs.body()).path("code").asString());
             assertTrue(providers.discordMutations().isEmpty());
 
             var created = ownerA.postJson(base, post);
@@ -314,10 +320,15 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             existing.putArray("attachments").addObject().put("id", "789");
             var embeds = (tools.jackson.databind.node.ArrayNode) existing.path("embeds");
             ((tools.jackson.databind.node.ObjectNode) embeds.get(0)).putObject("footer").put("text", "Original footer");
+            ((tools.jackson.databind.node.ObjectNode) embeds.get(0).path("thumbnail"))
+                    .put("proxy_url", "https://cdn.example.test/thumb.png").put("width", 32);
             embeds.addObject().put("type", "rich").put("description", "Second embed");
             providers.channelMessages.put(key, JSON.writeValueAsString(existing));
             String target = base + "/" + NEWS_A + "/" + messageId;
             String edit = JSON.writeValueAsString(Map.of("enrollment", enrollmentA, "embed", true, "title", "New title"));
+            assertEquals(400, ownerA.patchJson(base + "/" + NEWS_A + "/18446744073709551616", edit).statusCode());
+            assertEquals(400, ownerA.patchJson(target,
+                    JSON.writeValueAsString(Map.of("enrollment", enrollmentA, "embed", true))).statusCode());
             assertEquals(200, ownerA.patchJson(target, edit).statusCode());
             var updated = JSON.readTree(providers.channelMessages.get(key));
             assertEquals("Original text", updated.path("content").asString());
@@ -326,6 +337,17 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             assertEquals("Start\nbody", updated.path("embeds").get(0).path("description").asString());
             assertEquals("Original footer", updated.path("embeds").get(0).path("footer").path("text").asString());
             assertEquals(existing.path("embeds").get(1), updated.path("embeds").get(1));
+
+            var editedThumbnail = updated.path("embeds").get(0).path("thumbnail");
+            assertEquals("https://example.test/thumbnail.png", editedThumbnail.path("url").asString());
+            assertFalse(editedThumbnail.has("proxy_url"));
+            var plainEdit = ownerA.patchJson(target, JSON.writeValueAsString(
+                    Map.of("enrollment", enrollmentA, "embed", false, "message", "Edited\\ntext")));
+            assertEquals(200, plainEdit.statusCode(), plainEdit::body);
+            var plainUpdated = JSON.readTree(providers.channelMessages.get(key));
+            assertEquals("Edited\ntext", plainUpdated.path("content").asString());
+            assertEquals(updated.path("embeds"), plainUpdated.path("embeds"));
+            assertEquals(updated.path("attachments"), plainUpdated.path("attachments"));
 
             providers.channelMessages.put(TEXT_A + ":" + MSG_A1, """
                     {"id":"700001","channel_id":"9001","author":{"id":"101"},"content":"Member post"}
@@ -402,6 +424,17 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
                 assertTrue(repo.findByMessage(GUILD_A, THREAD_A, messageId).isEmpty());
                 assertTrue(repo.findByGuildAndRole(GUILD_A, ROLE_A3).isPresent());
             }
+
+            providers.onReactionPut = () -> providers.guildOwners.put(GUILD_A, MEMBER_A);
+            var lostOwnership = owner.postJson(base, draft);
+            assertEquals(409, lostOwnership.statusCode(), lostOwnership::body);
+            var compensated = providers.discordMutations().getLast();
+            assertEquals("DELETE", compensated.method());
+            String messageId = compensated.path().substring(compensated.path().lastIndexOf('/') + 1);
+            assertFalse(providers.channelMessages.containsKey(THREAD_A + ":" + messageId));
+            var repo = application.getBean(ReactionRoleRepository.class);
+            assertTrue(repo.findByMessage(GUILD_A, THREAD_A, messageId).isEmpty());
+            assertTrue(repo.findByGuildAndRole(GUILD_A, ROLE_A3).isPresent());
         }
     }
 
@@ -417,6 +450,11 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             listener.onEvent(new GuildJoinEvent(gateway.jda(), 1, guild));
             owner.signInAs(OWNER_A);
             enrollGuild(owner, GUILD_A);
+
+            var selfUser = mock(SelfUser.class);
+            when(gateway.jda().getSelfUser()).thenReturn(selfUser);
+            when(selfUser.getApplicationId()).thenReturn("test-client");
+            when(guild.getJDA()).thenReturn(gateway.jda());
 
             var thread = guild.getThreadChannelById(THREAD_A);
             when(guild.getSelfMember().getId()).thenReturn("999");
@@ -440,6 +478,15 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
                     MEMBER_A, false, "create", creation);
             assertTrue(blocked.contains("cannot manage messages"), blocked);
             verify(thread, never()).sendMessageEmbeds(any(MessageEmbed.class));
+            String unauthorizedRoles = invokeMessage(gateway.jda(), listener, guild, guild, thread,
+                    MEMBER_A, true, "create", creation);
+            assertTrue(unauthorizedRoles.contains("administrator can manage reaction roles"), unauthorizedRoles);
+            when(selfUser.getApplicationId()).thenReturn("other-client");
+            String wrongApplication = invokeMessage(gateway.jda(), listener, guild, guild, thread,
+                    OWNER_A, true, "create", creation);
+            assertTrue(wrongApplication.contains("temporarily unavailable"), wrongApplication);
+            verify(thread, never()).sendMessageEmbeds(any(MessageEmbed.class));
+            when(selfUser.getApplicationId()).thenReturn("test-client");
             String created = invokeMessage(gateway.jda(), listener, guild, guild, thread,
                     OWNER_A, true, "create", creation);
             assertTrue(created.contains(MSG_A2), created);
@@ -466,13 +513,30 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             assertEquals(original.getThumbnail(), update.getFirst().getThumbnail());
             assertEquals(additional, update.getLast());
 
+            var longEmbed = new EmbedBuilder();
+            for (String label : List.of("First", "Second", "Third")) {
+                longEmbed.addField(label, "F".repeat(1024), false);
+            }
+            when(message.getEmbeds()).thenReturn(List.of(longEmbed.build()));
+            String oversized = invokeMessage(gateway.jda(), listener, guild, guild, thread,
+                    OWNER_A, true, "edit", Map.of("messageid", MSG_A2, "embed", true, "message", "D".repeat(4096)));
+            assertTrue(oversized.contains("Check the message content"), oversized);
+            verify(editAction).complete();
+
+            MessageEditAction textEdit = mock();
+            when(thread.editMessageById(MSG_A2, "Edited\ntext")).thenReturn(textEdit);
+            String plainEdited = invokeMessage(gateway.jda(), listener, guild, guild, thread,
+                    MEMBER_A, true, "edit", Map.of("messageid", MSG_A2, "embed", false, "message", "Edited\\ntext"));
+            assertTrue(plainEdited.contains("Message edited"), plainEdited);
+            verify(textEdit).complete();
+
             var member = mock(User.class);
             when(member.getId()).thenReturn(MEMBER_A);
             when(message.getAuthor()).thenReturn(member);
             String wrongAuthor = invokeMessage(gateway.jda(), listener, guild, guild, thread,
                     OWNER_A, true, "edit", Map.of("messageid", MSG_A2, "embed", false, "message", "Other text"));
             assertTrue(wrongAuthor.contains("only edit messages posted by this bot"), wrongAuthor);
-            verify(thread, never()).editMessageById(anyString(), anyString());
+            verify(thread, never()).editMessageById(MSG_A2, "Other text");
 
             var otherGuild = mock(Guild.class);
             when(otherGuild.getId()).thenReturn(GUILD_B);
@@ -513,7 +577,7 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             assertTrue(reverted.contains("new message and its mappings were removed"), reverted);
             verify(rollback).complete();
             assertTrue(mappings.findByMessage(GUILD_A, NEWS_A, MSG_A2).isEmpty());
-            String plain = invokeMessage(gateway.jda(), listener, guild, guild, news, OWNER_A, true, "create",
+            String plain = invokeMessage(gateway.jda(), listener, guild, guild, news, MEMBER_A, true, "create",
                     Map.of("embed", false, "message", "No roles"));
             assertTrue(plain.contains("Message created"), plain);
         }

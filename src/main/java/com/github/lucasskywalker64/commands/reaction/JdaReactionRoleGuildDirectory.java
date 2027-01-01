@@ -43,6 +43,9 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
         if (!guild.getId().equals(guildId)) {
             return new LookupResult.Absent();
         }
+        if (expectedApplicationId != null && !expectedApplicationId.equals(guild.getJDA().getSelfUser().getApplicationId())) {
+            return new LookupResult.Unavailable();
+        }
         return new LookupResult.Present(new JdaGuildView(guild, invokingMember));
     }
 
@@ -189,6 +192,9 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
         }
         if (draft.image() != null) {
             builder.setThumbnail(draft.image());
+        }
+        if (!builder.isValidLength()) {
+            throw new IllegalArgumentException("Embed exceeds the Discord message limit");
         }
         return builder.build();
     }
