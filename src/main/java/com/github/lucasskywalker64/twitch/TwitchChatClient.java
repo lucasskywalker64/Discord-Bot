@@ -8,10 +8,14 @@ import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import java.net.ConnectException;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.time.Clock;
 import java.time.DateTimeException;
 import java.time.Duration;
@@ -51,7 +55,7 @@ public class TwitchChatClient {
                     .body(SendChatMessageResponse.class);
             if (response == null || response.data() == null || response.data().isEmpty()
                     || response.data().getFirst() == null) {
-                return new SendHttpResult.TransientFailure("Twitch returned an empty chat send response");
+                return new SendHttpResult.TransientFailure("Twitch returned an empty chat send response", true);
             }
             var item = response.data().getFirst();
             if (Boolean.TRUE.equals(item.isSent())) {
@@ -77,12 +81,22 @@ public class TwitchChatClient {
                 return new SendHttpResult.Forbidden(detail);
             }
             return new SendHttpResult.Rejected(status, detail);
+        } catch (HttpServerErrorException.ServiceUnavailable _) {
+            return new SendHttpResult.TransientFailure("Twitch chat is unavailable", false);
+        } catch (ResourceAccessException failure) {
+            return new SendHttpResult.TransientFailure("Twitch chat send failed",
+                    !connectionFailedBeforeDispatch(failure));
         } catch (RestClientException _) {
-            return new SendHttpResult.TransientFailure("Twitch chat send failed");
+            return new SendHttpResult.TransientFailure("Twitch chat send failed", true);
         }
     }
 
-    private static @Nullable Instant parseReset(@Nullable HttpHeaders headers) {
+    static boolean connectionFailedBeforeDispatch(ResourceAccessException failure) {
+        return failure.getCause() instanceof ConnectException
+                || failure.getCause() instanceof HttpConnectTimeoutException;
+    }
+
+    static @Nullable Instant parseReset(@Nullable HttpHeaders headers) {
         if (headers == null) {
             return null;
         }
@@ -97,7 +111,7 @@ public class TwitchChatClient {
         }
     }
 
-    private static @Nullable Duration parseRetryAfter(@Nullable HttpHeaders headers, Clock clock) {
+    static @Nullable Duration parseRetryAfter(@Nullable HttpHeaders headers, Clock clock) {
         if (headers == null) {
             return null;
         }
@@ -143,7 +157,7 @@ public class TwitchChatClient {
         record Forbidden(String message) implements SendHttpResult {}
         record Rejected(int status, String message) implements SendHttpResult {}
         record RateLimited(@Nullable Instant resetAt, @Nullable Duration retryAfter) implements SendHttpResult {}
-        record TransientFailure(String message) implements SendHttpResult {}
+        record TransientFailure(String message, boolean deliveryUnconfirmed) implements SendHttpResult {}
     }
 
     private record SendChatMessageRequest(@JsonProperty("broadcaster_id") String broadcasterId,

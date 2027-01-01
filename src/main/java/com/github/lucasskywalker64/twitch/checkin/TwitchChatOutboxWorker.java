@@ -134,6 +134,8 @@ public class TwitchChatOutboxWorker {
                 repository.markTerminal(entry.id(), TwitchChatOutboxRepository.STATE_CANCELLED,
                         "STALE:" + reason, afterSend);
             }
+            case SendResult.DeliveryUnconfirmed _ -> repository.markTerminal(
+                    entry.id(), TwitchChatOutboxRepository.STATE_FAILED, "DELIVERY_UNCONFIRMED", afterSend);
             case SendResult.Rejected(var code, var message) -> {
                 log.warn("twitch_chat_outbox_rejected outboxId={} code={} detail={}", entry.id(), code, message);
                 repository.markTerminal(entry.id(), TwitchChatOutboxRepository.STATE_FAILED,

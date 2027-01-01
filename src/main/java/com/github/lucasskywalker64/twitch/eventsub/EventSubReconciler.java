@@ -224,9 +224,10 @@ public class EventSubReconciler {
 
     private RemoteSync adoptOrPruneRemote(TwitchEventSubSettings settings, SubscriptionRecord item, Instant now) {
         try {
-            // Query by user_id only (Twitch Helix rejects combining type and user_id) and filter type locally.
-            List<RemoteEventSubSubscription> remotes = helix.listEventSubSubscriptions(
-                    settings, null, item.broadcasterUserId());
+            // Raid subscriptions name the destination as to_broadcaster_user_id, not user_id.
+            List<RemoteEventSubSubscription> remotes = "channel.raid".equals(item.subscriptionType())
+                    ? helix.listEventSubSubscriptions(settings, item.subscriptionType(), null)
+                    : helix.listEventSubSubscriptions(settings, null, item.broadcasterUserId());
             for (var remote : remotes) {
                 if (!matchesCondition(item, remote)) {
                     continue;

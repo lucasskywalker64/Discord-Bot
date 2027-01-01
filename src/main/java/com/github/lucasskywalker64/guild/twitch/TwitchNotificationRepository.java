@@ -9,7 +9,6 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -113,7 +112,7 @@ public class TwitchNotificationRepository {
                 ON CONFLICT (guild_id, twitch_user_id) DO NOTHING
                 """, guildId, twitchUserId, channelId, message, roleId, ts, ts);
         if (inserted == 1) {
-            ensureBroadcasterSubscriptionsDesired(twitchUserId, now);
+            subscriptions.reconcileStreamSubscriptions(twitchUserId, now);
             return true;
         }
         return false;
@@ -148,7 +147,7 @@ public class TwitchNotificationRepository {
             return false;
         }
         cancelAnnouncementsForSource(guildId, twitchUserId, now);
-        syncBroadcasterSubscriptionsAfterRemoval(twitchUserId, now);
+        subscriptions.reconcileStreamSubscriptions(twitchUserId, now);
         return true;
     }
 
@@ -165,7 +164,7 @@ public class TwitchNotificationRepository {
         db.update("DELETE FROM twitch_notification_source WHERE guild_id = ?", guildId);
         cancelAnnouncementsForGuild(guildId, now);
         for (String broadcasterId : broadcasters) {
-            syncBroadcasterSubscriptionsAfterRemoval(broadcasterId, now);
+            subscriptions.reconcileStreamSubscriptions(broadcasterId, now);
         }
     }
 
@@ -230,29 +229,6 @@ public class TwitchNotificationRepository {
                 .replace("\\", "\\\\")
                 .replace("%", "\\%")
                 .replace("_", "\\_");
-    }
-
-    private void ensureBroadcasterSubscriptionsDesired(String broadcasterUserId, Instant now) {
-        Map<String, String> condition = Map.of("broadcaster_user_id", broadcasterUserId);
-        subscriptions.ensureDesired(
-                TwitchNotificationConstants.EVENT_STREAM_ONLINE,
-                TwitchNotificationConstants.EVENT_VERSION_1,
-                broadcasterUserId, condition, now);
-        subscriptions.ensureDesired(
-                TwitchNotificationConstants.EVENT_STREAM_OFFLINE,
-                TwitchNotificationConstants.EVENT_VERSION_1,
-                broadcasterUserId, condition, now);
-    }
-
-    private void syncBroadcasterSubscriptionsAfterRemoval(String broadcasterUserId, Instant now) {
-        boolean stillFollowed = Boolean.TRUE.equals(db.queryForObject(
-                "SELECT EXISTS(SELECT 1 FROM twitch_notification_source WHERE twitch_user_id = ?)",
-                Boolean.class, broadcasterUserId));
-        if (!stillFollowed) {
-            Map<String, String> condition = Map.of("broadcaster_user_id", broadcasterUserId);
-            subscriptions.markUndesired(TwitchNotificationConstants.EVENT_STREAM_ONLINE, condition, now);
-            subscriptions.markUndesired(TwitchNotificationConstants.EVENT_STREAM_OFFLINE, condition, now);
-        }
     }
 
     private void cancelAnnouncementsForSource(String guildId, String twitchUserId, Instant now) {

@@ -12,6 +12,7 @@ import com.github.lucasskywalker64.installation.InstallationConfiguration.Discor
 import com.github.lucasskywalker64.installation.InstallationConfiguration.SecretUpdate;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
+import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.User;
@@ -459,7 +460,8 @@ class DiscordAdapterTest {
 
             var commands = ArgumentCaptor.forClass(CommandData[].class);
             verify(registration).addCommands(commands.capture());
-            assertEquals(List.of("general", "reactionrole", "ticket", "ticket-admin", "ticket-mod", "tools", "twitch", "youtube"),
+            assertEquals(List.of("general", "reactionrole", "shoutout", "ticket", "ticket-admin", "ticket-mod",
+                            "tools", "twitch", "youtube"),
                     java.util.Arrays.stream(commands.getValue()).map(CommandData::getName).toList());
             var tools = java.util.Arrays.stream(commands.getValue())
                     .filter(command -> "tools".equals(command.getName()))
@@ -468,6 +470,11 @@ class DiscordAdapterTest {
             assertEquals(DefaultMemberPermissions.ENABLED, tools.getDefaultPermissions());
             var definition = tools.toData();
             assertEquals("Developer tools", definition.getString("description"));
+            var shoutout = java.util.Arrays.stream(commands.getValue())
+                    .filter(command -> "shoutout".equals(command.getName()))
+                    .findFirst().orElseThrow();
+            assertEquals(DefaultMemberPermissions.enabledFor(Permission.ADMINISTRATOR), shoutout.getDefaultPermissions());
+
             assertEquals("Run diagnostics", definition.getArray("options").getObject(0).getString("description"));
         }
     }

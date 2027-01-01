@@ -14,6 +14,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 @Service
 public class TwitchChatSender {
@@ -42,16 +43,25 @@ public class TwitchChatSender {
     }
 
     public SendResult sendForAccount(UUID accountId, String message) {
-        return send(accountId, null, null, message);
+        return send(accountId, null, null, message, null);
     }
 
     public SendResult sendForBinding(UUID accountId, UUID expectedStreamerBindingId,
                                      UUID expectedAssignmentId, String message) {
-        return send(accountId, expectedStreamerBindingId, expectedAssignmentId, message);
+        return send(accountId, expectedStreamerBindingId, expectedAssignmentId, message, null);
+    }
+
+    /**
+     * Rechecks feature-specific delivery authority before dispatch and reports unconfirmed attempts separately.
+     */
+    public SendResult sendForBinding(UUID accountId, UUID expectedStreamerBindingId,
+                                     UUID expectedAssignmentId, String message, BooleanSupplier deliveryAllowed) {
+        return send(accountId, expectedStreamerBindingId, expectedAssignmentId, message, deliveryAllowed);
     }
 
     private SendResult send(UUID accountId, @Nullable UUID expectedStreamerBindingId,
-                            @Nullable UUID expectedAssignmentId, String message) {
+                            @Nullable UUID expectedAssignmentId, String message,
+                            @Nullable BooleanSupplier deliveryAllowed) {
         if (message == null || message.isBlank() || message.length() > MAX_MESSAGE_LENGTH) {
             return new SendResult.Rejected("INVALID_MESSAGE",
                     "Twitch chat messages must be between 1 and " + MAX_MESSAGE_LENGTH + " characters.");
@@ -84,10 +94,13 @@ public class TwitchChatSender {
             return new SendResult.RateLimited(limitWait.get());
         }
 
+        if (deliveryAllowed != null && !deliveryAllowed.getAsBoolean()) {
+            return new SendResult.StaleAssignment("DELIVERY_FENCE_CHANGED");
+        }
         var firstAttempt = client.sendMessage(clientId, accessToken,
                 target.channelUserId(), target.senderUserId(), message);
         if (!(firstAttempt instanceof SendHttpResult.Unauthorized)) {
-            return mapHttpOutcome(target, firstAttempt);
+            return mapHttpOutcome(target, firstAttempt, deliveryAllowed != null);
         }
 
         var refreshed = grants.forceRefresh(target.grantId(), accessToken);
@@ -108,6 +121,9 @@ public class TwitchChatSender {
             return new SendResult.RateLimited(cooldownWait.get());
         }
 
+        if (deliveryAllowed != null && !deliveryAllowed.getAsBoolean()) {
+            return new SendResult.StaleAssignment("DELIVERY_FENCE_CHANGED");
+        }
         var retryAttempt = client.sendMessage(refreshedClientId, refreshedToken,
                 target.channelUserId(), target.senderUserId(), message);
         if (retryAttempt instanceof SendHttpResult.Unauthorized) {
@@ -115,7 +131,7 @@ public class TwitchChatSender {
                     accountId, target.senderUserId());
             return reconcileRejectedRetryToken(target, refreshedToken);
         }
-        return mapHttpOutcome(target, retryAttempt);
+        return mapHttpOutcome(target, retryAttempt, deliveryAllowed != null);
     }
 
     private SendResult reconcileRejectedRetryToken(SendTarget target, String rejectedToken) {
@@ -218,7 +234,7 @@ public class TwitchChatSender {
         };
     }
 
-    private SendResult mapHttpOutcome(SendTarget target, SendHttpResult result) {
+    private SendResult mapHttpOutcome(SendTarget target, SendHttpResult result, boolean stopOnUnconfirmedDelivery) {
         return switch (result) {
             case SendHttpResult.Delivered(var messageId) ->
                     new SendResult.Sent(messageId, target.senderUserId(), target.channelUserId());
@@ -232,10 +248,12 @@ public class TwitchChatSender {
                 Duration wait = rateLimiter.recordRateLimited(target.senderUserId(), resetAt, retryAfter);
                 yield new SendResult.RateLimited(wait);
             }
-            case SendHttpResult.TransientFailure(var message) -> {
+            case SendHttpResult.TransientFailure(var message, var deliveryUnconfirmed) -> {
                 log.warn("twitch_chat_send_transient_failure senderUserId={} channelUserId={} detail={}",
                         target.senderUserId(), target.channelUserId(), message);
-                yield new SendResult.TemporarilyUnavailable();
+                yield stopOnUnconfirmedDelivery && deliveryUnconfirmed
+                        ? new SendResult.DeliveryUnconfirmed()
+                        : new SendResult.TemporarilyUnavailable();
             }
             case SendHttpResult.Unauthorized _ ->
                     new SendResult.TemporarilyUnavailable();
@@ -250,6 +268,7 @@ public class TwitchChatSender {
         record StaleAssignment(String reason) implements SendResult {}
         record Rejected(String code, String message) implements SendResult {}
         record TemporarilyUnavailable() implements SendResult {}
+        record DeliveryUnconfirmed() implements SendResult {}
     }
 
     private record ActiveStreamer(UUID bindingId, String twitchUserId) {

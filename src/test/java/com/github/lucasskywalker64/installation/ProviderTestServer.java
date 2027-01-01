@@ -50,6 +50,8 @@ public final class ProviderTestServer implements AutoCloseable {
     private final List<Received> twitchTokenRequests = new CopyOnWriteArrayList<>();
     private final List<Received> twitchRevokeRequests = new CopyOnWriteArrayList<>();
     private final List<ChatReceived> twitchChatRequests = new CopyOnWriteArrayList<>();
+    public final List<Received> twitchShoutoutRequests = new CopyOnWriteArrayList<>();
+    public volatile Function<Received, ChatResponse> twitchShoutoutHandler = _ -> new ChatResponse(204, "");
     private final AtomicInteger chatMessageSequence = new AtomicInteger();
     public volatile Function<ChatReceived, ChatResponse> twitchChatHandler;
     public final Map<String, String> twitchUsersByLogin = new ConcurrentHashMap<>();
@@ -185,6 +187,22 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/twitch/oauth2/validate", this::twitchValidate);
         server.createContext("/twitch/oauth2/revoke", this::twitchRevoke);
         server.createContext("/twitch/helix/chat/messages", this::twitchChatMessages);
+        server.createContext("/twitch/helix/chat/shoutouts", request -> {
+            try (request) {
+                var received = receive(request);
+                twitchShoutoutRequests.add(received);
+                String authorization = received.authorization();
+                var token = authorization != null && authorization.startsWith("Bearer ")
+                        ? twitchTokens.get(authorization.substring("Bearer ".length())) : null;
+                if (token == null || !token.clientId().equals(request.getRequestHeaders().getFirst("Client-Id"))) {
+                    send(request, "{}", 401);
+                    return;
+                }
+                var response = twitchShoutoutHandler.apply(received);
+                response.headers().forEach((name, value) -> request.getResponseHeaders().set(name, value));
+                send(request, response.body(), response.status());
+            }
+        });
         server.createContext("/twitch/helix/users", this::twitchHelixUsers);
         server.createContext("/twitch/helix/streams", this::twitchHelixStreams);
         server.createContext("/twitch/helix/games", this::twitchHelixGames);
