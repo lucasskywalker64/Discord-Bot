@@ -1,8 +1,12 @@
 package com.github.lucasskywalker64.commands.reaction;
 
-import com.github.lucasskywalker64.guild.reaction.ReactionRoleGuildDirectory;
+import com.github.lucasskywalker64.guild.message.GuildMessageDirectory;
+import com.github.lucasskywalker64.guild.message.GuildMessageHandler;
+import net.dv8tion.jda.api.EmbedBuilder;
 import net.dv8tion.jda.api.Permission;
+import net.dv8tion.jda.api.entities.EmbedType;
 import net.dv8tion.jda.api.entities.Guild;
+import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
@@ -22,16 +26,22 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
-public final class JdaReactionRoleGuildDirectory implements ReactionRoleGuildDirectory {
+public final class JdaReactionRoleGuildDirectory implements GuildMessageDirectory {
 
     private static final Logger log = LoggerFactory.getLogger(JdaReactionRoleGuildDirectory.class);
 
     private final Guild guild;
     private final @Nullable Member invokingMember;
+    private final @Nullable ThreadChannel selectedThread;
 
     public JdaReactionRoleGuildDirectory(Guild guild, @Nullable Member invokingMember) {
+        this(guild, invokingMember, null);
+    }
+
+    public JdaReactionRoleGuildDirectory(Guild guild, @Nullable Member invokingMember, @Nullable ThreadChannel selectedThread) {
         this.guild = Objects.requireNonNull(guild, "guild");
         this.invokingMember = invokingMember;
+        this.selectedThread = selectedThread;
     }
 
     @Override
@@ -39,7 +49,11 @@ public final class JdaReactionRoleGuildDirectory implements ReactionRoleGuildDir
         if (!guild.getId().equals(guildId)) {
             return new LookupResult.Absent();
         }
-        return new LookupResult.Present(new JdaGuildView(guild, invokingMember));
+        if (expectedApplicationId != null && !expectedApplicationId.equals(guild.getJDA().getSelfUser().getApplicationId())) {
+            return new LookupResult.Unavailable();
+        }
+        String archivedSelection = selectedThread != null && selectedThread.isArchived() ? selectedThread.getId() : null;
+        return new LookupResult.Present(new JdaGuildView(guild, invokingMember, archivedSelection));
     }
 
     @Override
@@ -94,6 +108,153 @@ public final class JdaReactionRoleGuildDirectory implements ReactionRoleGuildDir
         } catch (RuntimeException failure) {
             return mapReactionFailure(failure);
         }
+    }
+
+    @Override
+    public boolean canUseMessageChannel(String guildId, String channelId, String actorId) {
+        var channel = messageChannel(guildId, channelId);
+        return channel != null && canViewChannel(channel, guildId, actorId);
+    }
+
+    private boolean canViewChannel(GuildMessageChannel channel, String guildId, String actorId) {
+        // Discord grants access to the slash command before delivery, including guild command overrides.
+        return invokingMember != null && actorId.equals(invokingMember.getId())
+                && guildId.equals(invokingMember.getGuild().getId())
+                && invokingMember.hasPermission(channel, Permission.VIEW_CHANNEL);
+    }
+
+    @Override
+    public Result createMessage(String guildId, @Nullable String applicationId, String channelId, Draft draft) {
+        var channel = messageChannel(guildId, channelId);
+        if (channel == null) {
+            return Result.Failure.CHANNEL_ABSENT;
+        }
+        try {
+            var action = draft.text() == null
+                    ? channel.sendMessageEmbeds(applyDraft(new EmbedBuilder(), draft, null))
+                    : channel.sendMessage(draft.text());
+            if (draft.text() != null && draft.embed()) {
+                action.setEmbeds(applyDraft(new EmbedBuilder(), draft, null));
+            }
+            var posted = action.complete();
+            return channelId.equals(posted.getChannelId()) && GuildMessageHandler.isId(posted.getId())
+                    ? new Result.Success(posted.getId()) : Result.Failure.UNAVAILABLE;
+        } catch (RuntimeException failure) {
+            return classifyMessageFailure(failure);
+        }
+    }
+
+    @Override
+    public Result editMessage(String guildId, @Nullable String applicationId, String channelId,
+                              String messageId, Draft draft) {
+        var channel = messageChannel(guildId, channelId);
+        if (channel == null) {
+            return Result.Failure.CHANNEL_ABSENT;
+        }
+        try {
+            var message = channel.retrieveMessageById(messageId).complete();
+            if (!messageId.equals(message.getId()) || !channelId.equals(message.getChannelId())) {
+                return Result.Failure.UNAVAILABLE;
+            }
+            if (!guild.getSelfMember().getId().equals(message.getAuthor().getId())) {
+                return Result.Failure.NOT_BOT_MESSAGE;
+            }
+            if (draft.hasEmbedChanges()) {
+                var embeds = new ArrayList<>(message.getEmbeds());
+                if (embeds.isEmpty()) {
+                    embeds.add(applyDraft(new EmbedBuilder(), draft, null));
+                } else {
+                    if (embeds.stream().anyMatch(embed -> embed.getType() != EmbedType.RICH)) {
+                        return Result.Failure.INVALID_CONTENT;
+                    }
+                    embeds.set(0, applyDraft(new EmbedBuilder(embeds.getFirst()), draft, embeds.getFirst().getUrl()));
+                }
+                if (draft.text() == null) {
+                    channel.editMessageEmbedsById(messageId, embeds).complete();
+                } else {
+                    channel.editMessageById(messageId, draft.text()).setEmbeds(embeds).complete();
+                }
+            } else {
+                channel.editMessageById(messageId, Objects.requireNonNull(draft.text())).complete();
+            }
+            return new Result.Success(messageId);
+        } catch (RuntimeException failure) {
+            return classifyMessageFailure(failure);
+        }
+    }
+
+    @Override
+    public Result deleteMessage(String guildId, @Nullable String applicationId, String channelId, String messageId) {
+        var channel = messageChannel(guildId, channelId);
+        if (channel == null) {
+            return Result.Failure.CHANNEL_ABSENT;
+        }
+        try {
+            channel.deleteMessageById(messageId).complete();
+            return new Result.Success(messageId);
+        } catch (RuntimeException failure) {
+            return classifyMessageFailure(failure);
+        }
+    }
+
+    @Override
+    public Result.Failure checkArchivedMessage(
+            String guildId, @Nullable String applicationId, String channelId, String messageId, String actorId) {
+        // The channel resolved by Discord for this interaction can be an archived thread outside the gateway cache.
+        if (selectedThread == null || !guildId.equals(guild.getId())
+                || !guildId.equals(selectedThread.getGuild().getId()) || !channelId.equals(selectedThread.getId())
+                || selectedThread.getType() != ChannelType.GUILD_PUBLIC_THREAD || !selectedThread.isArchived()) {
+            return Result.Failure.CHANNEL_ABSENT;
+        }
+        if (!canViewChannel(selectedThread, guildId, actorId)) {
+            return Result.Failure.ACTOR_DENIED;
+        }
+        try {
+            var message = selectedThread.retrieveMessageById(messageId).complete();
+            return message != null && messageId.equals(message.getId()) && channelId.equals(message.getChannelId())
+                    ? Result.Failure.ARCHIVED_MESSAGE_EXISTS : Result.Failure.UNAVAILABLE;
+        } catch (RuntimeException failure) {
+            return classifyMessageFailure(failure);
+        }
+    }
+
+    private @Nullable GuildMessageChannel messageChannel(String guildId, String channelId) {
+        return guild.getId().equals(guildId) ? resolveSupportedChannel(guild, channelId) : null;
+    }
+
+    private static MessageEmbed applyDraft(EmbedBuilder builder, Draft draft, @Nullable String titleUrl) {
+        if (draft.description() != null) {
+            builder.setDescription(draft.description());
+        }
+        if (draft.title() != null) {
+            builder.setTitle(draft.title(), titleUrl);
+        }
+        if (draft.image() != null) {
+            builder.setThumbnail(draft.image());
+        }
+        if (!builder.isValidLength()) {
+            throw new IllegalArgumentException("Embed exceeds the Discord message limit");
+        }
+        return builder.build();
+    }
+
+    private static Result.Failure classifyMessageFailure(RuntimeException failure) {
+        if (failure instanceof InsufficientPermissionException) {
+            return Result.Failure.PERMISSION_DENIED;
+        }
+        if (failure instanceof ErrorResponseException discord) {
+            return switch (discord.getErrorResponse()) {
+                case UNKNOWN_MESSAGE -> Result.Failure.MESSAGE_ABSENT;
+                case UNKNOWN_CHANNEL -> Result.Failure.CHANNEL_ABSENT;
+                case MISSING_ACCESS, MISSING_PERMISSIONS -> Result.Failure.PERMISSION_DENIED;
+                case INVALID_FORM_BODY -> Result.Failure.INVALID_CONTENT;
+                default -> Result.Failure.UNAVAILABLE;
+            };
+        }
+        if (failure instanceof IllegalArgumentException) {
+            return Result.Failure.INVALID_CONTENT;
+        }
+        return Result.Failure.UNAVAILABLE;
     }
 
     static @Nullable GuildMessageChannel resolveSupportedChannel(Guild guild, String channelId) {
@@ -178,7 +339,8 @@ public final class JdaReactionRoleGuildDirectory implements ReactionRoleGuildDir
         return self != null && self.canInteract(role);
     }
 
-    private record JdaGuildView(Guild guild, @Nullable Member invokingMember) implements GuildView {
+    private record JdaGuildView(Guild guild, @Nullable Member invokingMember, @Nullable String archivedSelection)
+            implements GuildView {
         @Override
         public String ownerId() {
             return Long.toUnsignedString(guild.getOwnerIdLong());
@@ -195,7 +357,7 @@ public final class JdaReactionRoleGuildDirectory implements ReactionRoleGuildDir
 
         @Override
         public boolean hasTargetChannel(String channelId) {
-            return resolveSupportedChannel(guild, channelId) != null;
+            return !channelId.equals(archivedSelection) && resolveSupportedChannel(guild, channelId) != null;
         }
 
         @Override

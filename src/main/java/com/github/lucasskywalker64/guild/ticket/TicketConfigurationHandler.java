@@ -631,7 +631,8 @@ public class TicketConfigurationHandler {
                 && !config.logChannelId().equals(createdLogChannelId)
                 && !guildView.hasTextChannel(config.logChannelId());
         return new TicketSettingsView(
-                guildId, enrollment, config, categoryMissing, roleMissing, logMissing, categories, textChannels, roles);
+                guildId, enrollment, config, categoryMissing, roleMissing, logMissing,
+                categories, textChannels, roles, guildView.emojis());
     }
 
     private void cleanupDefaultsAfterStorageFailure(TicketGuildDirectory directory, String guildId,

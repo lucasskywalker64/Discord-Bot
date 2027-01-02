@@ -85,6 +85,12 @@ public interface GuildConfigurationRepository extends JpaRepository<GuildConfigu
     Optional<ClaimInfo> lockClaim(UUID account, String guildId);
 
     @NativeQuery("""
+            SELECT application_id FROM guild_claim
+            WHERE guild_id=:guildId AND enrollment=:enrollment AND state='ACTIVE'
+            """)
+    Optional<String> findActiveApplicationId(String guildId, UUID enrollment);
+
+    @NativeQuery("""
             SELECT c.enrollment FROM guild_claim c JOIN guild_configuration g USING (guild_id)
             WHERE c.guild_id = :guildId AND c.enrollment = :enrollment AND c.state = 'ACTIVE'
             FOR UPDATE OF c, g

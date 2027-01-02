@@ -66,8 +66,9 @@ class DiscordTicketDirectory implements TicketGuildDirectory {
             if (roles == null) {
                 return new LookupResult.Absent();
             }
+            var emojis = fetchEmojis(guildId, token);
             return new LookupResult.Present(new RemoteTicketGuildView(
-                    owner, channels.categories(), channels.textChannels(), roles));
+                    owner, channels.categories(), channels.textChannels(), roles, emojis));
         } catch (RestClientException _) {
             return new LookupResult.Unavailable();
         }
@@ -288,6 +289,30 @@ class DiscordTicketDirectory implements TicketGuildDirectory {
         }
     }
 
+    private List<GuildEmoji> fetchEmojis(String guildId, String token) {
+        try {
+            var result = discord.api().get().uri("/guilds/{id}/emojis", guildId)
+                    .header("Authorization", token)
+                    .retrieve().body(DiscordEmoji[].class);
+            if (result == null) {
+                return List.of();
+            }
+            return Arrays.stream(result)
+                    .filter(e -> e != null
+                            && e.id() != null && !e.id().isBlank()
+                            && e.name() != null && !e.name().isBlank()
+                            && !Boolean.FALSE.equals(e.available()))
+                    .map(e -> new GuildEmoji(e.id(), e.name(), Boolean.TRUE.equals(e.animated())))
+                    .sorted(Comparator.comparing(GuildEmoji::name, String.CASE_INSENSITIVE_ORDER)
+                            .thenComparing(GuildEmoji::id))
+                    .toList();
+        } catch (RestClientException failure) {
+            log.warn("Could not load custom emojis for guildId={}; continuing without emoji suggestions",
+                    guildId, failure);
+            return List.of();
+        }
+    }
+
     private static ResourceResult mapClientError(HttpClientErrorException failure, boolean channelScoped) {
         var error = parseDiscordError(failure);
         int code = error == null || error.code() == null ? 0 : error.code();
@@ -326,7 +351,8 @@ class DiscordTicketDirectory implements TicketGuildDirectory {
             String ownerId,
             List<CategoryChannel> categories,
             List<TextChannel> textChannels,
-            List<AssignableRole> roles
+            List<AssignableRole> roles,
+            List<GuildEmoji> emojis
     ) implements GuildView {
         @Override
         public boolean isAdministrator(String discordId) {
@@ -356,4 +382,6 @@ class DiscordTicketDirectory implements TicketGuildDirectory {
                                   @Nullable Integer type, @Nullable String name, @Nullable Integer position) {}
     private record DiscordRole(@Nullable String id, @Nullable String name,
                                @Nullable Integer position, @Nullable Boolean managed) {}
+    private record DiscordEmoji(@Nullable String id, @Nullable String name,
+                                @Nullable Boolean animated, @Nullable Boolean available) {}
 }

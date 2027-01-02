@@ -3,6 +3,7 @@ package com.github.lucasskywalker64.guild.reaction;
 import org.jspecify.annotations.Nullable;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -71,6 +72,10 @@ public interface ReactionRoleGuildDirectory {
         List<TargetChannel> channels();
 
         List<AssignableRole> roles();
+
+        default Map<String, String> roleNames() {
+            return Map.of();
+        }
 
         List<GuildEmoji> emojis();
     }

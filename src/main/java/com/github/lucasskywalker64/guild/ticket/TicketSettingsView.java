@@ -15,7 +15,8 @@ public record TicketSettingsView(
         boolean logChannelMissing,
         List<TicketGuildDirectory.CategoryChannel> categories,
         List<TicketGuildDirectory.TextChannel> textChannels,
-        List<TicketGuildDirectory.AssignableRole> roles
+        List<TicketGuildDirectory.AssignableRole> roles,
+        List<TicketGuildDirectory.GuildEmoji> emojis
 ) {
     public TicketSettingsView {
         Objects.requireNonNull(guildId, "guildId");
@@ -23,6 +24,7 @@ public record TicketSettingsView(
         categories = List.copyOf(categories);
         textChannels = List.copyOf(textChannels);
         roles = List.copyOf(roles);
+        emojis = List.copyOf(emojis);
     }
 
     public boolean configured() {

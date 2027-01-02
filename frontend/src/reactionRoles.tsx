@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { Panel } from "./dashboard";
-import { emojiImageUrl, formatEmojiTag } from "./discordMessage";
-import type { GuildEmoji } from "./discordMessage";
+import { DiscordContent } from "./discordComposer";
+import type { GuildEmoji } from "./emojiCatalog";
+import { MessageEmojiPicker } from "./messageEmojiPicker";
 
 type ChannelItem = { id: string; name: string; kind: "TEXT" | "ANNOUNCEMENT" | "PUBLIC_THREAD" };
 type RoleItem = { id: string; name: string };
@@ -32,13 +33,8 @@ type GuildSummary = {
 };
 type ErrorBody = { code?: string; message?: string };
 
-const CUSTOM_EMOJI_EXACT = /^<(a?):([A-Za-z0-9_]{1,64}):(\d{1,20})>$/;
 const DISCORD_MESSAGE_LINK = /^https:\/\/(?:(?:ptb|canary)\.)?(?:discord\.com|discordapp\.com)\/channels\/(\d{1,20})\/(\d{1,20})\/(\d{1,20})\/?$/;
 const RAW_SNOWFLAKE = /^\d{1,20}$/;
-
-const QUICK_UNICODE_EMOJIS = [
-  "👍", "❤️", "🎉", "✅", "🔥", "⭐", "🎮", "🔔", "📣", "🛡️", "💬", "🎨",
-];
 
 async function readError(response: Response): Promise<ErrorBody> {
   try {
@@ -105,27 +101,6 @@ function formatChannelLabel(channel: ChannelItem): string {
   }
 }
 
-function EmojiGlyph({ emoji }: { emoji: string }) {
-  const match = CUSTOM_EMOJI_EXACT.exec(emoji.trim());
-  if (match) {
-    const animated = match[1] === "a";
-    const name = match[2];
-    const id = match[3];
-    return (
-      <span className="reaction-emoji-badge" title={`:${name}:`}>
-        <img
-          className="discord-emoji"
-          src={emojiImageUrl(id, animated)}
-          alt={`:${name}:`}
-          loading="lazy"
-        />
-        <span>:{name}:</span>
-      </span>
-    );
-  }
-  return <span className="reaction-emoji-unicode">{emoji}</span>;
-}
-
 export function ReactionRolesPanel({ csrf, onManageGuild, onBusyChange }: {
   csrf: string;
   onManageGuild: () => void;
@@ -142,8 +117,6 @@ export function ReactionRolesPanel({ csrf, onManageGuild, onBusyChange }: {
   const [messageInput, setMessageInput] = useState("");
   const [roleId, setRoleId] = useState("");
   const [emoji, setEmoji] = useState("");
-  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
-  const [emojiSearch, setEmojiSearch] = useState("");
   const [confirmRemoveRoleId, setConfirmRemoveRoleId] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
@@ -226,13 +199,6 @@ export function ReactionRolesPanel({ csrf, onManageGuild, onBusyChange }: {
     return { guildId: match[1], channelId: match[2], messageId: match[3] };
   }, [messageInput]);
 
-  const filteredCustomEmojis = useMemo(() => {
-    if (!settings) return [];
-    const q = emojiSearch.trim().toLowerCase();
-    if (!q) return settings.emojis;
-    return settings.emojis.filter(e => e.name.toLowerCase().includes(q));
-  }, [settings, emojiSearch]);
-
   function handleMessageInputChange(next: string) {
     setMessageInput(next);
     const match = DISCORD_MESSAGE_LINK.exec(next.trim());
@@ -292,7 +258,7 @@ export function ReactionRolesPanel({ csrf, onManageGuild, onBusyChange }: {
       return;
     }
     if (!trimmedEmoji) {
-      setActionError("Enter or select an emoji.");
+      setActionError("Choose an emoji.");
       return;
     }
 
@@ -324,8 +290,6 @@ export function ReactionRolesPanel({ csrf, onManageGuild, onBusyChange }: {
       setSettings(updated);
       setMessageInput("");
       setEmoji("");
-      setEmojiPickerOpen(false);
-      setEmojiSearch("");
       const mappedIds = new Set(updated.mappings.map(m => m.roleId));
       setRoleId(updated.roles.find(r => !mappedIds.has(r.id))?.id ?? "");
       setNotice("Reaction-role mapping added and bot reaction placed on the message.");
@@ -450,7 +414,7 @@ export function ReactionRolesPanel({ csrf, onManageGuild, onBusyChange }: {
             <div className="guild-row">
               <div>
                 <strong>
-                  <EmojiGlyph emoji={mapping.emoji} />{" "}
+                  <DiscordContent value={mapping.emoji} />{" "}
                   <span>@{mapping.roleName}</span>
                 </strong>
                 <small>
@@ -572,92 +536,16 @@ export function ReactionRolesPanel({ csrf, onManageGuild, onBusyChange }: {
       </label>
 
       <div className="field">
-        <label htmlFor="reaction-role-emoji">
+        <span>
           Emoji <span className="field-required" aria-hidden="true">(required)</span>
-        </label>
-        <div className="reaction-emoji-input-row">
-          <input id="reaction-role-emoji" name="emoji" type="text" required maxLength={128}
-            placeholder="Unicode emoji (e.g. 👍) or pick a guild emoji"
-            disabled={busy}
-            value={emoji}
-            onChange={event => setEmoji(event.currentTarget.value)} />
-          <button type="button" className="secondary" disabled={busy}
-            aria-expanded={emojiPickerOpen}
-            onClick={() => setEmojiPickerOpen(open => !open)}>
-            {emojiPickerOpen ? "Hide picker" : "Pick emoji"}
-          </button>
-        </div>
-
-        {emoji.trim() !== "" && (
-          <div className="reaction-emoji-preview">
-            <span className="discord-message-preview-label">Selected:</span>
-            <EmojiGlyph emoji={emoji} />
-          </div>
-        )}
-
-        {emojiPickerOpen && !busy && (
-          <div className="emoji-picker-popover" role="dialog" aria-label="Emoji picker">
-            <div>
-              <span className="discord-message-preview-label">Common Unicode emojis</span>
-              <div className="reaction-unicode-grid">
-                {QUICK_UNICODE_EMOJIS.map(unicode => (
-                  <button
-                    key={unicode}
-                    type="button"
-                    className="reaction-unicode-btn"
-                    aria-label={`Select ${unicode}`}
-                    onClick={() => {
-                      setEmoji(unicode);
-                      setEmojiPickerOpen(false);
-                    }}>
-                    {unicode}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {settings.emojis.length > 0 && (
-              <div>
-                <span className="discord-message-preview-label">Server custom emojis</span>
-                <input
-                  type="search"
-                  className="emoji-picker-search"
-                  placeholder="Search server emojis…"
-                  aria-label="Search server emojis"
-                  value={emojiSearch}
-                  onChange={event => setEmojiSearch(event.currentTarget.value)}
-                />
-                {filteredCustomEmojis.length === 0 ? (
-                  <p className="muted emoji-picker-empty">No matching server emojis.</p>
-                ) : (
-                  <div className="emoji-picker-grid">
-                    {filteredCustomEmojis.map(item => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className="emoji-picker-item"
-                        title={`:${item.name}:`}
-                        aria-label={`Select :${item.name}:`}
-                        onClick={() => {
-                          setEmoji(formatEmojiTag(item));
-                          setEmojiPickerOpen(false);
-                          setEmojiSearch("");
-                        }}>
-                        <img
-                          className="discord-emoji"
-                          src={emojiImageUrl(item.id, item.animated)}
-                          alt={`:${item.name}:`}
-                          loading="lazy"
-                        />
-                        <span>:{item.name}:</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+        </span>
+        <MessageEmojiPicker
+          label="Choose emoji"
+          emojis={settings.emojis}
+          selected={emoji}
+          disabled={busy}
+          onSelect={setEmoji}
+        />
       </div>
 
       <div className="form-actions">

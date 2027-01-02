@@ -6,6 +6,7 @@ import com.github.lucasskywalker64.commands.general.GeneralHelp;
 import com.github.lucasskywalker64.commands.general.GeneralMemberCountAdd;
 import com.github.lucasskywalker64.commands.general.GeneralMemberCountRemove;
 import com.github.lucasskywalker64.commands.general.GeneralPing;
+import com.github.lucasskywalker64.commands.message.MessageCommand;
 import com.github.lucasskywalker64.commands.reaction.ReactionRoleAdd;
 import com.github.lucasskywalker64.commands.reaction.ReactionRoleDisplay;
 import com.github.lucasskywalker64.commands.reaction.ReactionRoleEventHandler;
@@ -35,6 +36,7 @@ import com.github.lucasskywalker64.youtube.YouTubeNotificationSettings;
 import com.github.lucasskywalker64.guild.GuildConfigurationRepository;
 import com.github.lucasskywalker64.guild.ConfiguredGuilds;
 import com.github.lucasskywalker64.guild.general.GeneralSettingsHandler;
+import com.github.lucasskywalker64.guild.message.GuildMessageHandler;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleHandler;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleRepository;
 import com.github.lucasskywalker64.guild.ticket.TicketConfigurationHandler;
@@ -97,6 +99,21 @@ public class DiscordConfiguration {
     GeneralMemberCountRemove generalMemberCountRemove(GeneralSettingsHandler handler,
                                                       SimpleAsyncTaskExecutor guildSettingsExecutor) {
         return new GeneralMemberCountRemove(handler, guildSettingsExecutor);
+    }
+
+    @Bean
+    MessageCommand messageCreate(GuildMessageHandler handler, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new MessageCommand(handler, guildSettingsExecutor, MessageCommand.Action.CREATE);
+    }
+
+    @Bean
+    MessageCommand messageEdit(GuildMessageHandler handler, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new MessageCommand(handler, guildSettingsExecutor, MessageCommand.Action.EDIT);
+    }
+
+    @Bean
+    MessageCommand messageRemove(GuildMessageHandler handler, SimpleAsyncTaskExecutor guildSettingsExecutor) {
+        return new MessageCommand(handler, guildSettingsExecutor, MessageCommand.Action.REMOVE);
     }
 
     @Bean

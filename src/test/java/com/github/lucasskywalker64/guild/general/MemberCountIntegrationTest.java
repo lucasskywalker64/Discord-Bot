@@ -507,10 +507,10 @@ class MemberCountIntegrationTest {
         var guildA = new FakeGuild(GUILD_A, OWNER_A, 10);
         var guildB = new FakeGuild(GUILD_B, OWNER_B, 20);
         guildA.stubCommandRegistrationIds(Map.of("general", "910000000000000001", "reactionrole", "910000000000000007",
-                "ticket", "910000000000000002", "ticket-admin", "910000000000000003", "ticket-mod", "910000000000000004",
+                "message", "910000000000000009", "ticket", "910000000000000002", "ticket-admin", "910000000000000003", "ticket-mod", "910000000000000004",
                 "twitch", "910000000000000005", "youtube", "910000000000000006", "shoutout", "910000000000000008"));
         guildB.stubCommandRegistrationIds(Map.of("general", "920000000000000001", "reactionrole", "920000000000000007",
-                "ticket", "920000000000000002", "ticket-admin", "920000000000000003", "ticket-mod", "920000000000000004",
+                "message", "920000000000000009", "ticket", "920000000000000002", "ticket-admin", "920000000000000003", "ticket-mod", "920000000000000004",
                 "twitch", "920000000000000005", "youtube", "920000000000000006", "shoutout", "920000000000000008"));
 
         try (var app = startHeadlessApp(Map.of(GUILD_A, guildA, GUILD_B, guildB), true)) {
@@ -525,12 +525,14 @@ class MemberCountIntegrationTest {
 
             assertTrue(textA.contains("</general help:910000000000000001>"), textA);
             assertTrue(textA.contains("</general removemembercount:910000000000000001>"), textA);
+            assertTrue(textA.contains("</message create:910000000000000009>"), textA);
             assertTrue(textA.contains("</reactionrole add:910000000000000007>"), textA);
             assertTrue(textA.contains("</ticket create:910000000000000002>"), textA);
             assertTrue(textA.contains("</twitch add:910000000000000005>"), textA);
             assertTrue(textA.contains("</shoutout display:910000000000000008>"), textA);
             assertTrue(textA.contains("</youtube add:910000000000000006>"), textA);
             assertTrue(textB.contains("</general help:920000000000000001>"), textB);
+            assertTrue(textB.contains("</message remove:920000000000000009>"), textB);
             assertTrue(textB.contains("</reactionrole add:920000000000000007>"), textB);
             assertTrue(textB.contains("</ticket create:920000000000000002>"), textB);
             assertTrue(textB.contains("</twitch add:920000000000000005>"), textB);

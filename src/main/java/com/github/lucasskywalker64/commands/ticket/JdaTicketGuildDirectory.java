@@ -227,5 +227,15 @@ public final class JdaTicketGuildDirectory implements TicketGuildDirectory {
                             .thenComparing(AssignableRole::id))
                     .toList();
         }
+
+        @Override
+        public List<GuildEmoji> emojis() {
+            return guild.getEmojis().stream()
+                    .filter(emoji -> emoji.isAvailable())
+                    .map(emoji -> new GuildEmoji(emoji.getId(), emoji.getName(), emoji.isAnimated()))
+                    .sorted(Comparator.comparing(GuildEmoji::name, String.CASE_INSENSITIVE_ORDER)
+                            .thenComparing(GuildEmoji::id))
+                    .toList();
+        }
     }
 }

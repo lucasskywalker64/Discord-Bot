@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { Panel } from "./dashboard";
-import { DiscordMessageInput, DiscordMessagePreview } from "./discordMessage";
-import type { GuildEmoji } from "./discordMessage";
+import { DiscordComposer, DiscordContent } from "./discordComposer";
+import type { GuildEmoji } from "./emojiCatalog";
 
 type ChannelItem = { id: string; name: string; announcement: boolean };
 type RoleItem = { id: string; name: string; everyone: boolean };
@@ -131,6 +131,10 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
+  const mentionRoles = useMemo(
+    () => Object.fromEntries(settings?.roles.filter(role => !role.everyone).map(role => [role.id, role.name]) ?? []),
+    [settings?.roles],
+  );
 
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
 
@@ -473,16 +477,17 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
                   </select>
                 </label>
 
-                <DiscordMessageInput
-                  id={`edit-message-${follow.twitchUserId}`}
+                <DiscordComposer
+                  key={`edit-${follow.twitchUserId}`}
                   label="Optional announcement message"
-                  rows={3}
                   maxLength={MAX_MESSAGE_LENGTH}
                   disabled={busy}
                   value={editMessage}
                   onChange={setEditMessage}
                   emojis={settings.emojis ?? []}
+                  roles={mentionRoles}
                 />
+                <small className="muted">Type <code>:emoji:</code> or <code>@role</code> for suggestions.</small>
 
                 <div className="form-actions">
                   <button className="primary" type="submit" disabled={busy}>
@@ -495,7 +500,11 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
                 </div>
               </form>
             ) : <>
-              {follow.message && <DiscordMessagePreview text={follow.message} className="muted" />}
+              {follow.message && (
+                <p className="discord-message-text muted">
+                  <DiscordContent value={follow.message} roles={mentionRoles} />
+                </p>
+              )}
               <div className="form-actions">
                 <button className="secondary" type="button" disabled={busy}
                   onClick={() => startEdit(follow)}>
@@ -561,18 +570,17 @@ export function TwitchNotificationsPanel({ csrf, onManageGuild, onBusyChange }: 
           </label>
         </div>
 
-        <DiscordMessageInput
-          id="twitch-follow-message"
-          name="message"
+        <DiscordComposer
           label="Optional announcement message"
-          rows={3}
           maxLength={MAX_MESSAGE_LENGTH}
           placeholder="Streamer is live now! Come watch!"
           disabled={busy || !settings.twitchEnabled}
           value={message}
           onChange={setMessage}
           emojis={settings.emojis ?? []}
+          roles={mentionRoles}
         />
+        <small className="muted">Type <code>:emoji:</code> or <code>@role</code> for suggestions.</small>
 
         <div className="form-actions">
           <button className="primary" type="submit"

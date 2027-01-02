@@ -8,6 +8,12 @@
     "build": "npm run check && vite build --emptyOutDir && vite build --mode dashboard --emptyOutDir"
   },
   "dependencies": {
+    "@tiptap/core": "3.35.4",
+    "@tiptap/pm": "3.35.4",
+    "@tiptap/react": "3.35.4",
+    "@tiptap/starter-kit": "3.35.4",
+    "@tiptap/suggestion": "3.35.4",
+    "emoji-picker-element-data": "1.9.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

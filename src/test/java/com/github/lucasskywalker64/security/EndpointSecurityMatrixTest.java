@@ -184,6 +184,11 @@ class EndpointSecurityMatrixTest {
         // Public dashboard - guild-scoped settings (requires guild ownership)
         put(m, "GET", "/dashboard/api/guilds/{guildId}/settings/general", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.NOT_APPLICABLE);
         put(m, "PUT", "/dashboard/api/guilds/{guildId}/settings/general", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
+        put(m, "GET", "/dashboard/api/guilds/{guildId}/settings/messages", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.NOT_APPLICABLE);
+        put(m, "POST", "/dashboard/api/guilds/{guildId}/settings/messages", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
+        put(m, "GET", "/dashboard/api/guilds/{guildId}/settings/messages/{channelId}/{messageId}", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.NOT_APPLICABLE);
+        put(m, "PATCH", "/dashboard/api/guilds/{guildId}/settings/messages/{channelId}/{messageId}", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
+        put(m, "DELETE", "/dashboard/api/guilds/{guildId}/settings/messages/{channelId}/{messageId}", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
         put(m, "GET", "/dashboard/api/guilds/{guildId}/settings/reaction-roles", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.NOT_APPLICABLE);
         put(m, "POST", "/dashboard/api/guilds/{guildId}/settings/reaction-roles", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
         put(m, "DELETE", "/dashboard/api/guilds/{guildId}/settings/reaction-roles/{roleId}", Listener.PUBLIC, Access.GUILD_OWNER, Csrf.REQUIRED);
@@ -355,7 +360,9 @@ class EndpointSecurityMatrixTest {
 
                     // 3d. Cross-guild IDOR check: authenticated non-owner intruder must never access guild 111.
                     if (policy.access() == Access.GUILD_OWNER) {
-                        String idorPath = path + (route.method().equals("DELETE") ? "?enrollment=" + enrollment : "");
+                        boolean needsEnrollment = route.method().equals("DELETE")
+                                || ("GET".equals(route.method()) && path.contains("/settings/messages/"));
+                        String idorPath = path + (needsEnrollment ? "?enrollment=" + enrollment : "");
                         String body = switch (route.method()) {
                             case "POST", "PUT" -> "{\"enrollment\":\"" + enrollment + "\",\"version\":1,"
                                     + "\"categoryId\":\"1\",\"supportRoleId\":\"2\",\"logChannelId\":\"3\","
@@ -365,6 +372,10 @@ class EndpointSecurityMatrixTest {
                                     + "\"rewardId\":\"reward-1\",\"requiredCount\":5,\"durationDays\":7}";
                             default -> null;
                         };
+                        if (path.contains("/settings/messages") && Set.of("POST", "PATCH").contains(route.method())) {
+                            body = "{\"enrollment\":\"" + enrollment
+                                    + "\",\"channelId\":\"4\",\"embed\":false,\"message\":\"Test message\"}";
+                        }
                         if ("POST".equals(route.method()) && path.contains("/shoutouts/")) {
                             body = path.endsWith("/removeall") ? "{\"confirmed\":true}" : "{\"names\":[\"streamer\"]}";
                         }
@@ -454,7 +465,8 @@ class EndpointSecurityMatrixTest {
                 .replace("{callbackId}", RANDOM_UUID)
                 .replace("{twitchUserId}", "99999")
                 .replace("{rewardId}", "reward-1")
-                .replace("{channelId}", "UC1234567890123456789012")
+                .replace("{messageId}", "700001")
+                .replace("{channelId}", pattern.contains("/settings/messages/") ? "800001" : "UC1234567890123456789012")
                 .replace("{roleId}", "2");
     }
 

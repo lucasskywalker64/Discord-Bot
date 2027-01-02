@@ -40,6 +40,8 @@ public final class ProviderTestServer implements AutoCloseable {
     public final Map<String, String> guildRoles = new ConcurrentHashMap<>();
     public final Map<String, String> guildBotMembers = new ConcurrentHashMap<>();
     public final Map<String, String> guildEmojis = new ConcurrentHashMap<>();
+    public final Map<String, String> channelDetails = new ConcurrentHashMap<>();
+    public final Map<String, String> messageResponseOverrides = new ConcurrentHashMap<>();
     public final Map<String, String> channelMessages = new ConcurrentHashMap<>();
     private final List<Received> discordMutations = new CopyOnWriteArrayList<>();
     private final AtomicInteger discordIdSequence = new AtomicInteger(70000);
@@ -149,8 +151,8 @@ public final class ProviderTestServer implements AutoCloseable {
             String method = request.getRequestMethod();
             String path = request.getRequestURI().getPath();
             String rest = path.substring("/discord/channels/".length());
-            if ("POST".equals(method) && path.endsWith("/messages")) {
-                handleDiscordMutation(request, "{\"id\":\"" + discordIdSequence.incrementAndGet() + "\"}", 200);
+            if ("POST".equals(method) && rest.endsWith("/messages")) {
+                handleMessageChange(request, rest);
                 return;
             }
             if (("PUT".equals(method) || "DELETE".equals(method)) && rest.contains("/reactions/") && rest.endsWith("/@me")) {
@@ -159,6 +161,14 @@ public final class ProviderTestServer implements AutoCloseable {
             }
             if ("GET".equals(method) && rest.contains("/messages/")) {
                 handleMessageLookup(request, rest);
+                return;
+            }
+            if (("PATCH".equals(method) || "DELETE".equals(method)) && rest.contains("/messages/")) {
+                handleMessageChange(request, rest);
+                return;
+            }
+            if ("GET".equals(method) && channelDetails.containsKey(rest)) {
+                respond(request, channelDetails.get(rest));
                 return;
             }
             if ("DELETE".equals(method)) {
@@ -337,6 +347,69 @@ public final class ProviderTestServer implements AutoCloseable {
         discordMutations.clear();
     }
 
+    private void handleMessageChange(HttpExchange request, String rest) throws IOException {
+        try (request) {
+            var received = receive(request);
+            requests.put(received.path(), received);
+            discordMutations.add(received);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            Integer override = statuses.get(received.method() + " " + received.path());
+            if (override == null) {
+                override = statuses.get(received.path());
+            }
+            if (override != null && override != 200 && override != 204) {
+                var body = switch (override) {
+                    case 403 -> "{\"code\":50013}";
+                    case 404 -> "{\"code\":10003}";
+                    default -> "{}";
+                };
+                send(request, body, override);
+                return;
+            }
+            String[] segments = rest.split("/");
+            String channelId = segments[0];
+            boolean create = "POST".equals(received.method());
+            String messageId = create ? Integer.toString(discordIdSequence.incrementAndGet()) : segments[2];
+            String key = channelId + ":" + messageId;
+            if ("DELETE".equals(received.method())) {
+                if (channelMessages.remove(key) == null) {
+                    send(request, "{\"code\":10008}", 404);
+                } else {
+                    send(request, "", 204);
+                }
+                return;
+            }
+
+            var message = JSON.createObjectNode();
+            if (create) {
+                message.put("content", "");
+                message.putArray("embeds");
+            } else {
+                String original = channelMessages.get(key);
+                if (original == null) {
+                    send(request, "{\"code\":10008}", 404);
+                    return;
+                }
+                message = (tools.jackson.databind.node.ObjectNode) JSON.readTree(original);
+            }
+            var body = (tools.jackson.databind.node.ObjectNode) JSON.readTree(received.body());
+            if (body.path("embeds").isArray()) {
+                for (var embed : body.path("embeds")) {
+                    ((tools.jackson.databind.node.ObjectNode) embed).put("type", "rich");
+                }
+            }
+            message.setAll(body);
+            message.put("id", messageId);
+            message.put("channel_id", channelId);
+            if (create) {
+                message.putObject("author").put("id", "test-bot-user");
+            }
+            String response = JSON.writeValueAsString(message);
+            channelMessages.put(key, response);
+            send(request, messageResponseOverrides.getOrDefault(received.method() + " " + received.path(), response), 200);
+        }
+    }
+
     private void handleMessageLookup(HttpExchange request, String rest) throws IOException {
         try (request) {
             var received = receive(request);
@@ -347,7 +420,7 @@ public final class ProviderTestServer implements AutoCloseable {
                 String body = override == 403 ? "{\"code\":50001,\"message\":\"Missing Access\"}"
                         : override == 404 ? "{\"code\":10008,\"message\":\"Unknown Message\"}"
                         : "{\"message\":\"error\"}";
-                send(request, body, override);
+                send(request, messageResponseOverrides.getOrDefault("GET " + received.path(), body), override);
                 return;
             }
             int idx = rest.indexOf("/messages/");

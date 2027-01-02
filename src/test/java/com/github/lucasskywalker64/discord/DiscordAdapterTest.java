@@ -460,7 +460,7 @@ class DiscordAdapterTest {
 
             var commands = ArgumentCaptor.forClass(CommandData[].class);
             verify(registration).addCommands(commands.capture());
-            assertEquals(List.of("general", "reactionrole", "shoutout", "ticket", "ticket-admin", "ticket-mod",
+            assertEquals(List.of("general", "message", "reactionrole", "shoutout", "ticket", "ticket-admin", "ticket-mod",
                             "tools", "twitch", "youtube"),
                     java.util.Arrays.stream(commands.getValue()).map(CommandData::getName).toList());
             var tools = java.util.Arrays.stream(commands.getValue())
@@ -470,6 +470,10 @@ class DiscordAdapterTest {
             assertEquals(DefaultMemberPermissions.ENABLED, tools.getDefaultPermissions());
             var definition = tools.toData();
             assertEquals("Developer tools", definition.getString("description"));
+            var message = java.util.Arrays.stream(commands.getValue())
+                    .filter(command -> "message".equals(command.getName()))
+                    .findFirst().orElseThrow();
+            assertEquals(DefaultMemberPermissions.DISABLED, message.getDefaultPermissions());
             var shoutout = java.util.Arrays.stream(commands.getValue())
                     .filter(command -> "shoutout".equals(command.getName()))
                     .findFirst().orElseThrow();
