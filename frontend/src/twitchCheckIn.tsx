@@ -9,6 +9,18 @@ type StreamerSummary = {
   reauthorizationRequired: boolean;
   reauthorizationReason: string | null;
   redemptionsCapabilityReady: boolean;
+  vipManagementCapabilityReady: boolean;
+};
+
+type VipStatus = {
+  status: "READY" | "CAPABILITY_MISSING" | "REAUTHORIZATION_REQUIRED" | "RETRYING" | "FAILED" | "TWITCH_DISABLED" | "NO_STREAMER";
+  detail: string | null;
+  activeManagedVipCount: number;
+  pendingGrantRetries: number;
+  pendingExpirationRetries: number;
+  lastFailureCode: string | null;
+  lastFailureMessage: string | null;
+  lastFailureAt: string | null;
 };
 
 type AvailableReward = {
@@ -26,6 +38,7 @@ type ConfiguredReward = {
   rewardId: string;
   title: string;
   mode: TrackingMode;
+  vipEnabled: boolean;
   requiredCount: number | null;
   durationDays: number | null;
   version: number;
@@ -46,6 +59,7 @@ type CheckInSettings = {
   eventSubError: string | null;
   catalogStatus: "AVAILABLE" | "NOT_AFFILIATE" | "REAUTHORIZATION_REQUIRED" | "TWITCH_DISABLED" | "UNAVAILABLE" | "NO_STREAMER";
   catalogMessage: string | null;
+  vipStatus: VipStatus;
   availableRewards: AvailableReward[];
   configuredRewards: ConfiguredReward[];
 };
@@ -130,6 +144,24 @@ function eventSubBadge(status: CheckInSettings["eventSubStatus"]): { label: stri
   }
 }
 
+function vipBadge(vipStatus: VipStatus): { label: string; className: string } | null {
+  switch (vipStatus.status) {
+    case "READY":
+      return { label: "VIP ready", className: "connected" };
+    case "CAPABILITY_MISSING":
+    case "REAUTHORIZATION_REQUIRED":
+      return { label: "VIP permission missing", className: "unavailable" };
+    case "RETRYING":
+      return { label: "VIP retrying", className: "configured" };
+    case "FAILED":
+      return { label: "VIP action failed", className: "unavailable" };
+    case "TWITCH_DISABLED":
+      return { label: "VIP paused", className: "disabled" };
+    case "NO_STREAMER":
+      return null;
+  }
+}
+
 function rewardBadge(reward: ConfiguredReward): { label: string; className: string } {
   if (reward.missingOnTwitch) return { label: "Deleted on Twitch", className: "unavailable" };
   if (!reward.twitchEnabled) return { label: "Disabled on Twitch", className: "disabled" };
@@ -164,25 +196,37 @@ function TrackingModeField({ mode, onChange, disabled }: {
   </label>;
 }
 
-function VipSettingsFields({ count, days, onCountChange, onDaysChange, disabled }: {
+function VipSettingsFields({ vipEnabled, count, days, onVipEnabledChange, onCountChange, onDaysChange, disabled }: {
+  vipEnabled: boolean;
   count: string;
   days: string;
+  onVipEnabledChange: (enabled: boolean) => void;
   onCountChange: (count: string) => void;
   onDaysChange: (days: string) => void;
   disabled: boolean;
 }) {
-  return <div className="field-grid">
-    <label className="field">
-      <span>Required redemptions</span>
-      <input type="number" min={1} step={1} required disabled={disabled}
-        value={count} onChange={event => onCountChange(event.currentTarget.value)} />
+  return <>
+    <label className="toggle">
+      <input type="checkbox" disabled={disabled} checked={vipEnabled}
+        onChange={event => onVipEnabledChange(event.currentTarget.checked)} />
+      Enable VIP rewards
     </label>
-    <label className="field">
-      <span>VIP duration (days)</span>
-      <input type="number" min={1} step={1} required disabled={disabled}
-        value={days} onChange={event => onDaysChange(event.currentTarget.value)} />
-    </label>
-  </div>;
+    <div className="field-grid">
+      <label className="field">
+        <span>Required redemptions</span>
+        <input type="number" min={1} step={1} required disabled={disabled}
+          value={count} onChange={event => onCountChange(event.currentTarget.value)} />
+      </label>
+      <label className="field">
+        <span>VIP duration (days)</span>
+        <input type="number" min={1} step={1} required disabled={disabled}
+          value={days} onChange={event => onDaysChange(event.currentTarget.value)} />
+      </label>
+    </div>
+    <small className="muted">
+      Threshold and duration changes apply to future qualifying redemptions only. Disabling VIP stops new awards while previously earned managed VIPs continue to expire normally.
+    </small>
+  </>;
 }
 
 export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, externalRevision = 0 }: {
@@ -200,11 +244,13 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
 
   const [selectedRewardId, setSelectedRewardId] = useState("");
   const [addMode, setAddMode] = useState<TrackingMode>("CHECK_IN");
+  const [addVipEnabled, setAddVipEnabled] = useState(true);
   const [requiredCountInput, setRequiredCountInput] = useState("5");
   const [durationDaysInput, setDurationDaysInput] = useState("7");
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editMode, setEditMode] = useState<TrackingMode>("CHECK_IN");
+  const [editVipEnabled, setEditVipEnabled] = useState(true);
   const [editRequiredInput, setEditRequiredInput] = useState("");
   const [editDurationInput, setEditDurationInput] = useState("");
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
@@ -310,7 +356,7 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
       : (selectable[0]?.rewardId ?? ""));
   }
 
-  function readVipSettings(mode: TrackingMode, countInput: string, daysInput: string) {
+  function readVipSettings(mode: TrackingMode, vipEnabled: boolean, countInput: string, daysInput: string) {
     if (mode === "FIRST") return {};
     const requiredCount = parsePositiveInt(countInput);
     if (requiredCount === null) {
@@ -322,7 +368,7 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
       setActionError("VIP duration in days must be a whole number of at least 1.");
       return null;
     }
-    return { requiredCount, durationDays };
+    return { vipEnabled, requiredCount, durationDays };
   }
 
   async function addReward(event: FormEvent<HTMLFormElement>) {
@@ -332,7 +378,7 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
       setActionError("Select a Twitch Channel Points reward.");
       return;
     }
-    const vip = readVipSettings(addMode, requiredCountInput, durationDaysInput);
+    const vip = readVipSettings(addMode, addVipEnabled, requiredCountInput, durationDaysInput);
     if (!vip) return;
     const chosenTitle = settings.availableRewards.find(r => r.rewardId === selectedRewardId)?.title ?? selectedRewardId;
 
@@ -383,6 +429,7 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
     setConfirmRemoveId(null);
     setEditingId(reward.rewardId);
     setEditMode(reward.mode);
+    setEditVipEnabled(reward.mode === "CHECK_IN" ? reward.vipEnabled : true);
     setEditRequiredInput(String(reward.requiredCount ?? 5));
     setEditDurationInput(String(reward.durationDays ?? 7));
   }
@@ -390,7 +437,7 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
   async function saveEdit(event: FormEvent<HTMLFormElement>, reward: ConfiguredReward) {
     event.preventDefault();
     if (!settings || !settings.streamer) return;
-    const vip = readVipSettings(editMode, editRequiredInput, editDurationInput);
+    const vip = readVipSettings(editMode, editVipEnabled, editRequiredInput, editDurationInput);
     if (!vip) return;
 
     const generation = loadGenerationRef.current;
@@ -529,19 +576,33 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
   }
 
   const subBadge = eventSubBadge(settings.eventSubStatus);
+  const currentVipBadge = vipBadge(settings.vipStatus);
   const selectableRewards = settings.availableRewards.filter(r => !r.configured);
   const canAdd = settings.twitchEnabled
     && settings.catalogStatus === "AVAILABLE"
     && selectableRewards.length > 0;
+  const retryParts: string[] = [];
+  if (settings.vipStatus.pendingGrantRetries > 0) {
+    retryParts.push(`${settings.vipStatus.pendingGrantRetries} pending VIP ${settings.vipStatus.pendingGrantRetries === 1 ? "grant" : "grants"}`);
+  }
+  if (settings.vipStatus.pendingExpirationRetries > 0) {
+    retryParts.push(`${settings.vipStatus.pendingExpirationRetries} pending VIP ${settings.vipStatus.pendingExpirationRetries === 1 ? "expiration" : "expirations"}`);
+  }
 
   return <Panel title="Reward tracking"
     description={`Track cumulative Twitch Channel Points redemptions for ${settings.streamer.login} (${guildName}).`}>
     <div className="guild-row">
       <div>
         <strong>{settings.streamer.login}</strong>
-        <small>Twitch ID {settings.streamer.twitchUserId}</small>
+        <small>
+          Twitch ID {settings.streamer.twitchUserId}
+          {settings.vipStatus.activeManagedVipCount > 0 && ` · Active managed VIPs: ${settings.vipStatus.activeManagedVipCount}`}
+        </small>
       </div>
-      <span className={`status ${subBadge.className}`}>{subBadge.label}</span>
+      <div className="form-actions">
+        <span className={`status ${subBadge.className}`}>{subBadge.label}</span>
+        {currentVipBadge && <span className={`status ${currentVipBadge.className}`}>{currentVipBadge.label}</span>}
+      </div>
     </div>
 
     {!settings.twitchEnabled && (
@@ -554,6 +615,20 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
     )}
     {settings.eventSubError && settings.eventSubStatus === "FAILED" && (
       <p role="alert" className="form-error">{settings.eventSubError}</p>
+    )}
+    {(settings.vipStatus.status === "CAPABILITY_MISSING"
+      || settings.vipStatus.status === "REAUTHORIZATION_REQUIRED"
+      || settings.vipStatus.status === "FAILED")
+      && settings.vipStatus.detail && (
+      <p role="alert" className="form-error">{settings.vipStatus.detail}</p>
+    )}
+    {(settings.vipStatus.status === "RETRYING" || retryParts.length > 0) && (
+      <p role="status" className="muted">
+        {settings.vipStatus.status === "RETRYING" && settings.vipStatus.detail
+          ? settings.vipStatus.detail
+          : "Pending VIP actions are retrying automatically."}
+        {retryParts.length > 0 && ` (${retryParts.join(", ")})`}
+      </p>
     )}
     {settings.chatDetail && settings.chatStatus !== "READY" && (
       <p role="status" className="muted">{settings.chatDetail}</p>
@@ -587,7 +662,7 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
                 <strong>{reward.title}</strong>
                 <small>
                   {reward.mode === "FIRST" ? "FIRST / Leaderboard" : <>
-                    Check-in · Threshold: {reward.requiredCount}{" "}
+                    Check-in · VIP {reward.vipEnabled ? "enabled" : "disabled"} · Threshold: {reward.requiredCount}{" "}
                     {reward.requiredCount === 1 ? "redemption" : "redemptions"} · VIP duration: {reward.durationDays}{" "}
                     {reward.durationDays === 1 ? "day" : "days"}
                   </>}
@@ -606,7 +681,8 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
               <form onSubmit={event => void saveEdit(event, reward)}>
                 <TrackingModeField mode={editMode} onChange={setEditMode} disabled={busy} />
                 {editMode === "CHECK_IN" && (
-                  <VipSettingsFields count={editRequiredInput} days={editDurationInput} disabled={busy}
+                  <VipSettingsFields vipEnabled={editVipEnabled} count={editRequiredInput} days={editDurationInput}
+                    disabled={busy} onVipEnabledChange={setEditVipEnabled}
                     onCountChange={setEditRequiredInput} onDaysChange={setEditDurationInput} />
                 )}
                 <div className="form-actions">
@@ -683,7 +759,8 @@ export function TwitchCheckInPanel({ csrf, onManageGuild, onBusyChange, external
 
         <TrackingModeField mode={addMode} onChange={setAddMode} disabled={busy || !canAdd} />
         {addMode === "CHECK_IN" && (
-          <VipSettingsFields count={requiredCountInput} days={durationDaysInput} disabled={busy || !canAdd}
+          <VipSettingsFields vipEnabled={addVipEnabled} count={requiredCountInput} days={durationDaysInput}
+            disabled={busy || !canAdd} onVipEnabledChange={setAddVipEnabled}
             onCountChange={setRequiredCountInput} onDaysChange={setDurationDaysInput} />
         )}
 

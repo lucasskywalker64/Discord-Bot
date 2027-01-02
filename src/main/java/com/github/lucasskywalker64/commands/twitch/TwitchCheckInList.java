@@ -13,6 +13,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.ListQu
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.SettingsView;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerState;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.VipStatus;
 import net.dv8tion.jda.api.EmbedBuilder;
 import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
@@ -92,6 +93,11 @@ public class TwitchCheckInList implements SubcommandModule {
         if (view.chatDetail() != null) {
             status.append("\nChat: ").append(view.chatDetail());
         }
+        if (view.vipStatus().status() != VipStatus.READY && view.vipStatus().detail() != null) {
+            status.append("\nVIP: ").append(view.vipStatus().detail());
+        } else if (view.vipStatus().activeManagedVipCount() > 0) {
+            status.append("\nManaged VIPs: ").append(view.vipStatus().activeManagedVipCount());
+        }
         String description = status.toString();
 
         if (view.configuredRewards().isEmpty()) {
@@ -124,7 +130,8 @@ public class TwitchCheckInList implements SubcommandModule {
             if (reward.mode() == TrackingMode.FIRST) {
                 value.append("FIRST / Leaderboard");
             } else {
-                value.append("Check-in\nThreshold: ").append(reward.requiredCount())
+                value.append("Check-in (VIP: ").append(reward.vipEnabled() ? "Enabled" : "Disabled").append(")")
+                        .append("\nThreshold: ").append(reward.requiredCount())
                         .append(Integer.valueOf(1).equals(reward.requiredCount()) ? " redemption" : " redemptions")
                         .append("\nVIP duration: ").append(reward.durationDays())
                         .append(Integer.valueOf(1).equals(reward.durationDays()) ? " day" : " days");

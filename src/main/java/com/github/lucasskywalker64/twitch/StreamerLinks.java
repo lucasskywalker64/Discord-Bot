@@ -487,6 +487,9 @@ public class StreamerLinks {
     public record GrantReauthorized(String twitchUserId, UUID grantId) {
     }
 
+    public record StreamerActivated(StreamerBinding binding) {
+    }
+
     public record IdentityView(UUID bindingId, String userId, String login) {
     }
 

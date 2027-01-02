@@ -16,6 +16,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRedemptionLifecycle;
 import com.github.lucasskywalker64.twitch.checkin.TwitchChatOutboxWorker;
 import com.github.lucasskywalker64.twitch.checkin.TwitchRedemptionRepository;
 import com.github.lucasskywalker64.twitch.checkin.TwitchRedemptionRepository.RankedCount;
+import com.github.lucasskywalker64.twitch.checkin.TwitchVipWorker;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubReconciler;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubSignatureVerifier;
 import com.github.lucasskywalker64.twitch.shoutout.ShoutoutLifecycle;
@@ -1234,7 +1235,9 @@ class TwitchCheckInIntegrationTest {
                 f2.get();
             }
             assertEquals(10, redemptions.findCount("5001", "rew-conc", "u1"));
-            // Drain all 10 async outbox deliveries before clearing mock chat requests so none finish late.
+            // Drain all async VIP grant tasks and 10 outbox deliveries before clearing mock chat requests.
+            app.context.getBean(TwitchVipWorker.class).processOnce();
+            awaitPendingVipTasks(db, 0);
             outboxWorker.processOnce();
             awaitPendingOutboxCount(db, 0);
 
@@ -1720,6 +1723,21 @@ class TwitchCheckInIntegrationTest {
         assertEquals(expectedPending, count);
     }
 
+    private static void awaitPendingVipTasks(JdbcTemplate db, int expectedPending) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000;
+        Integer count = -1;
+        while (System.currentTimeMillis() < deadline) {
+            count = db.queryForObject(
+                    "SELECT COUNT(*) FROM twitch_vip_grant_task WHERE state IN ('PENDING', 'UNCERTAIN_GRANT')",
+                    Integer.class);
+            if (count != null && count == expectedPending) {
+                return;
+            }
+            Thread.sleep(25);
+        }
+        assertEquals(expectedPending, count);
+    }
+
     private static void awaitOutboxState(JdbcTemplate db, String redemptionId, String expectedState)
             throws InterruptedException {
         long deadline = System.currentTimeMillis() + 5000;
@@ -1762,6 +1780,7 @@ class TwitchCheckInIntegrationTest {
                 "--dashboard.twitch.validate-initial-delay-ms=3600000",
                 "--dashboard.twitch.progress-interval-ms=3600000",
                 "--dashboard.twitch.chat-outbox-interval-ms=3600000",
+                "--dashboard.twitch.vip-worker-interval-ms=3600000",
                 "--dashboard.twitch.redemption-sub-sync-interval-ms=3600000",
                 "--dashboard.twitch.shoutout-sub-sync-interval-ms=3600000",
                 "--dashboard.twitch.shoutout-session-sync-interval-ms=3600000",

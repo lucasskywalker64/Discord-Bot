@@ -23,7 +23,7 @@ public class CheckInRewardRepository {
     public static final int MAX_REWARDS_PER_BROADCASTER = 100;
 
     private static final String SELECT_REWARD = """
-            SELECT broadcaster_user_id, reward_id, reward_title, mode, required_count, duration_days,
+            SELECT broadcaster_user_id, reward_id, reward_title, mode, vip_enabled, required_count, duration_days,
                    version, created_at, mode_changed_at
             FROM twitch_checkin_reward
             """;
@@ -50,16 +50,18 @@ public class CheckInRewardRepository {
     }
 
     private static CheckInRewardRecord readReward(ResultSet rs) throws SQLException {
+        TrackingMode mode = TrackingMode.valueOf(rs.getString(4));
         return new CheckInRewardRecord(
                 rs.getString(1),
                 rs.getString(2),
                 rs.getString(3),
-                TrackingMode.valueOf(rs.getString(4)),
-                rs.getObject(5, Integer.class),
+                mode,
+                mode == TrackingMode.CHECK_IN && rs.getBoolean(5),
                 rs.getObject(6, Integer.class),
-                rs.getInt(7),
-                rs.getTimestamp(8).toInstant(),
-                rs.getTimestamp(9).toInstant());
+                rs.getObject(7, Integer.class),
+                rs.getInt(8),
+                rs.getTimestamp(9).toInstant(),
+                rs.getTimestamp(10).toInstant());
     }
 
     public int countByBroadcaster(String broadcasterUserId) {
@@ -72,29 +74,33 @@ public class CheckInRewardRepository {
     }
 
     public boolean insertIfAbsent(String broadcasterUserId, String rewardId, String rewardTitle,
-                                  TrackingMode mode, @Nullable Integer requiredCount,
+                                  TrackingMode mode, boolean vipEnabled, @Nullable Integer requiredCount,
                                   @Nullable Integer durationDays, Instant now) {
         Timestamp ts = Timestamp.from(now);
+        boolean storedVipEnabled = mode == TrackingMode.CHECK_IN && vipEnabled;
         int inserted = db.update("""
                 INSERT INTO twitch_checkin_reward (
-                    broadcaster_user_id, reward_id, reward_title, mode, required_count, duration_days,
+                    broadcaster_user_id, reward_id, reward_title, mode, vip_enabled, required_count, duration_days,
                     created_at, updated_at, mode_changed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (broadcaster_user_id, reward_id) DO NOTHING
-                """, broadcasterUserId, rewardId, truncateTitle(rewardTitle), mode.name(), requiredCount, durationDays,
-                ts, ts, ts);
+                """, broadcasterUserId, rewardId, truncateTitle(rewardTitle), mode.name(), storedVipEnabled,
+                requiredCount, durationDays, ts, ts, ts);
         return inserted == 1;
     }
 
-    public void update(CheckInRewardRecord reward, TrackingMode mode, @Nullable Integer requiredCount,
-                       @Nullable Integer durationDays, Instant now) {
+    public void update(CheckInRewardRecord reward, TrackingMode mode, boolean vipEnabled,
+                       @Nullable Integer requiredCount, @Nullable Integer durationDays, Instant now) {
+        boolean storedVipEnabled = mode == TrackingMode.CHECK_IN && vipEnabled;
+        boolean advanceCutoff = reward.mode() != mode
+                || (mode == TrackingMode.CHECK_IN && !reward.vipEnabled() && storedVipEnabled);
         db.update("""
                 UPDATE twitch_checkin_reward
-                SET mode = ?, required_count = ?, duration_days = ?, version = DEFAULT,
+                SET mode = ?, vip_enabled = ?, required_count = ?, duration_days = ?, version = DEFAULT,
                     updated_at = ?, mode_changed_at = ?
                 WHERE broadcaster_user_id = ? AND reward_id = ?
-                """, mode.name(), requiredCount, durationDays, Timestamp.from(now),
-                Timestamp.from(reward.mode() == mode ? reward.modeChangedAt() : now),
+                """, mode.name(), storedVipEnabled, requiredCount, durationDays, Timestamp.from(now),
+                Timestamp.from(advanceCutoff ? now : reward.modeChangedAt()),
                 reward.broadcasterUserId(), reward.rewardId());
     }
 
@@ -325,6 +331,7 @@ public class CheckInRewardRepository {
             String rewardId,
             String rewardTitle,
             TrackingMode mode,
+            boolean vipEnabled,
             @Nullable Integer requiredCount,
             @Nullable Integer durationDays,
             int version,

@@ -23,6 +23,7 @@ public interface CheckInRedemptionHook {
             String broadcasterUserId,
             String rewardId,
             String rewardTitle,
+            boolean vipEnabled,
             int requiredCount,
             int durationDays,
             String redeemerUserId,

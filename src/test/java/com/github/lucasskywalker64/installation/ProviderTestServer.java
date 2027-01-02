@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -64,6 +65,12 @@ public final class ProviderTestServer implements AutoCloseable {
     public final Map<String, String> twitchCustomRewardsByBroadcasterId = new ConcurrentHashMap<>();
     public final Map<String, Integer> twitchCustomRewardsStatusByBroadcasterId = new ConcurrentHashMap<>();
     public final List<Received> twitchCustomRewardsRequests = new CopyOnWriteArrayList<>();
+    public final Map<String, Set<String>> twitchVipsByBroadcasterId = new ConcurrentHashMap<>();
+    public final Map<String, Set<String>> twitchModeratorsByBroadcasterId = new ConcurrentHashMap<>();
+    public final List<Received> twitchVipRequests = new CopyOnWriteArrayList<>();
+    public final List<Received> twitchModeratorRequests = new CopyOnWriteArrayList<>();
+    public volatile Function<Received, ChatResponse> twitchVipHandler;
+    public volatile Function<Received, ChatResponse> twitchModeratorsHandler;
     public final Map<String, String> remoteEventSubSubscriptions = new ConcurrentHashMap<>();
     public final List<Received> twitchEventSubRequests = new CopyOnWriteArrayList<>();
     private final AtomicInteger eventSubSequence = new AtomicInteger();
@@ -218,6 +225,8 @@ public final class ProviderTestServer implements AutoCloseable {
         server.createContext("/twitch/helix/games", this::twitchHelixGames);
         server.createContext("/twitch/helix/videos", this::twitchHelixVideos);
         server.createContext("/twitch/helix/channel_points/custom_rewards", this::twitchHelixCustomRewards);
+        server.createContext("/twitch/helix/channels/vips", this::twitchHelixChannelVips);
+        server.createContext("/twitch/helix/moderation/moderators", this::twitchHelixModerators);
         server.createContext("/twitch/helix/eventsub/subscriptions", this::twitchHelixEventSub);
         server.createContext("/youtube/channels", request -> {
             lastYouTubeApiKey = request.getRequestHeaders().getFirst("X-Goog-Api-Key");
@@ -305,6 +314,14 @@ public final class ProviderTestServer implements AutoCloseable {
 
     public void clearTwitchChatRequests() {
         twitchChatRequests.clear();
+    }
+
+    public Set<String> twitchVips(String broadcasterId) {
+        return twitchVipsByBroadcasterId.computeIfAbsent(broadcasterId, _ -> ConcurrentHashMap.newKeySet());
+    }
+
+    public Set<String> twitchModerators(String broadcasterId) {
+        return twitchModeratorsByBroadcasterId.computeIfAbsent(broadcasterId, _ -> ConcurrentHashMap.newKeySet());
     }
 
     public void storageError(String method, int status, String code) {
@@ -756,6 +773,136 @@ public final class ProviderTestServer implements AutoCloseable {
         }
     }
 
+    private void twitchHelixChannelVips(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            twitchVipRequests.add(received);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            var custom = twitchVipHandler;
+            if (custom != null) {
+                var response = custom.apply(received);
+                if (response != null) {
+                    response.headers().forEach((k, v) -> request.getResponseHeaders().set(k, v));
+                    send(request, response.body(), response.status());
+                    return;
+                }
+            }
+            var fixture = validateTwitchUserToken(request, received, "channel:manage:vips");
+            if (fixture == null) {
+                return;
+            }
+            String query = received.query() == null ? "" : received.query();
+            String broadcasterId = formField(query, "broadcaster_id");
+            if (broadcasterId.isEmpty() || !fixture.userId().equals(broadcasterId)) {
+                send(request, "{\"status\":401,\"message\":\"broadcaster_id does not match OAuth token user\"}", 401);
+                return;
+            }
+            Set<String> vips = twitchVips(broadcasterId);
+            switch (received.method()) {
+                case "GET" -> {
+                    List<String> requestedUsers = formFields(query, "user_id");
+                    var matched = requestedUsers.isEmpty()
+                            ? vips.stream().sorted().toList()
+                            : requestedUsers.stream().filter(vips::contains).distinct().toList();
+                    String data = matched.stream()
+                            .map(id -> "{\"user_id\":\"" + id + "\",\"user_login\":\"user_" + id
+                                    + "\",\"user_name\":\"User" + id + "\"}")
+                            .reduce((a, b) -> a + "," + b)
+                            .orElse("");
+                    send(request, "{\"data\":[" + data + "],\"pagination\":{}}", 200);
+                }
+                case "POST" -> {
+                    String userId = formField(query, "user_id");
+                    if (userId.isEmpty() || broadcasterId.equals(userId)) {
+                        send(request, "{\"status\":422,\"message\":\"Invalid VIP target\"}", 422);
+                        return;
+                    }
+                    if (twitchModerators(broadcasterId).contains(userId)) {
+                        send(request, "{\"status\":422,\"message\":\"The user is already a moderator\"}", 422);
+                        return;
+                    }
+                    if (!vips.add(userId)) {
+                        send(request, "{\"status\":422,\"message\":\"The user is already a VIP\"}", 422);
+                        return;
+                    }
+                    send(request, "", 204);
+                }
+                case "DELETE" -> {
+                    String userId = formField(query, "user_id");
+                    if (userId.isEmpty() || !vips.remove(userId)) {
+                        send(request, "{\"status\":422,\"message\":\"The user is not a VIP\"}", 422);
+                        return;
+                    }
+                    send(request, "", 204);
+                }
+                default -> send(request, "{}", 405);
+            }
+        }
+    }
+
+    private void twitchHelixModerators(HttpExchange request) throws IOException {
+        try (request) {
+            var received = receive(request);
+            twitchModeratorRequests.add(received);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            var custom = twitchModeratorsHandler;
+            if (custom != null) {
+                var response = custom.apply(received);
+                if (response != null) {
+                    response.headers().forEach((k, v) -> request.getResponseHeaders().set(k, v));
+                    send(request, response.body(), response.status());
+                    return;
+                }
+            }
+            var fixture = validateTwitchUserToken(request, received, "moderation:read");
+            if (fixture == null) {
+                return;
+            }
+            String query = received.query() == null ? "" : received.query();
+            String broadcasterId = formField(query, "broadcaster_id");
+            if (broadcasterId.isEmpty() || !fixture.userId().equals(broadcasterId)) {
+                send(request, "{\"status\":401,\"message\":\"broadcaster_id does not match OAuth token user\"}", 401);
+                return;
+            }
+            Set<String> mods = twitchModerators(broadcasterId);
+            List<String> requestedUsers = formFields(query, "user_id");
+            var matched = requestedUsers.isEmpty()
+                    ? mods.stream().sorted().toList()
+                    : requestedUsers.stream().filter(mods::contains).distinct().toList();
+            String data = matched.stream()
+                    .map(id -> "{\"user_id\":\"" + id + "\",\"user_login\":\"mod_" + id
+                            + "\",\"user_name\":\"Mod" + id + "\"}")
+                    .reduce((a, b) -> a + "," + b)
+                    .orElse("");
+            send(request, "{\"data\":[" + data + "],\"pagination\":{}}", 200);
+        }
+    }
+
+    private TwitchTokenFixture validateTwitchUserToken(HttpExchange request, Received received, String requiredScope)
+            throws IOException {
+        String auth = received.authorization();
+        String clientId = request.getRequestHeaders().getFirst("Client-Id");
+        if (auth == null || !auth.startsWith("Bearer ")) {
+            send(request, "{\"status\":401,\"message\":\"Missing bearer token\"}", 401);
+            return null;
+        }
+        String token = auth.substring("Bearer ".length());
+        var fixture = twitchTokens.get(token);
+        if (fixture == null || fixture.status() != 200) {
+            send(request, "{\"status\":401,\"message\":\"Invalid OAuth token\"}", 401);
+            return null;
+        }
+        if (!fixture.clientId().equals(clientId)) {
+            send(request, "{\"status\":401,\"message\":\"Client-Id mismatch\"}", 401);
+            return null;
+        }
+        if (!fixture.scopes().contains(requiredScope)) {
+            send(request, "{\"status\":401,\"message\":\"Missing " + requiredScope + " scope\"}", 401);
+            return null;
+        }
+        return fixture;
+    }
+
     private void twitchHelixEventSub(HttpExchange request) throws IOException {
         try (request) {
             var received = receive(request);
@@ -834,6 +981,16 @@ public final class ProviderTestServer implements AutoCloseable {
         return Arrays.stream(body.split("&")).filter(field -> field.startsWith(name + "=")).findFirst()
                 .map(field -> URLDecoder.decode(field.substring(name.length() + 1), StandardCharsets.UTF_8))
                 .orElse("");
+    }
+
+    private static List<String> formFields(String body, String name) {
+        if (body.isEmpty()) {
+            return List.of();
+        }
+        return Arrays.stream(body.split("&"))
+                .filter(field -> field.startsWith(name + "="))
+                .map(field -> URLDecoder.decode(field.substring(name.length() + 1), StandardCharsets.UTF_8))
+                .toList();
     }
 
     private static String challenge(String verifier) {
