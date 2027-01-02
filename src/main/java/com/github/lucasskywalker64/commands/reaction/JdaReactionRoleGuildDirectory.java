@@ -130,9 +130,12 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
             return Result.Failure.CHANNEL_ABSENT;
         }
         try {
-            var action = draft.embed()
+            var action = draft.text() == null
                     ? channel.sendMessageEmbeds(applyDraft(new EmbedBuilder(), draft, null))
-                    : channel.sendMessage(Objects.requireNonNull(draft.message()));
+                    : channel.sendMessage(draft.text());
+            if (draft.text() != null && draft.embed()) {
+                action.setEmbeds(applyDraft(new EmbedBuilder(), draft, null));
+            }
             var posted = action.complete();
             return channelId.equals(posted.getChannelId()) && GuildMessageHandler.isId(posted.getId())
                     ? new Result.Success(posted.getId()) : Result.Failure.UNAVAILABLE;
@@ -156,7 +159,7 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
             if (!guild.getSelfMember().getId().equals(message.getAuthor().getId())) {
                 return Result.Failure.NOT_BOT_MESSAGE;
             }
-            if (draft.embed()) {
+            if (draft.hasEmbedChanges()) {
                 var embeds = new ArrayList<>(message.getEmbeds());
                 if (embeds.isEmpty()) {
                     embeds.add(applyDraft(new EmbedBuilder(), draft, null));
@@ -166,9 +169,13 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
                     }
                     embeds.set(0, applyDraft(new EmbedBuilder(embeds.getFirst()), draft, embeds.getFirst().getUrl()));
                 }
-                channel.editMessageEmbedsById(messageId, embeds).complete();
+                if (draft.text() == null) {
+                    channel.editMessageEmbedsById(messageId, embeds).complete();
+                } else {
+                    channel.editMessageById(messageId, draft.text()).setEmbeds(embeds).complete();
+                }
             } else {
-                channel.editMessageById(messageId, Objects.requireNonNull(draft.message())).complete();
+                channel.editMessageById(messageId, Objects.requireNonNull(draft.text())).complete();
             }
             return new Result.Success(messageId);
         } catch (RuntimeException failure) {
@@ -216,8 +223,8 @@ public final class JdaReactionRoleGuildDirectory implements GuildMessageDirector
     }
 
     private static MessageEmbed applyDraft(EmbedBuilder builder, Draft draft, @Nullable String titleUrl) {
-        if (draft.message() != null) {
-            builder.setDescription(draft.message());
+        if (draft.description() != null) {
+            builder.setDescription(draft.description());
         }
         if (draft.title() != null) {
             builder.setTitle(draft.title(), titleUrl);

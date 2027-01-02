@@ -7,9 +7,11 @@ import com.github.lucasskywalker64.commands.reaction.JdaReactionRoleGuildDirecto
 import com.github.lucasskywalker64.guild.GuildActor;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome;
 import com.github.lucasskywalker64.guild.message.GuildMessageDirectory.Draft;
+import com.github.lucasskywalker64.guild.message.GuildMessageDirectory.PartToRemove;
 import com.github.lucasskywalker64.guild.message.GuildMessageHandler;
 import com.github.lucasskywalker64.guild.message.GuildMessageHandler.Access;
 import com.github.lucasskywalker64.guild.message.GuildMessageHandler.MessageChange;
+import com.github.lucasskywalker64.guild.reaction.ReactionRoleHandler.RoleEmoji;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.interactions.commands.DefaultMemberPermissions;
@@ -19,7 +21,10 @@ import net.dv8tion.jda.api.interactions.commands.build.OptionData;
 import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
 import org.jspecify.annotations.Nullable;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
+import java.util.regex.Pattern;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
@@ -28,6 +33,8 @@ public class MessageCommand implements SubcommandModule {
 
     private static final CommandDefinition.Root ROOT = new CommandDefinition.Root(
             "message", "Message utilities", DefaultMemberPermissions.DISABLED);
+
+    private static final Pattern ROLE_MENTION = Pattern.compile("<@&([1-9][0-9]{0,19})>");
 
     public enum Action {
         CREATE, EDIT, REMOVE
@@ -87,18 +94,52 @@ public class MessageCommand implements SubcommandModule {
                 ? channel.asThreadChannel() : null;
         var directory = new JdaReactionRoleGuildDirectory(guild, event.getMember(), selectedThread);
         var embedOption = event.getOption("embed");
-        var draft = new Draft(embedOption != null && embedOption.getAsBoolean(),
-                option(event, "message"), option(event, "title"), option(event, "image"));
+        boolean embed = embedOption != null && embedOption.getAsBoolean();
+        String message = option(event, "message");
+        var draft = new Draft(embed, embed ? null : message, embed ? message : null,
+                option(event, "title"), option(event, "image"), false, PartToRemove.NONE);
         String channelId = channel.getId();
         String messageId = event.getOption("messageid", "", OptionMapping::getAsString);
         String roles = option(event, "roles");
         String emojis = option(event, "emojis");
 
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture.supplyAsync(() -> switch (action) {
-            case CREATE -> handler.create(access, directory, channelId, draft, roles, emojis);
+            case CREATE -> create(access, directory, channelId, draft, roles, emojis);
             case EDIT -> handler.edit(access, directory, channelId, messageId, draft);
             case REMOVE -> handler.remove(access, directory, channelId, messageId);
         }, executor).thenCompose(outcome -> hook.editOriginal(render(outcome)).submit()));
+    }
+
+    private GuildOperationOutcome<MessageChange> create(
+            Access access, JdaReactionRoleGuildDirectory directory, String channelId, Draft draft,
+            @Nullable String roles, @Nullable String emojis) {
+        var pairs = parsePairs(roles, emojis);
+        if (pairs == null) {
+            return new GuildOperationOutcome.ValidationFailed<>("invalid_pairs",
+                    "Enter the same number of role mentions and semicolon-separated emojis.");
+        }
+        return handler.create(access, directory, channelId, draft, pairs);
+    }
+
+    private static @Nullable List<RoleEmoji> parsePairs(@Nullable String roles, @Nullable String emojis) {
+        if (roles == null && emojis == null) {
+            return List.of();
+        }
+        if (roles == null || emojis == null || roles.length() > 6000 || emojis.length() > 17000) {
+            return null;
+        }
+        var mentions = ROLE_MENTION.matcher(roles);
+        String[] orderedEmojis = emojis.split(";", -1);
+        var pairs = new ArrayList<RoleEmoji>();
+        int end = 0;
+        while (mentions.find()) {
+            if (!roles.substring(end, mentions.start()).isBlank() || pairs.size() == orderedEmojis.length) {
+                return null;
+            }
+            pairs.add(new RoleEmoji(mentions.group(1), orderedEmojis[pairs.size()]));
+            end = mentions.end();
+        }
+        return pairs.size() == orderedEmojis.length && roles.substring(end).isBlank() ? List.copyOf(pairs) : null;
     }
 
     private static @Nullable String option(SlashCommandInteractionEvent event, String key) {

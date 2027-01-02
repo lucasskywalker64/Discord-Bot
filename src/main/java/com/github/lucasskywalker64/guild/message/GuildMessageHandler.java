@@ -3,8 +3,12 @@ package com.github.lucasskywalker64.guild.message;
 import com.github.lucasskywalker64.guild.GuildActor;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome;
 import com.github.lucasskywalker64.guild.message.GuildMessageDirectory.Draft;
+import com.github.lucasskywalker64.guild.message.GuildMessageDirectory.MessagePreview;
+import com.github.lucasskywalker64.guild.message.GuildMessageDirectory.PartToRemove;
 import com.github.lucasskywalker64.guild.message.GuildMessageDirectory.Result;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleEmoji;
+import com.github.lucasskywalker64.guild.reaction.ReactionRoleGuildDirectory.AssignableRole;
+import com.github.lucasskywalker64.guild.reaction.ReactionRoleGuildDirectory.GuildEmoji;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleGuildDirectory.TargetChannel;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleHandler;
 import com.github.lucasskywalker64.guild.reaction.ReactionRoleHandler.RoleEmoji;
@@ -12,10 +16,12 @@ import org.jspecify.annotations.Nullable;
 import org.springframework.stereotype.Service;
 
 import java.net.URI;
-import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 @Service
 public class GuildMessageHandler {
@@ -25,10 +31,7 @@ public class GuildMessageHandler {
     private static final int MAX_EMBED_DESCRIPTION_LENGTH = 4096;
     private static final int MAX_EMBED_TITLE_LENGTH = 256;
     private static final int MAX_THUMBNAIL_URL_LENGTH = 2000;
-    private static final int MAX_ROLE_MENTIONS_LENGTH = 6000;
-    private static final int MAX_EMOJI_LIST_LENGTH = 17000;
     private static final Pattern ID = Pattern.compile("[1-9][0-9]{0,19}");
-    private static final Pattern ROLE = Pattern.compile("<@&([1-9][0-9]{0,19})>");
 
     private final ReactionRoleHandler reactionRoles;
 
@@ -38,9 +41,13 @@ public class GuildMessageHandler {
 
     public record Access(GuildActor actor, String guildId, @Nullable UUID enrollment) {}
 
-    public record Settings(UUID enrollment, List<TargetChannel> channels) {
+    public record Settings(UUID enrollment, List<TargetChannel> channels,
+                           List<AssignableRole> roles, Map<String, String> mentionRoles, List<GuildEmoji> emojis) {
         public Settings {
             channels = List.copyOf(channels);
+            roles = List.copyOf(roles);
+            mentionRoles = Map.copyOf(mentionRoles);
+            emojis = List.copyOf(emojis);
         }
     }
 
@@ -48,27 +55,36 @@ public class GuildMessageHandler {
 
     public GuildOperationOutcome<Settings> list(Access access, GuildMessageDirectory directory) {
         return reactionRoles.withMessageGuild(access.actor(), access.guildId(), access.enrollment(), directory,
-                guild -> new GuildOperationOutcome.Success<>(new Settings(guild.enrollment(), guild.view().channels())));
+                guild -> {
+                    var view = guild.view();
+                    var mentionRoles = view.roleNames().entrySet().stream()
+                            .filter(entry -> !entry.getKey().equals(access.guildId()))
+                            .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
+                    return new GuildOperationOutcome.Success<>(new Settings(guild.enrollment(), view.channels(),
+                            view.botCanManageRoles() ? view.roles() : List.of(), mentionRoles, view.emojis()));
+                });
     }
 
     public GuildOperationOutcome<MessageChange> create(
             Access access, GuildMessageDirectory directory, String channelId, Draft input,
-            @Nullable String roles, @Nullable String emojis) {
+            List<@Nullable RoleEmoji> pairs) {
         Draft draft = normalize(input);
         if (!validDraft(draft, true)) {
             return invalidContent();
         }
-        var pairs = parsePairs(roles, emojis);
-        if (pairs == null) {
+        if (pairs.size() > MAX_REACTIONS || pairs.stream().anyMatch(pair -> pair == null
+                || !isId(pair.roleId()) || pair.emoji() == null
+                || ReactionRoleEmoji.extractCustomId(pair.emoji()).filter(id -> !isId(id)).isPresent())) {
             return new GuildOperationOutcome.ValidationFailed<>("invalid_pairs",
-                    "Enter up to " + MAX_REACTIONS + " role mentions and the same number of semicolon-separated emojis.");
+                    "Choose a role and an emoji for each of up to " + MAX_REACTIONS + " reaction-role pairs.");
         }
+        var validatedPairs = pairs.stream().map(Objects::requireNonNull).toList();
         return reactionRoles.withMessageGuild(access.actor(), access.guildId(), access.enrollment(), directory, guild -> {
             var targetError = checkChannel(access, directory, guild, channelId);
             if (targetError != null) {
                 return targetError;
             }
-            var checked = guild.checkNewMappings(pairs);
+            var checked = guild.checkNewMappings(validatedPairs);
             if (!(checked instanceof GuildOperationOutcome.Success(var valid))) {
                 return GuildOperationOutcome.propagateFailure(checked);
             }
@@ -89,6 +105,32 @@ public class GuildMessageHandler {
                 return cleanupFailed(messageId, "Reaction-role setup failed and cleanup could not be completed");
             }
             return respond(posted, "Message created.");
+        });
+    }
+
+    public GuildOperationOutcome<MessagePreview> preview(
+            Access access, GuildMessageDirectory directory, String channelId, String messageId) {
+        if (!isId(messageId)) {
+            return invalidMessage();
+        }
+        if (!isId(channelId)) {
+            return invalidChannel();
+        }
+        return reactionRoles.withMessageGuild(access.actor(), access.guildId(), access.enrollment(), directory, guild -> {
+            var ownerFailure = guild.verifyDashboardOwner();
+            if (ownerFailure != null) {
+                return GuildOperationOutcome.propagateFailure(ownerFailure);
+            }
+            var result = guild.view().hasTargetChannel(channelId)
+                    ? directory.readMessage(access.guildId(), guild.applicationId(), channelId, messageId)
+                    : directory.checkArchivedMessage(
+                            access.guildId(), guild.applicationId(), channelId, messageId, access.actor().discordId());
+            return switch (result) {
+                case MessagePreview view -> new GuildOperationOutcome.Success<>(view);
+                case Result.Failure.MESSAGE_ABSENT ->
+                        new GuildOperationOutcome.Success<>(new MessagePreview(false, true, "", null));
+                case Result.Failure failure -> GuildOperationOutcome.propagateFailure(respond(failure, ""));
+            };
         });
     }
 
@@ -211,7 +253,7 @@ public class GuildMessageHandler {
                 "Check the message content, embed title, and thumbnail URL.");
     }
 
-    private static GuildOperationOutcome<MessageChange> invalidChannel() {
+    private static <T> GuildOperationOutcome<T> invalidChannel() {
         return new GuildOperationOutcome.ValidationFailed<>("invalid_channel",
                 "Choose a text channel, announcement channel, or active public thread in this guild.");
     }
@@ -221,29 +263,40 @@ public class GuildMessageHandler {
                 "channel_access_denied", "You cannot manage messages in the selected channel.");
     }
 
-    private static GuildOperationOutcome<MessageChange> invalidMessage() {
+    private static <T> GuildOperationOutcome<T> invalidMessage() {
         return new GuildOperationOutcome.ValidationFailed<>("invalid_message_id", "Enter a valid Discord message ID.");
     }
 
     private static Draft normalize(Draft input) {
-        String message = input.message() == null ? null : input.message().replace("\\n", "\n");
-        return new Draft(input.embed(), message, input.embed() ? input.title() : null, input.embed() ? input.image() : null);
+        return new Draft(input.embed(), normalizeText(input.text()), input.embed() ? normalizeText(input.description()) : null,
+                input.embed() ? input.title() : null, input.embed() ? input.image() : null,
+                input.text() != null && input.notifyRoles(), input.removePart());
+    }
+
+    private static @Nullable String normalizeText(@Nullable String value) {
+        return value == null ? null : value.replace("\\n", "\n");
     }
 
     private static boolean validDraft(Draft draft, boolean create) {
-        String message = draft.message();
-        if (message != null && (message.isBlank() || message.length() > (draft.embed() ? MAX_EMBED_DESCRIPTION_LENGTH : MAX_TEXT_LENGTH))) {
+        if (!validOptionalText(draft.text(), MAX_TEXT_LENGTH)
+                || !validOptionalText(draft.description(), MAX_EMBED_DESCRIPTION_LENGTH)) {
             return false;
         }
-        if (create || !draft.embed()) {
-            if (message == null) {
-                return false;
-            }
-        } else if (message == null && draft.title() == null && draft.image() == null) {
+        if (create && draft.removePart() != PartToRemove.NONE) {
             return false;
         }
-        return (draft.title() == null || (!draft.title().isBlank() && draft.title().length() <= MAX_EMBED_TITLE_LENGTH))
+        boolean validFormat = switch (draft.removePart()) {
+            case TEXT -> draft.embed() && draft.text() == null;
+            case EMBEDS -> !draft.embed();
+            case NONE -> draft.embed() ? (create ? draft.description() != null : draft.text() != null || draft.hasEmbedChanges())
+                    : draft.text() != null;
+        };
+        return validFormat && validOptionalText(draft.title(), MAX_EMBED_TITLE_LENGTH)
                 && (draft.image() == null || validImage(draft.image()));
+    }
+
+    private static boolean validOptionalText(@Nullable String value, int maxLength) {
+        return value == null || (!value.isBlank() && value.length() <= maxLength);
     }
 
     private static boolean validImage(String image) {
@@ -257,37 +310,6 @@ public class GuildMessageHandler {
         } catch (IllegalArgumentException _) {
             return false;
         }
-    }
-
-    private static @Nullable List<RoleEmoji> parsePairs(@Nullable String roles, @Nullable String emojis) {
-        if (roles == null && emojis == null) {
-            return List.of();
-        }
-        if (roles == null || emojis == null || roles.length() > MAX_ROLE_MENTIONS_LENGTH
-                || emojis.length() > MAX_EMOJI_LIST_LENGTH) {
-            return null;
-        }
-        var mentions = ROLE.matcher(roles);
-        String[] orderedEmojis = emojis.split(";", -1);
-        if (orderedEmojis.length > MAX_REACTIONS) {
-            return null;
-        }
-        var result = new ArrayList<RoleEmoji>();
-        int end = 0;
-        while (mentions.find()) {
-            String roleId = mentions.group(1);
-            if (!roles.substring(end, mentions.start()).isBlank()
-                    || !isId(roleId) || result.size() == orderedEmojis.length) {
-                return null;
-            }
-            String emoji = orderedEmojis[result.size()];
-            if (ReactionRoleEmoji.extractCustomId(emoji).filter(id -> !isId(id)).isPresent()) {
-                return null;
-            }
-            result.add(new RoleEmoji(roleId, emoji));
-            end = mentions.end();
-        }
-        return result.size() == orderedEmojis.length && roles.substring(end).isBlank() ? List.copyOf(result) : null;
     }
 
 }

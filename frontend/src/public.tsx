@@ -1,17 +1,18 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { DashboardShell, Field, Panel } from "./dashboard";
 import { GeneralSettingsPanel } from "./general";
 import { GuildPanel } from "./guilds";
-import { MessagesPanel } from "./messages";
-import { ReactionRolesPanel } from "./reactionRoles";
-import { TicketsSettingsPanel } from "./tickets";
 import { TwitchPanel } from "./twitch";
 import { TwitchCheckInPanel } from "./twitchCheckIn";
 import { TwitchShoutoutsPanel } from "./twitchShoutouts";
-import { TwitchNotificationsPanel } from "./twitchNotifications";
-import { YouTubeNotificationsPanel } from "./youtubeNotifications";
 import "./dashboard.css";
+
+const MessagesPanel = lazy(async () => ({ default: (await import("./messages")).MessagesPanel }));
+const ReactionRolesPanel = lazy(async () => ({ default: (await import("./reactionRoles")).ReactionRolesPanel }));
+const TicketsSettingsPanel = lazy(async () => ({ default: (await import("./tickets")).TicketsSettingsPanel }));
+const TwitchNotificationsPanel = lazy(async () => ({ default: (await import("./twitchNotifications")).TwitchNotificationsPanel }));
+const YouTubeNotificationsPanel = lazy(async () => ({ default: (await import("./youtubeNotifications")).YouTubeNotificationsPanel }));
 
 type Session = { authenticated: boolean; discordAvailable: boolean; recent: boolean; csrfToken: string };
 type Account = { id: string; discordId: string; discordUsername: string; hasRecoveryCode: boolean };
@@ -201,17 +202,25 @@ function PublicDashboard() {
       <GeneralSettingsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
         onBusyChange={setSectionBusy} />
     ) : active === "messages" ? (
-      <MessagesPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
-        onBusyChange={setSectionBusy} />
+      <Suspense fallback={<p role="status">Loading message settings…</p>}>
+        <MessagesPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
+          onBusyChange={setSectionBusy} />
+      </Suspense>
     ) : active === "reaction-roles" ? (
-      <ReactionRolesPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
-        onBusyChange={setSectionBusy} />
+      <Suspense fallback={<p role="status">Loading reaction-role mappings…</p>}>
+        <ReactionRolesPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
+          onBusyChange={setSectionBusy} />
+      </Suspense>
     ) : active === "tickets" ? (
-      <TicketsSettingsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
-        onBusyChange={setSectionBusy} />
+      <Suspense fallback={<p role="status">Loading ticket settings…</p>}>
+        <TicketsSettingsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
+          onBusyChange={setSectionBusy} />
+      </Suspense>
     ) : active === "twitch" ? <>
-      <TwitchNotificationsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
-        onBusyChange={setTwitchNotificationsBusy} />
+      <Suspense fallback={<p role="status">Loading followed Twitch channels…</p>}>
+        <TwitchNotificationsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
+          onBusyChange={setTwitchNotificationsBusy} />
+      </Suspense>
       <TwitchPanel csrf={session.csrfToken} initialOutcome={twitchOutcome}
         onClearOutcome={clearTwitchOutcome} onBusyChange={setTwitchPanelBusy}
         onStateChange={() => setTwitchRevision(v => v + 1)} />
@@ -219,10 +228,12 @@ function PublicDashboard() {
         onBusyChange={setTwitchCheckInBusy} externalRevision={twitchRevision} />
       <TwitchShoutoutsPanel csrf={session.csrfToken} revision={twitchRevision}
         onBusyChange={setTwitchShoutoutsBusy} />
-    </> : active === "youtube" ? <>
-      <YouTubeNotificationsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
-        onBusyChange={setSectionBusy} />
-    </> : <>
+    </> : active === "youtube" ? (
+      <Suspense fallback={<p role="status">Loading followed YouTube channels…</p>}>
+        <YouTubeNotificationsPanel csrf={session.csrfToken} onManageGuild={() => setActive("guild")}
+          onBusyChange={setSectionBusy} />
+      </Suspense>
+    ) : <>
       <Panel title="Discord login">
         <p className="muted">{account.discordUsername} ({account.discordId})</p>
         {session.discordAvailable && (session.recent

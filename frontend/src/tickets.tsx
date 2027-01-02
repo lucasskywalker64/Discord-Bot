@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { Panel } from "./dashboard";
+import { DiscordComposer } from "./discordComposer";
+import type { GuildEmoji } from "./emojiCatalog";
 
 type ResourceItem = { id: string; name: string };
 type TicketConfig = {
@@ -25,6 +27,7 @@ type TicketSettings = {
   categories: ResourceItem[];
   textChannels: ResourceItem[];
   roles: ResourceItem[];
+  emojis?: GuildEmoji[];
 };
 type GuildSummary = {
   owned: { id: string; name: string }[];
@@ -121,6 +124,10 @@ export function TicketsSettingsPanel({ csrf, onManageGuild, onBusyChange }: {
   const [postingPanel, setPostingPanel] = useState(false);
   const [panelError, setPanelError] = useState("");
   const [panelStatus, setPanelStatus] = useState("");
+  const mentionRoles = useMemo(
+    () => Object.fromEntries(settings?.roles.map(role => [role.id, role.name]) ?? []),
+    [settings?.roles],
+  );
 
   function applyLoaded(loaded: TicketSettings) {
     setSettings(loaded);
@@ -221,6 +228,14 @@ export function TicketsSettingsPanel({ csrf, onManageGuild, onBusyChange }: {
     }
     if (!Number.isInteger(parsedHours) || parsedHours < 1 || parsedHours > 720) {
       setSaveError("First-reply deadline must be between 1 and 720 hours.");
+      return;
+    }
+    if (panelDescription.trim().length > 1500) {
+      setSaveError("Panel description must be at most 1500 characters.");
+      return;
+    }
+    if (introMessage.trim().length > 1500) {
+      setSaveError("Introduction message must be at most 1500 characters.");
       return;
     }
 
@@ -440,21 +455,28 @@ export function TicketsSettingsPanel({ csrf, onManageGuild, onBusyChange }: {
           </label>
         </div>
 
-        <label className="field" htmlFor="ticketPanelDescription">
-          <span>Panel description (optional)</span>
-          <textarea id="ticketPanelDescription" name="panelDescription" rows={2} maxLength={1500}
-            placeholder="Click the button to open a new ticket."
-            value={panelDescription} disabled={busy}
-            onChange={event => { setPanelDescription(event.currentTarget.value); setSaved(""); setSaveError(""); }} />
-        </label>
+        <DiscordComposer
+          label="Panel description (optional)"
+          maxLength={1500}
+          placeholder="Click the button to open a new ticket."
+          value={panelDescription}
+          disabled={busy}
+          emojis={settings.emojis ?? []}
+          roles={mentionRoles}
+          onChange={value => { setPanelDescription(value); setSaved(""); setSaveError(""); }}
+        />
 
-        <label className="field" htmlFor="ticketIntroMessage">
-          <span>Introduction message (optional)</span>
-          <textarea id="ticketIntroMessage" name="introMessage" rows={3} maxLength={1500}
-            placeholder="Leave blank to use the default support introduction. The first-reply deadline note is always appended."
-            value={introMessage} disabled={busy}
-            onChange={event => { setIntroMessage(event.currentTarget.value); setSaved(""); setSaveError(""); }} />
-        </label>
+        <DiscordComposer
+          label="Introduction message (optional)"
+          maxLength={1500}
+          placeholder="Leave blank to use the default support introduction. The first-reply deadline note is always appended."
+          value={introMessage}
+          disabled={busy}
+          emojis={settings.emojis ?? []}
+          roles={mentionRoles}
+          onChange={value => { setIntroMessage(value); setSaved(""); setSaveError(""); }}
+        />
+        <small className="muted">Type <code>:emoji:</code> or <code>@role</code> for suggestions.</small>
 
         {saveError && <p role="alert" className="form-error">{saveError}</p>}
         <div className="form-actions">

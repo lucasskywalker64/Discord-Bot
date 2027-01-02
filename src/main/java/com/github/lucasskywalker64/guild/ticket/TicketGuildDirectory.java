@@ -45,6 +45,13 @@ public interface TicketGuildDirectory {
         }
     }
 
+    record GuildEmoji(String id, String name, boolean animated) {
+        public GuildEmoji {
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(name, "name");
+        }
+    }
+
     interface GuildView {
         String ownerId();
 
@@ -61,6 +68,10 @@ public interface TicketGuildDirectory {
         List<TextChannel> textChannels();
 
         List<AssignableRole> roles();
+
+        default List<GuildEmoji> emojis() {
+            return List.of();
+        }
     }
 
     sealed interface LookupResult {

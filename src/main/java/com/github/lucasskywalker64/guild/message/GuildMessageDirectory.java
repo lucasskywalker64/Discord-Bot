@@ -17,6 +17,10 @@ public interface GuildMessageDirectory extends ReactionRoleGuildDirectory {
         CONFIRMED, CHANGED, UNAVAILABLE
     }
 
+    default MessageRead readMessage(String guildId, @Nullable String applicationId, String channelId, String messageId) {
+        return Result.Failure.UNAVAILABLE;
+    }
+
     Result createMessage(String guildId, @Nullable String applicationId, String channelId, Draft draft);
 
     Result editMessage(String guildId, @Nullable String applicationId, String channelId, String messageId, Draft draft);
@@ -26,12 +30,29 @@ public interface GuildMessageDirectory extends ReactionRoleGuildDirectory {
     Result.Failure checkArchivedMessage(
             String guildId, @Nullable String applicationId, String channelId, String messageId, String actorId);
 
-    record Draft(boolean embed, @Nullable String message, @Nullable String title, @Nullable String image) {}
+    enum PartToRemove {
+        NONE, TEXT, EMBEDS
+    }
+
+    record Draft(boolean embed, @Nullable String text, @Nullable String description, @Nullable String title,
+                 @Nullable String image, boolean notifyRoles, PartToRemove removePart) {
+
+        public boolean hasEmbedChanges() {
+            return embed && (description != null || title != null || image != null);
+        }
+    }
+
+    sealed interface MessageRead permits MessagePreview, Result.Failure {}
+
+    record MessagePreview(boolean editable, boolean absent, String content,
+                          @Nullable EmbedPreview embed) implements MessageRead {}
+
+    record EmbedPreview(@Nullable String description, @Nullable String title, @Nullable String thumbnailUrl) {}
 
     sealed interface Result {
         record Success(String messageId) implements Result {}
 
-        enum Failure implements Result {
+        enum Failure implements Result, MessageRead {
             MESSAGE_ABSENT, ARCHIVED_MESSAGE_EXISTS, CHANNEL_ABSENT, ACTOR_DENIED, NOT_BOT_MESSAGE,
             PERMISSION_DENIED, INVALID_CONTENT, UNAVAILABLE
         }

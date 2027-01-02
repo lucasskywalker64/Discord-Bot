@@ -382,6 +382,7 @@ public final class ProviderTestServer implements AutoCloseable {
 
             var message = JSON.createObjectNode();
             if (create) {
+                message.put("content", "");
                 message.putArray("embeds");
             } else {
                 String original = channelMessages.get(key);

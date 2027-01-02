@@ -5,8 +5,10 @@ import com.github.lucasskywalker64.guild.GuildActor;
 import com.github.lucasskywalker64.guild.GuildOperationOutcome;
 import com.github.lucasskywalker64.guild.message.GuildMessageDirectory;
 import com.github.lucasskywalker64.guild.message.GuildMessageDirectory.Draft;
+import com.github.lucasskywalker64.guild.message.GuildMessageDirectory.PartToRemove;
 import com.github.lucasskywalker64.guild.message.GuildMessageHandler;
 import com.github.lucasskywalker64.guild.message.GuildMessageHandler.Access;
+import com.github.lucasskywalker64.guild.reaction.ReactionRoleHandler.RoleEmoji;
 import org.jspecify.annotations.Nullable;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -24,6 +26,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
+import java.util.List;
 import java.util.UUID;
 
 @RestController
@@ -43,15 +46,23 @@ class GuildMessagesController {
         return respond(handler.list(access(principal, guildId, null), directory));
     }
 
+    @GetMapping("/{channelId}/{messageId}")
+    ResponseEntity<?> preview(@AuthenticationPrincipal Principal principal, @PathVariable String guildId,
+                              @PathVariable String channelId, @PathVariable String messageId,
+                              @RequestParam UUID enrollment) {
+        return respond(handler.preview(access(principal, guildId, enrollment), directory, channelId, messageId));
+    }
+
     @PostMapping
     ResponseEntity<?> create(@AuthenticationPrincipal Principal principal, @PathVariable String guildId,
                              @RequestBody CreateRequest request) {
         if (request.enrollment() == null || request.channelId() == null || request.embed() == null) {
             return invalidRequest();
         }
-        var draft = new Draft(request.embed(), request.message(), request.title(), request.image());
+        var draft = draft(request.embed(), request.message(), request.text(), request.title(), request.image(),
+                Boolean.TRUE.equals(request.notifyRoles()), PartToRemove.NONE);
         return respond(handler.create(access(principal, guildId, request.enrollment()), directory,
-                request.channelId(), draft, request.roles(), request.emojis()));
+                request.channelId(), draft, request.pairs() == null ? List.of() : request.pairs()));
     }
 
     @PatchMapping("/{channelId}/{messageId}")
@@ -60,7 +71,9 @@ class GuildMessagesController {
         if (request.enrollment() == null || request.embed() == null) {
             return invalidRequest();
         }
-        var draft = new Draft(request.embed(), request.message(), request.title(), request.image());
+        var removePart = request.removePart() == null ? PartToRemove.NONE : request.removePart();
+        var draft = draft(request.embed(), request.message(), request.text(), request.title(), request.image(),
+                Boolean.TRUE.equals(request.notifyRoles()), removePart);
         return respond(handler.edit(access(principal, guildId, request.enrollment()), directory, channelId, messageId, draft));
     }
 
@@ -73,6 +86,11 @@ class GuildMessagesController {
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class})
     ResponseEntity<ErrorBody> invalidRequest() {
         return error(HttpStatus.BAD_REQUEST, "invalid_request", "Select the enrolled guild, channel, and message details.");
+    }
+
+    private static Draft draft(boolean embed, @Nullable String message, @Nullable String text,
+                               @Nullable String title, @Nullable String image, boolean notifyRoles, PartToRemove removePart) {
+        return new Draft(embed, embed ? text : message, embed ? message : null, title, image, notifyRoles, removePart);
     }
 
     private static Access access(Principal principal, String guildId, @Nullable UUID enrollment) {
@@ -97,11 +115,12 @@ class GuildMessagesController {
     }
 
     record CreateRequest(@Nullable UUID enrollment, @Nullable String channelId, @Nullable Boolean embed,
-                         @Nullable String message, @Nullable String title, @Nullable String image,
-                         @Nullable String roles, @Nullable String emojis) {}
+                         @Nullable String message, @Nullable String text, @Nullable String title,
+                         @Nullable String image, @Nullable Boolean notifyRoles, @Nullable List<@Nullable RoleEmoji> pairs) {}
 
     record EditRequest(@Nullable UUID enrollment, @Nullable Boolean embed, @Nullable String message,
-                       @Nullable String title, @Nullable String image) {}
+                       @Nullable String text, @Nullable String title, @Nullable String image, @Nullable Boolean notifyRoles,
+                       @Nullable PartToRemove removePart) {}
 
     record ErrorBody(String code, String message) {}
 }

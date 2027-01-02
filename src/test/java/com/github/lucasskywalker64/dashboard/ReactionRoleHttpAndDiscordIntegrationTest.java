@@ -241,17 +241,32 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             owner.signInAs(OWNER_A);
             String enrollment = enrollGuild(owner, GUILD_A);
 
+            var settings = owner.getJson(messageSettings(GUILD_A));
+            assertEquals(200, settings.statusCode(), settings::body);
+            var view = JSON.readTree(settings.body());
+            assertEquals(List.of("Gamer", "Artist", "Streamer"),
+                    view.path("roles").valueStream().map(role -> role.path("name").asString()).toList());
+            assertEquals(List.of("party", "wave"),
+                    view.path("emojis").valueStream().map(emoji -> emoji.path("name").asString()).sorted().toList());
+
             var created = owner.postJson("/dashboard/api/guilds/" + GUILD_A + "/settings/messages", """
                     {"enrollment":"%s","channelId":"%s","embed":false,"message":"First line\\\\nSecond line"}
                     """.formatted(enrollment, TEXT_A));
             assertEquals(200, created.statusCode(), created::body);
             var posted = providers.discordMutations().getLast();
             assertEquals("/discord/channels/" + TEXT_A + "/messages", posted.path());
-            assertEquals("First line\nSecond line", JSON.readTree(posted.body()).path("content").asString());
+            var postedBody = JSON.readTree(posted.body());
+            assertEquals("First line\nSecond line", postedBody.path("content").asString());
+            assertEquals("[]", postedBody.path("allowed_mentions").path("parse").toString());
 
             String id = JSON.readTree(created.body()).path("messageId").asString();
             String key = TEXT_A + ":" + id;
             String target = messageSettings(GUILD_A) + "/" + TEXT_A + "/" + id;
+            var preview = owner.getJson(target + "?enrollment=" + enrollment);
+            assertEquals(200, preview.statusCode(), preview::body);
+            var viewBody = JSON.readTree(preview.body());
+            assertTrue(viewBody.path("editable").asBoolean());
+            assertEquals("First line\nSecond line", viewBody.path("content").asString());
             String edit = JSON.writeValueAsString(Map.of("enrollment", enrollment, "embed", true, "title", "First embed"));
             var addedEmbed = owner.patchJson(target, edit);
             assertEquals(200, addedEmbed.statusCode(), addedEmbed::body);
@@ -317,23 +332,31 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
 
             String post = JSON.writeValueAsString(Map.of("channelId", NEWS_A, "enrollment", enrollmentA,
                     "embed", true, "title", "Start title", "image", "https://example.test/thumbnail.png",
-                    "message", "Start\\nbody", "roles", "<@&8011> <@&8010>", "emojis", "👍;❤️"));
+                    "text", "Hello\\n<@&8011>", "message", "Start\\nbody", "pairs", List.of(
+                            Map.of("roleId", ROLE_A2, "emoji", "👍"), Map.of("roleId", ROLE_A1, "emoji", "❤️"))));
             providers.clearDiscordMutations();
             assertEquals(403, ownerB.postJson(base, post).statusCode());
             assertEquals(403, ownerA.delete(otherTarget + "?enrollment=" + enrollmentB).statusCode());
+            assertEquals(403, ownerA.getJson(otherTarget + "?enrollment=" + enrollmentB).statusCode());
             assertEquals(400, ownerA.postJson(base, post.replace(NEWS_A, TEXT_B)).statusCode());
             assertEquals(400, ownerA.postJson(base, post.replace(NEWS_A, ARCHIVED_THREAD_A)).statusCode());
-            assertEquals(400, ownerA.postJson(base, post.replace("👍;❤️", "👍;")).statusCode());
-            assertEquals(400, ownerA.postJson(base, post.replace("👍;❤️", "👍")).statusCode());
-            assertEquals(400, ownerA.postJson(base, post.replace("👍;❤️", "❤;❤️")).statusCode());
-            assertEquals(400, ownerA.postJson(base, post.replace("👍;❤️", "👍;<:foreign:666666666666666666>")).statusCode());
+            assertEquals(400, ownerA.postJson(base, post.replace("👍", "")).statusCode());
+            assertEquals(400, ownerA.postJson(base, post.replace("👍", "❤")).statusCode());
+            assertEquals(400, ownerA.postJson(base, post.replace("❤️", "<:foreign:666666666666666666>")).statusCode());
             assertEquals(400, ownerA.postJson(base, post.replace("8011", "8099")).statusCode());
             assertEquals(400, ownerA.postJson(base, post.replace("8011", "8010")).statusCode());
-            assertEquals(400, ownerA.postJson(base, post.replace("<@&8011>", "<@101>")).statusCode());
-            assertEquals(400, ownerA.postJson(base, post.replace("emojis", "omitted")).statusCode());
+            assertEquals(400, ownerA.postJson(base, post.replace("roleId", "omitted")).statusCode());
+            assertEquals(400, ownerA.postJson(base, post.replace("emoji", "omitted")).statusCode());
             assertEquals(400, ownerA.postJson(base, post.replace("https://example.test/thumbnail.png",
                     "file:///thumbnail.png")).statusCode());
-            var tooManyPairs = ownerA.postJson(base, post.replace("👍;❤️", "👍;".repeat(20) + "❤️"));
+            assertEquals(400, ownerA.postJson(base, post.replace("Hello", "a".repeat(2001))).statusCode());
+            assertEquals(400, ownerA.postJson(base, post.replace("body", "a".repeat(4097))).statusCode());
+            var oversized = (tools.jackson.databind.node.ObjectNode) JSON.readTree(post);
+            var extraPairs = oversized.putArray("pairs");
+            for (int i = 0; i < 21; i++) {
+                extraPairs.addObject().put("roleId", ROLE_A1).put("emoji", "👍");
+            }
+            var tooManyPairs = ownerA.postJson(base, oversized.toString());
             assertEquals(400, tooManyPairs.statusCode());
             assertEquals("invalid_pairs", JSON.readTree(tooManyPairs.body()).path("code").asString());
             assertTrue(providers.discordMutations().isEmpty());
@@ -343,6 +366,8 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             String messageId = JSON.readTree(created.body()).path("messageId").asString();
             String key = NEWS_A + ":" + messageId;
             var payload = JSON.readTree(providers.channelMessages.get(key));
+            assertEquals("Hello\n<@&8011>", payload.path("content").asString());
+            assertEquals("[]", payload.path("allowed_mentions").path("parse").toString());
             assertEquals("Start\nbody", payload.path("embeds").get(0).path("description").asString());
             assertEquals("https://example.test/thumbnail.png",
                     payload.path("embeds").get(0).path("thumbnail").path("url").asString());
@@ -381,18 +406,60 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             assertEquals("https://example.test/thumbnail.png", editedThumbnail.path("url").asString());
             assertFalse(editedThumbnail.has("proxy_url"));
             var plainEdit = ownerA.patchJson(target, JSON.writeValueAsString(
-                    Map.of("enrollment", enrollmentA, "embed", false, "message", "Edited\\ntext")));
+                    Map.of("enrollment", enrollmentA, "embed", false, "notifyRoles", true,
+                            "message", "Edited\\ntext <@&8011> @everyone")));
             assertEquals(200, plainEdit.statusCode(), plainEdit::body);
             var plainUpdated = JSON.readTree(providers.channelMessages.get(key));
-            assertEquals("Edited\ntext", plainUpdated.path("content").asString());
+            assertEquals("Edited\ntext <@&8011> @everyone", plainUpdated.path("content").asString());
+            assertEquals("[\"roles\"]", plainUpdated.path("allowed_mentions").path("parse").toString());
             assertEquals(updated.path("embeds"), plainUpdated.path("embeds"));
             assertEquals(updated.path("attachments"), plainUpdated.path("attachments"));
+            var combinedEdit = ownerA.patchJson(target, JSON.writeValueAsString(
+                    Map.of("enrollment", enrollmentA, "embed", true, "text", "New text", "title", "Combined edit")));
+            assertEquals(200, combinedEdit.statusCode(), combinedEdit::body);
+            var combined = JSON.readTree(providers.channelMessages.get(key));
+            assertEquals("New text", combined.path("content").asString());
+            assertEquals("Combined edit", combined.path("embeds").get(0).path("title").asString());
+            assertEquals("Start\nbody", combined.path("embeds").get(0).path("description").asString());
+            assertEquals(updated.path("embeds").get(1), combined.path("embeds").get(1));
+            var textOnlyInCombined = ownerA.patchJson(target, JSON.writeValueAsString(
+                    Map.of("enrollment", enrollmentA, "embed", true, "text", "Latest text")));
+            assertEquals(200, textOnlyInCombined.statusCode(), textOnlyInCombined::body);
+            assertFalse(JSON.readTree(providers.discordMutations().getLast().body()).has("embeds"));
+            String beforeRemoval = providers.channelMessages.get(key);
+            String removeText = JSON.writeValueAsString(Map.of("enrollment", enrollmentA,
+                    "embed", true, "removePart", "TEXT"));
+            String removeEmbeds = JSON.writeValueAsString(Map.of("enrollment", enrollmentA,
+                    "embed", false, "removePart", "EMBEDS"));
+            assertEquals(200, ownerA.patchJson(target, removeText).statusCode());
+            var embedOnly = JSON.readTree(providers.channelMessages.get(key));
+            assertEquals("", embedOnly.path("content").asString());
+            assertEquals(combined.path("embeds"), embedOnly.path("embeds"));
+            assertFalse(JSON.readTree(providers.discordMutations().getLast().body()).has("embeds"));
+            providers.clearDiscordMutations();
+            assertEquals(400, ownerA.patchJson(target, removeEmbeds).statusCode());
+            assertTrue(providers.discordMutations().isEmpty());
+
+            providers.channelMessages.put(key, beforeRemoval);
+            assertEquals(200, ownerA.patchJson(target, removeEmbeds).statusCode());
+            var textOnly = JSON.readTree(providers.channelMessages.get(key));
+            assertEquals("Latest text", textOnly.path("content").asString());
+            assertEquals("[]", textOnly.path("embeds").toString());
+            assertEquals(updated.path("attachments"), textOnly.path("attachments"));
+            assertFalse(JSON.readTree(providers.discordMutations().getLast().body()).has("content"));
+            providers.clearDiscordMutations();
+            assertEquals(400, ownerA.patchJson(target, removeText).statusCode());
+            assertTrue(providers.discordMutations().isEmpty());
+            assertEquals(2, mappings.findByMessage(GUILD_A, NEWS_A, messageId).size());
 
             providers.channelMessages.put(TEXT_A + ":" + MSG_A1, """
-                    {"id":"700001","channel_id":"9001","author":{"id":"101"},"content":"Member post"}
+                    {"id":"700001","channel_id":"9001","author":{"id":"101"},"content":"Member post","embeds":[]}
                     """);
             String memberTarget = base + "/" + TEXT_A + "/" + MSG_A1;
             assertEquals(403, ownerA.patchJson(memberTarget, edit).statusCode());
+            var member = ownerA.getJson(memberTarget + "?enrollment=" + enrollmentA);
+            assertEquals(200, member.statusCode(), member::body);
+            assertFalse(JSON.readTree(member.body()).path("editable").asBoolean());
             assertEquals(400, ownerA.patchJson(base + "/" + TEXT_A + "/700404", edit).statusCode());
             assertEquals(200, ownerA.delete(memberTarget + "?enrollment=" + enrollmentA).statusCode());
 
@@ -428,7 +495,7 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             String enrollment = enrollGuild(owner, GUILD_A);
             String base = messageSettings(GUILD_A);
             String draft = JSON.writeValueAsString(Map.of("channelId", THREAD_A, "enrollment", enrollment,
-                    "embed", false, "message", "Pick a role", "roles", "<@&8010>", "emojis", "👍"));
+                    "embed", false, "message", "Pick a role", "pairs", List.of(Map.of("roleId", ROLE_A1, "emoji", "👍"))));
             var created = owner.postJson(base, draft);
             assertEquals(200, created.statusCode(), created::body);
             String messageId = JSON.readTree(created.body()).path("messageId").asString();
@@ -461,6 +528,9 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             providers.channelDetails.put(THREAD_A, threadDetails.replace(GUILD_A, GUILD_B));
             assertEquals(400, owner.delete(removal).statusCode());
             providers.channelDetails.put(THREAD_A, threadDetails);
+            var preview = owner.getJson(removal);
+            assertEquals(200, preview.statusCode(), preview::body);
+            assertTrue(JSON.readTree(preview.body()).path("absent").asBoolean());
             assertEquals(400, owner.postJson(base, draft).statusCode());
             assertEquals(400, owner.patchJson(target, JSON.writeValueAsString(
                     Map.of("enrollment", enrollment, "embed", false, "message", "Changed"))).statusCode());
@@ -509,7 +579,8 @@ class ReactionRoleHttpAndDiscordIntegrationTest {
             assertEquals(200, unrelated.statusCode(), unrelated::body);
 
             String draft = JSON.writeValueAsString(Map.of("channelId", THREAD_A, "enrollment", enrollment,
-                    "embed", false, "message", "Pick a role", "roles", "<@&8010> <@&8011>", "emojis", "👍;🎉"));
+                    "embed", false, "message", "Pick a role", "pairs", List.of(
+                            Map.of("roleId", ROLE_A1, "emoji", "👍"), Map.of("roleId", ROLE_A2, "emoji", "🎉"))));
             for (boolean cleanupFails : List.of(false, true)) {
                 providers.onReactionPut = () -> {
                     var first = providers.discordMutations().getLast();

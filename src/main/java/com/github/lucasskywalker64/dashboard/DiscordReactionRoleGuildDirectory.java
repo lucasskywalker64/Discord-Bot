@@ -175,6 +175,34 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
     }
 
     @Override
+    public MessageRead readMessage(String guildId, @Nullable String applicationId, String channelId, String messageId) {
+        try {
+            var bot = verifiedBot(applicationId);
+            if (bot == null || bot.botUserId() == null) {
+                return Result.Failure.UNAVAILABLE;
+            }
+            var message = discord.api().get().uri("/channels/{channelId}/messages/{messageId}", channelId, messageId)
+                    .header("Authorization", bot.token()).retrieve().body(JsonNode.class);
+            if (message == null || !matchesMessage(message, channelId, messageId)) {
+                return Result.Failure.UNAVAILABLE;
+            }
+            String authorId = message.path("author").path("id").stringValue(null);
+            String content = message.path("content").stringValue(null);
+            if (authorId == null || authorId.isBlank() || content == null || !message.path("embeds").isArray()) {
+                return Result.Failure.UNAVAILABLE;
+            }
+            var embed = message.path("embeds").path(0);
+            var preview = "rich".equals(embed.path("type").stringValue(null)) ? new EmbedPreview(embed.path("description").stringValue(null),
+                    embed.path("title").stringValue(null), embed.path("thumbnail").path("url").stringValue(null)) : null;
+            return new MessagePreview(bot.botUserId().equals(authorId), false, content, preview);
+        } catch (HttpClientErrorException failure) {
+            return classifyMessageFailure(failure);
+        } catch (RestClientException _) {
+            return Result.Failure.UNAVAILABLE;
+        }
+    }
+
+    @Override
     public Result createMessage(String guildId, @Nullable String applicationId, String channelId, Draft draft) {
         try {
             String token = verifiedToken(applicationId);
@@ -220,8 +248,24 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
                 return Result.Failure.NOT_BOT_MESSAGE;
             }
             var body = payload(draft);
-            if (draft.embed()) {
-                JsonNode originalEmbeds = old.path("embeds");
+            JsonNode originalEmbeds = old.path("embeds");
+            switch (draft.removePart()) {
+                case TEXT -> {
+                    if (!draft.hasEmbedChanges() && (!originalEmbeds.isArray() || originalEmbeds.isEmpty())) {
+                        return Result.Failure.INVALID_CONTENT;
+                    }
+                    body.put("content", "");
+                }
+                case EMBEDS -> {
+                    String originalText = old.path("content").stringValue(null);
+                    if (draft.text() == null && (originalText == null || originalText.isBlank())) {
+                        return Result.Failure.INVALID_CONTENT;
+                    }
+                    body.putArray("embeds");
+                }
+                case NONE -> { }
+            }
+            if (draft.hasEmbedChanges()) {
                 if (!originalEmbeds.isArray()) {
                     return Result.Failure.UNAVAILABLE;
                 }
@@ -309,8 +353,12 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
 
     private static ObjectNode payload(Draft draft) {
         var body = JsonNodeFactory.instance.objectNode();
-        if (!draft.embed()) {
-            body.put("content", draft.message());
+        var mentions = body.putObject("allowed_mentions").putArray("parse");
+        if (draft.text() != null) {
+            body.put("content", draft.text());
+            if (draft.notifyRoles()) {
+                mentions.add("roles");
+            }
         }
         return body;
     }
@@ -327,8 +375,8 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
     }
 
     private static void applyDraft(ObjectNode embed, Draft draft) {
-        if (draft.message() != null) {
-            embed.put("description", draft.message());
+        if (draft.description() != null) {
+            embed.put("description", draft.description());
         }
         if (draft.title() != null) {
             embed.put("title", draft.title());
@@ -655,6 +703,11 @@ class DiscordReactionRoleGuildDirectory implements GuildMessageDirectory {
         @Override
         public Optional<String> findRoleName(String roleId) {
             return Optional.ofNullable(allRoleNames.get(roleId));
+        }
+
+        @Override
+        public Map<String, String> roleNames() {
+            return allRoleNames;
         }
 
         @Override

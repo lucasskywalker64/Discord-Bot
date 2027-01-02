@@ -162,7 +162,8 @@ class GuildTicketSettingsController {
                 view.logChannelMissing(),
                 view.categories().stream().map(x -> new ResourceItem(x.id(), x.name())).toList(),
                 view.textChannels().stream().map(x -> new ResourceItem(x.id(), x.name())).toList(),
-                view.roles().stream().map(x -> new ResourceItem(x.id(), x.name())).toList());
+                view.roles().stream().map(x -> new ResourceItem(x.id(), x.name())).toList(),
+                view.emojis().stream().map(e -> new EmojiItem(e.id(), e.name(), e.animated())).toList());
     }
 
     record ConfigRequest(
@@ -195,7 +196,8 @@ class GuildTicketSettingsController {
             boolean logChannelMissing,
             List<ResourceItem> categories,
             List<ResourceItem> textChannels,
-            List<ResourceItem> roles
+            List<ResourceItem> roles,
+            List<EmojiItem> emojis
     ) {}
 
     record ConfigResponse(
@@ -211,6 +213,8 @@ class GuildTicketSettingsController {
     ) {}
 
     record ResourceItem(String id, String name) {}
+
+    record EmojiItem(String id, String name, boolean animated) {}
 
     record PanelResponse(String guildId, String channelId, String messageId) {}
 

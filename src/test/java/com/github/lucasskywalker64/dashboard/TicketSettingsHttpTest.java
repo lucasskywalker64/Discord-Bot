@@ -126,6 +126,12 @@ class TicketSettingsHttpTest {
                   {"id":"5001","name":"Support Team","position":3,"managed":false}
                 ]
                 """);
+        providers.guildEmojis.put(GUILD_A, """
+                [
+                  {"id":"777001","name":"ticket_wave","animated":false,"available":true},
+                  {"id":"777002","name":"unavailable_emote","animated":false,"available":false}
+                ]
+                """);
         providers.guildChannels.put(GUILD_B, """
                 [{"id":"4999","guild_id":"333","type":4,"name":"Foreign Cat","position":0}]
                 """);
@@ -176,6 +182,9 @@ class TicketSettingsHttpTest {
             assertEquals(2, initBody.path("textChannels").size());
             assertEquals(1, initBody.path("roles").size());
             assertEquals(ROLE_1, initBody.path("roles").get(0).path("id").asString());
+            assertEquals(1, initBody.path("emojis").size());
+            assertEquals("777001", initBody.path("emojis").get(0).path("id").asString());
+            assertEquals("ticket_wave", initBody.path("emojis").get(0).path("name").asString());
 
             // Advance past 10-minute recent-auth window; ticket settings do not require 428.
             clock.advance(Duration.ofMinutes(15));
