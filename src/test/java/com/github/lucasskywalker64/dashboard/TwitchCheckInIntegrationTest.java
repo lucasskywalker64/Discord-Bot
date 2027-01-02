@@ -758,7 +758,8 @@ class TwitchCheckInIntegrationTest {
             assertEquals(1, deletedView.path("configuredRewards").size());
             assertTrue(deletedView.path("configuredRewards").get(0).path("missingOnTwitch").asBoolean());
             assertEquals(200, ownerA.putJson(app.publicUri(basePath + "/rew-1"), Map.of(
-                    "enrollment", enrollmentA, "streamerBindingId", bindingId, "version", 1, "requiredCount", 6, "durationDays", 10)).statusCode());
+                    "enrollment", enrollmentA, "streamerBindingId", bindingId,
+                    "version", rewardVersion(deletedView, "rew-1"), "requiredCount", 6, "durationDays", 10)).statusCode());
 
             // 2. Non-Affiliate 403 surfaces cleanly on GET, POST, and Discord /twitch checkin add.
             providers.twitchCustomRewardsStatusByBroadcasterId.put("5002", 403);

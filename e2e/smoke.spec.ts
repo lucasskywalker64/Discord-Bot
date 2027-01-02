@@ -556,6 +556,7 @@ test("configures FIRST and switches reward tracking modes", async ({ page }) => 
   expect((await first).postDataJSON()).toEqual({
     enrollment: "test-enrollment", streamerBindingId: "streamer-binding", version: 2, mode: "FIRST",
   });
-  await expect(row).toContainText("FIRST / Leaderboard");
+  await expect(row.locator(".guild-row small")).toContainText("FIRST / Leaderboard");
+  await expect(row.getByLabel("Tracking mode")).toHaveCount(0);
   health.assertClean();
 });

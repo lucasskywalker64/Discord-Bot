@@ -16,8 +16,10 @@ SELECT setval('twitch_reward_config_version', COALESCE(MAX(version), 0) + 1, fal
 FROM twitch_checkin_reward;
 
 ALTER TABLE twitch_checkin_reward
+    ALTER COLUMN mode_changed_at SET DEFAULT CURRENT_TIMESTAMP,
     ALTER COLUMN mode_changed_at SET NOT NULL,
     ALTER COLUMN version SET DEFAULT nextval('twitch_reward_config_version');
+ALTER SEQUENCE twitch_reward_config_version OWNED BY twitch_checkin_reward.version;
 
 CREATE INDEX twitch_redemption_count_ranking
     ON twitch_redemption_count (broadcaster_user_id, reward_id, redemption_count DESC);
