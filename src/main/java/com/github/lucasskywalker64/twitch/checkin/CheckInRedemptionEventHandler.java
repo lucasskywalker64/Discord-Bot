@@ -5,6 +5,7 @@ import com.github.lucasskywalker64.twitch.TwitchCapability;
 import com.github.lucasskywalker64.twitch.TwitchGrants;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRedemptionHook.CheckInRedemptionContext;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRedemptionHook.PostAction;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
 import com.github.lucasskywalker64.twitch.checkin.TwitchRedemptionRepository.RedemptionEvent;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubNotification;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubNotificationHandler;
@@ -111,17 +112,17 @@ public class CheckInRedemptionEventHandler implements EventSubNotificationHandle
             return;
         }
 
-        var configuredOpt = rewards.findByBroadcasterAndReward(broadcasterUserId, rewardId);
+        var configuredOpt = rewards.lockReward(broadcasterUserId, rewardId);
         if (configuredOpt.isEmpty()) {
             return;
         }
         var configured = configuredOpt.get();
+        if (redeemedAt.isBefore(configured.createdAt())) {
+            return;
+        }
 
         Instant now = clock.instant();
         String rewardTitle = eventRewardTitle != null ? eventRewardTitle : configured.rewardTitle();
-        if (eventRewardTitle != null && !eventRewardTitle.equals(configured.rewardTitle())) {
-            rewards.updateTitleIfChanged(broadcasterUserId, rewardId, eventRewardTitle, now);
-        }
 
         String normalizedUserLogin = userLogin == null ? null : userLogin.toLowerCase(Locale.ROOT);
 
@@ -138,27 +139,36 @@ public class CheckInRedemptionEventHandler implements EventSubNotificationHandle
             return;
         }
 
+        if (eventRewardTitle != null && !eventRewardTitle.equals(configured.rewardTitle())) {
+            rewards.updateTitleIfChanged(broadcasterUserId, rewardId, eventRewardTitle, now);
+        }
+
         int newCount = counted.getAsInt();
         UUID chatAssignmentId = rewards.findChatAssignmentId(activeBinding.accountId(), activeBinding.bindingId())
                 .orElse(null);
 
-        var context = new CheckInRedemptionContext(
-                redemptionId,
-                activeBinding.accountId(),
-                activeBinding.bindingId(),
-                chatAssignmentId,
-                broadcasterUserId,
-                rewardId,
-                rewardTitle,
-                configured.requiredCount(),
-                configured.durationDays(),
-                userId,
-                normalizedUserLogin,
-                userName,
-                newCount,
-                redeemedAt);
-
-        String messageToSend = resolveMessage(context);
+        // A delayed delivery can count without invoking a check-in configured after it was redeemed.
+        String messageToSend;
+        if (configured.mode() == TrackingMode.CHECK_IN && !redeemedAt.isBefore(configured.modeChangedAt())) {
+            var context = new CheckInRedemptionContext(
+                    redemptionId,
+                    activeBinding.accountId(),
+                    activeBinding.bindingId(),
+                    chatAssignmentId,
+                    broadcasterUserId,
+                    rewardId,
+                    rewardTitle,
+                    Objects.requireNonNull(configured.requiredCount()),
+                    Objects.requireNonNull(configured.durationDays()),
+                    userId,
+                    normalizedUserLogin,
+                    userName,
+                    newCount,
+                    redeemedAt);
+            messageToSend = resolveMessage(context);
+        } else {
+            messageToSend = CheckInConstants.formatOrdinaryCountMessage(userName, rewardTitle, newCount);
+        }
         if (messageToSend == null || chatAssignmentId == null) {
             return;
         }

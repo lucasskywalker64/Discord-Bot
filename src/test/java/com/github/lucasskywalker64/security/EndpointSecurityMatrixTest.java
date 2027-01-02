@@ -379,6 +379,15 @@ class EndpointSecurityMatrixTest {
                         if ("POST".equals(route.method()) && path.contains("/shoutouts/")) {
                             body = path.endsWith("/removeall") ? "{\"confirmed\":true}" : "{\"names\":[\"streamer\"]}";
                         }
+                        if (path.contains("/settings/twitch/check-in")) {
+                            if ("DELETE".equals(route.method())) {
+                                idorPath += "&streamerBindingId=" + RANDOM_UUID + "&version=1";
+                            } else if (Set.of("POST", "PUT").contains(route.method())) {
+                                String selector = "POST".equals(route.method()) ? ",\"rewardId\":\"reward-1\"" : ",\"version\":1";
+                                body = "{\"enrollment\":\"" + enrollment + "\",\"streamerBindingId\":\"" + RANDOM_UUID
+                                        + "\",\"mode\":\"FIRST\"" + selector + "}";
+                            }
+                        }
                         var resp = intruderClient.send(route.method(), idorPath, dashboardCsrf(intruderClient), body);
                         assertTrue(resp.statusCode() == 403 || resp.statusCode() == 404 || resp.statusCode() == 409,
                                 "Cross-guild IDOR check failed for " + route + ": got " + resp.statusCode()

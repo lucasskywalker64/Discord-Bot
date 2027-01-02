@@ -6,6 +6,7 @@ import org.springframework.stereotype.Repository;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.OptionalInt;
 
@@ -80,6 +81,18 @@ public class TwitchRedemptionRepository {
                 """, (rs, _) -> rs.getInt(1), broadcasterUserId, rewardId, twitchUserId)
                 .stream().findFirst().orElse(0);
     }
+
+    public List<RankedCount> findRanking(String broadcasterUserId, String rewardId, int limit) {
+        return db.query("""
+                SELECT twitch_user_id, redemption_count
+                FROM twitch_redemption_count
+                WHERE broadcaster_user_id = ? AND reward_id = ?
+                ORDER BY redemption_count DESC
+                LIMIT ?
+                """, (rs, _) -> new RankedCount(rs.getString(1), rs.getInt(2)), broadcasterUserId, rewardId, limit);
+    }
+
+    public record RankedCount(String twitchUserId, int count) {}
 
     private static String truncate(String value, int maxLength) {
         return value.length() <= maxLength ? value : value.substring(0, maxLength);

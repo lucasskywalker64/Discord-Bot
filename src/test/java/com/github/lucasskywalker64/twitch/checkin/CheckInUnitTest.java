@@ -17,6 +17,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.Config
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.SettingsView;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerState;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerSummary;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.ActiveBroadcasterBinding;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.CheckInRewardRecord;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.GrantHealthRow;
@@ -100,8 +101,9 @@ class CheckInUnitTest {
                         "client-1", Set.copyOf(TwitchCapability.primaryStreamerScopes()), TwitchGrants.Status.ACTIVE)));
         when(rewards.findRedemptionSubscription("5001"))
                 .thenReturn(Optional.of(new RedemptionSubscriptionRow(true, "sub-1", "client-1")));
-        when(rewards.findByBroadcasterAndReward("5001", "reward-1"))
-                .thenReturn(Optional.of(new CheckInRewardRecord("5001", "reward-1", "Check In", 5, 7, 1)));
+        when(rewards.lockReward("5001", "reward-1"))
+                .thenReturn(Optional.of(new CheckInRewardRecord(
+                        "5001", "reward-1", "Check In", TrackingMode.CHECK_IN, 5, 7, 1, NOW, NOW)));
         when(redemptions.recordAndIncrement(any(), eq(NOW))).thenReturn(OptionalInt.of(5));
         when(rewards.findChatAssignmentId(accountId, bindingId)).thenReturn(Optional.of(chatId));
         when(outbox.enqueue(eq("red-1"), eq(accountId), eq(bindingId), eq(chatId), eq("5001"),
@@ -126,6 +128,26 @@ class CheckInUnitTest {
         handler2.handle(sampleNotification("red-2", "sub-1", NOW));
         verify(outbox2, never()).enqueue(any(), any(), any(), any(), any(), any(), any(), any());
         verify(worker2, never()).triggerAsync();
+
+        // FIRST always uses ordinary chat. A delivery from before the switch to check-in counts
+        // normally, but cannot trigger a check-in hook that was configured later.
+        var hook = mock(CheckInRedemptionHook.class);
+        var ordinaryHandler = new CheckInRedemptionEventHandler(rewards, redemptions, outbox, worker,
+                installation, List.of(hook), clock);
+        when(rewards.lockReward("5001", "reward-1"))
+                .thenReturn(Optional.of(new CheckInRewardRecord(
+                        "5001", "reward-1", "Check In", TrackingMode.FIRST, null, null, 2, NOW, NOW)));
+        ordinaryHandler.handle(sampleNotification("red-first", "sub-1", NOW));
+        verify(outbox).enqueue(eq("red-first"), eq(accountId), eq(bindingId), eq(chatId), eq("5001"),
+                eq("@Alice has redeemed \"Check In\" 5 times!"), eq(NOW), any());
+
+        when(rewards.lockReward("5001", "reward-1"))
+                .thenReturn(Optional.of(new CheckInRewardRecord(
+                        "5001", "reward-1", "Check In", TrackingMode.CHECK_IN, 5, 7, 3, NOW, NOW.plusSeconds(1))));
+        ordinaryHandler.handle(sampleNotification("red-late", "sub-1", NOW));
+        verify(outbox).enqueue(eq("red-late"), eq(accountId), eq(bindingId), eq(chatId), eq("5001"),
+                eq("@Alice has redeemed \"Check In\" 5 times!"), eq(NOW), any());
+        verify(hook, never()).onCheckInCounted(any());
     }
 
     @Test
@@ -139,8 +161,9 @@ class CheckInUnitTest {
         UUID accountId = UUID.randomUUID();
         UUID bindingId = UUID.randomUUID();
         UUID grantId = UUID.randomUUID();
-        when(rewards.findByBroadcasterAndReward("5001", "reward-1"))
-                .thenReturn(Optional.of(new CheckInRewardRecord("5001", "reward-1", "Check In", 5, 7, 1)));
+        when(rewards.lockReward("5001", "reward-1"))
+                .thenReturn(Optional.of(new CheckInRewardRecord(
+                        "5001", "reward-1", "Check In", TrackingMode.CHECK_IN, 5, 7, 1, NOW, NOW)));
         when(redemptions.recordAndIncrement(any(), any())).thenReturn(OptionalInt.of(1));
 
         // 1. Twitch client ID replaced -> old grant client mismatch rejected (all other guards valid).
@@ -270,7 +293,7 @@ class CheckInUnitTest {
 
         String lastCustomId = null;
         for (int actor = 1; actor <= 32; actor++) {
-            var rows = handler.createSelectPrompt(Action.EDIT, "111", "actor-" + actor,
+            var rows = handler.createSelectPrompt(Action.EDIT, TrackingMode.CHECK_IN, "111", "actor-" + actor,
                     enrollment, bindingId, List.of(bigChoice), "Choose");
             assertEquals(1, rows.size());
             lastCustomId = ((StringSelectMenu) rows.getFirst().getComponents().getFirst()).getCustomId();
@@ -315,7 +338,7 @@ class CheckInUnitTest {
             String id = "rew-" + i;
             String title = "Check-In Reward " + i + " " + "X".repeat(30);
             choices.add(new RewardChoice(id, title, "100 pts", 5, 7, 1));
-            configured.add(new ConfiguredRewardView(id, title, 5, 7, 1, false, true, false));
+            configured.add(new ConfiguredRewardView(id, title, TrackingMode.CHECK_IN, 5, 7, 1, false, true, false));
         }
 
         // Embeds split cleanly at 25 fields and respect Discord's 6,000-character total cap.
@@ -333,7 +356,7 @@ class CheckInUnitTest {
         // Select prompts split across 2 ActionRows so all 35 rewards are reachable in Discord.
         var handler = new TwitchCheckInInteractionHandler(
                 mock(CheckInRewardHandler.class), Runnable::run, Clock.fixed(NOW, ZoneOffset.UTC));
-        var rows = handler.createSelectPrompt(Action.EDIT, "111", "101",
+        var rows = handler.createSelectPrompt(Action.EDIT, TrackingMode.CHECK_IN, "111", "101",
                 UUID.randomUUID(), UUID.randomUUID(), choices, "Choose reward");
         assertEquals(2, rows.size());
         var menu1 = (StringSelectMenu) rows.get(0).getComponents().getFirst();
@@ -344,10 +367,10 @@ class CheckInUnitTest {
 
         // Exhausting prompts from guild 999 cannot block guild 111.
         for (int actor = 1; actor <= 40; actor++) {
-            handler.createSelectPrompt(Action.ADD, "999", "actor-" + actor,
+            handler.createSelectPrompt(Action.ADD, TrackingMode.CHECK_IN, "999", "actor-" + actor,
                     UUID.randomUUID(), UUID.randomUUID(), choices.subList(0, 1), "Choose");
         }
-        var guild111Rows = handler.createSelectPrompt(Action.ADD, "111", "101",
+        var guild111Rows = handler.createSelectPrompt(Action.ADD, TrackingMode.CHECK_IN, "111", "101",
                 UUID.randomUUID(), UUID.randomUUID(), choices.subList(0, 1), "Choose");
         assertFalse(guild111Rows.isEmpty());
     }

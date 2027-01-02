@@ -101,8 +101,14 @@ for the streamer.
 **Twitch notification source**:
 A Twitch channel a **Guild** follows for live and offline announcements. A **Guild** can follow multiple sources independently of its connected **Streamer**.
 
+**Tracked reward**:
+A **Streamer**-scoped Twitch Channel Points custom reward with one tracking mode and cumulative per-user redemption totals. Switching modes or removing the configuration retains totals under the original streamer identity.
+
+**FIRST tracking**:
+A **Tracked reward** mode that counts every redemption, retains totals in descending order, and sends the ordinary count reply in Twitch chat.
+
 **Check-in reward**:
-A **Streamer**-scoped Twitch Channel Points custom reward tracked for cumulative per-user redemptions with a positive redemption threshold and VIP duration in days. Removing it stops future counting while retaining historical totals under the original streamer identity.
+A **Tracked reward** in check-in mode with a positive redemption threshold and VIP duration in days.
 
 **Auto-shoutout list**:
 A **Dashboard account**'s list of Twitch logins eligible for one chat-triggered

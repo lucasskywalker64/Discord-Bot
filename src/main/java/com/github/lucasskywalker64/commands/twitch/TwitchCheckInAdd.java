@@ -12,6 +12,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.Catalo
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.ListQuery;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.SettingsView;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerState;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
@@ -38,7 +39,8 @@ public class TwitchCheckInAdd implements SubcommandModule {
     @Override
     public CommandDefinition definition() {
         return new CommandDefinition(TwitchAdd.ROOT, TwitchCheckInList.GROUP,
-                new SubcommandData("add", "Configure a Twitch Channel Points reward for check-in counting"));
+                new SubcommandData("add", "Configure FIRST or Check-in tracking for a Twitch Channel Points reward")
+                        .addOptions(TwitchCheckInInteractionHandler.modeOption()));
     }
 
     @Override
@@ -47,25 +49,26 @@ public class TwitchCheckInAdd implements SubcommandModule {
         var actor = new GuildActor.Discord(context.actorId(), context.enrollment());
         var directory = new JdaCheckInGuildDirectory(guild, event.getMember());
         var query = new ListQuery(actor, context.guildId());
+        TrackingMode mode = TwitchCheckInInteractionHandler.selectedMode(event);
 
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture
                 .supplyAsync(() -> handler.list(query, directory), executor)
                 .thenCompose(outcome -> outcome instanceof GuildOperationOutcome.Success(var view)
-                        ? replyWithPicker(hook, context, view)
+                        ? replyWithPicker(hook, context, view, mode)
                         : hook.editOriginal(TwitchCheckInInteractionHandler.renderOutcomeFailure(outcome)).submit()));
     }
 
     private CompletionStage<Message> replyWithPicker(net.dv8tion.jda.api.interactions.InteractionHook hook,
                                                CommandContext context,
-                                               SettingsView view) {
+                                               SettingsView view, TrackingMode mode) {
         if (view.streamerState() == StreamerState.NONE || view.streamer() == null) {
             return hook.editOriginal(
-                    "Connect an active primary Twitch streamer in the public dashboard before adding check-in rewards.")
+                    "Connect an active primary Twitch streamer in the public dashboard before adding reward tracking.")
                     .submit();
         }
         if (view.streamerState() == StreamerState.TRANSITIONING) {
             return hook.editOriginal(
-                    "Wait for the primary Twitch streamer transition to finish before adding check-in rewards.")
+                    "Wait for the primary Twitch streamer transition to finish before adding reward tracking.")
                     .submit();
         }
         if (view.catalogStatus() != CatalogStatus.AVAILABLE) {
@@ -89,10 +92,10 @@ public class TwitchCheckInAdd implements SubcommandModule {
             return hook.editOriginal(message).submit();
         }
         var rows = interactions.createSelectPrompt(
-                Action.ADD, context.guildId(), context.actorId(), view.enrollment(),
+                Action.ADD, mode, context.guildId(), context.actorId(), view.enrollment(),
                 view.streamer().bindingId(), choices, "Choose a Channel Points reward");
         if (rows.isEmpty()) {
-            return hook.editOriginal("Too many check-in prompts are active right now. Try again shortly.").submit();
+            return hook.editOriginal("Too many reward tracking prompts are active right now. Try again shortly.").submit();
         }
         return hook.editOriginal("Select a Twitch Channel Points reward for **" + view.streamer().login() + "**:")
                 .setComponents(rows)

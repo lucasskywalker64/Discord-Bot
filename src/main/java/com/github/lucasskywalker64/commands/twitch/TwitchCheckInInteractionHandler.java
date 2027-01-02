@@ -8,6 +8,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.AddCom
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.EditCommand;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.RemoveCommand;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.SettingsView;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.components.actionrow.ActionRow;
 import net.dv8tion.jda.api.components.label.Label;
@@ -20,6 +21,9 @@ import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.events.interaction.ModalInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
 import net.dv8tion.jda.api.modals.Modal;
+import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.interactions.commands.OptionType;
+import net.dv8tion.jda.api.interactions.commands.build.OptionData;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,7 +65,24 @@ public class TwitchCheckInInteractionHandler {
         this.clock = Objects.requireNonNull(clock, "clock");
     }
 
+    static OptionData modeOption() {
+        return new OptionData(OptionType.STRING, "mode", "Tracking mode (defaults to Check-in)")
+                .addChoice("FIRST / Leaderboard", TrackingMode.FIRST.name())
+                .addChoice("Check-in (VIP settings)", TrackingMode.CHECK_IN.name());
+    }
+
+    static TrackingMode selectedMode(SlashCommandInteractionEvent event) {
+        var option = event.getOption("mode");
+        return option == null ? TrackingMode.CHECK_IN : TrackingMode.valueOf(option.getAsString());
+    }
+
+    static String describeMode(TrackingMode mode, @Nullable Integer requiredCount, @Nullable Integer durationDays) {
+        return mode == TrackingMode.FIRST ? "FIRST / Leaderboard"
+                : "Check-in · Threshold: " + requiredCount + ", VIP: " + durationDays + "d";
+    }
+
     public List<ActionRow> createSelectPrompt(Action action,
+                                              TrackingMode mode,
                                               String guildId,
                                               String actorId,
                                               UUID enrollment,
@@ -86,7 +107,7 @@ public class TwitchCheckInInteractionHandler {
         for (RewardChoice choice : bounded) {
             byId.put(choice.rewardId(), choice);
         }
-        String token = nextToken(now, action, guildId, actorId, enrollment, streamerBindingId, Map.copyOf(byId), null);
+        String token = nextToken(now, action, mode, guildId, actorId, enrollment, streamerBindingId, Map.copyOf(byId), null);
         int pages = (bounded.size() + MAX_SELECT_OPTIONS - 1) / MAX_SELECT_OPTIONS;
         var rows = new java.util.ArrayList<ActionRow>(pages);
         for (int page = 0; page < pages; page++) {
@@ -127,16 +148,16 @@ public class TwitchCheckInInteractionHandler {
             if (state != null && !state.expiresAt().isAfter(now)) {
                 pending.remove(token, state);
             }
-            event.reply("This check-in reward prompt has expired. Run the command again.").setEphemeral(true).queue();
+            event.reply("This reward tracking prompt has expired. Run the command again.").setEphemeral(true).queue();
             return true;
         }
         Guild guild = event.getGuild();
         if (guild == null || !state.guildId().equals(guild.getId())) {
-            event.reply("This check-in reward prompt belongs to another guild.").setEphemeral(true).queue();
+            event.reply("This reward tracking prompt belongs to another guild.").setEphemeral(true).queue();
             return true;
         }
         if (!state.actorId().equals(event.getUser().getId())) {
-            event.reply("Only the user who started this check-in reward command can use this menu.")
+            event.reply("Only the user who started this reward tracking command can use this menu.")
                     .setEphemeral(true).queue();
             return true;
         }
@@ -146,14 +167,14 @@ public class TwitchCheckInInteractionHandler {
             return true;
         }
         if (!isAuthorizedMember(guild, event.getUser().getId(), event.getMember())) {
-            event.reply("Only the guild owner or a Discord administrator can manage Twitch check-in rewards.")
+            event.reply("Only the guild owner or a Discord administrator can manage Twitch reward tracking.")
                     .setEphemeral(true).queue();
             return true;
         }
 
         List<String> values = event.getValues();
         if (values.isEmpty()) {
-            event.reply("Select a check-in reward first.").setEphemeral(true).queue();
+            event.reply("Select a reward first.").setEphemeral(true).queue();
             return true;
         }
         RewardChoice chosen = state.choices().get(values.getFirst());
@@ -162,21 +183,17 @@ public class TwitchCheckInInteractionHandler {
             return true;
         }
 
-        if (state.action() == Action.REMOVE) {
+        if (state.action() == Action.REMOVE || state.mode() == TrackingMode.FIRST) {
             if (!pending.remove(token, state)) {
-                event.reply("This check-in reward removal was already submitted.").setEphemeral(true).queue();
+                event.reply("This reward tracking change was already submitted.").setEphemeral(true).queue();
                 return true;
             }
-            var actor = new GuildActor.Discord(state.actorId(), currentEnrollment);
-            var directory = new JdaCheckInGuildDirectory(guild, event.getMember());
-            var command = new RemoveCommand(
-                    actor, guild.getId(), currentEnrollment, state.streamerBindingId(), chosen.rewardId());
             event.deferReply(true).submit()
                     .thenCompose(hook -> CompletableFuture
-                            .supplyAsync(() -> renderRemove(handler.remove(command, directory), chosen.title()), executor)
+                            .supplyAsync(() -> submitChange(state, guild, event.getMember(), chosen, null, null), executor)
                             .thenCompose(reply -> hook.editOriginal(reply).submit()))
                     .exceptionally(failure -> {
-                        log.warn("Failed handling check-in remove select guildId={}", guild.getId(), failure);
+                        log.warn("Failed handling reward tracking select guildId={}", guild.getId(), failure);
                         if (event.isAcknowledged()) {
                             event.getHook().editOriginal("Command failed. Please try again.").queue();
                         }
@@ -192,7 +209,7 @@ public class TwitchCheckInInteractionHandler {
             event.reply("Too many check-in prompts are active right now. Try again shortly.").setEphemeral(true).queue();
             return true;
         }
-        String modalToken = nextToken(now, state.action(), state.guildId(), state.actorId(),
+        String modalToken = nextToken(now, state.action(), state.mode(), state.guildId(), state.actorId(),
                 state.enrollment(), state.streamerBindingId(), Map.of(), chosen);
         Modal modal = buildConfigModal(modalToken, state.action(), chosen);
         event.replyModal(modal).queue(
@@ -216,16 +233,16 @@ public class TwitchCheckInInteractionHandler {
             if (state != null && !state.expiresAt().isAfter(now)) {
                 pending.remove(token, state);
             }
-            event.reply("This check-in reward form has expired. Run the command again.").setEphemeral(true).queue();
+            event.reply("This reward tracking form has expired. Run the command again.").setEphemeral(true).queue();
             return true;
         }
         Guild guild = event.getGuild();
         if (guild == null || !state.guildId().equals(guild.getId())) {
-            event.reply("This check-in reward form belongs to another guild.").setEphemeral(true).queue();
+            event.reply("This reward tracking form belongs to another guild.").setEphemeral(true).queue();
             return true;
         }
         if (!state.actorId().equals(event.getUser().getId())) {
-            event.reply("Only the user who started this check-in reward command can submit this form.")
+            event.reply("Only the user who started this reward tracking command can submit this form.")
                     .setEphemeral(true).queue();
             return true;
         }
@@ -235,7 +252,7 @@ public class TwitchCheckInInteractionHandler {
             return true;
         }
         if (!pending.remove(token, state)) {
-            event.reply("This check-in reward form was already submitted.").setEphemeral(true).queue();
+            event.reply("This reward tracking form was already submitted.").setEphemeral(true).queue();
             return true;
         }
 
@@ -255,20 +272,10 @@ public class TwitchCheckInInteractionHandler {
         }
 
         RewardChoice selected = state.selected();
-        var actor = new GuildActor.Discord(state.actorId(), currentEnrollment);
-        var directory = new JdaCheckInGuildDirectory(guild, event.getMember());
         event.deferReply(true).submit()
-                .thenCompose(hook -> CompletableFuture.supplyAsync(() -> {
-                    if (state.action() == Action.ADD) {
-                        var cmd = new AddCommand(actor, guild.getId(), currentEnrollment,
-                                state.streamerBindingId(), selected.rewardId(), requiredCount, durationDays);
-                        return renderAdd(handler.add(cmd, directory), selected.title(), requiredCount, durationDays);
-                    }
-                    var cmd = new EditCommand(actor, guild.getId(), currentEnrollment,
-                            state.streamerBindingId(), selected.rewardId(), selected.version(),
-                            requiredCount, durationDays);
-                    return renderEdit(handler.edit(cmd, directory), selected.title(), requiredCount, durationDays);
-                }, executor).thenCompose(reply -> hook.editOriginal(reply).submit()))
+                .thenCompose(hook -> CompletableFuture.supplyAsync(
+                        () -> submitChange(state, guild, event.getMember(), selected, requiredCount, durationDays),
+                        executor).thenCompose(reply -> hook.editOriginal(reply).submit()))
                 .exceptionally(failure -> {
                     log.warn("Failed handling check-in modal guildId={}", guild.getId(), failure);
                     if (event.isAcknowledged()) {
@@ -277,6 +284,24 @@ public class TwitchCheckInInteractionHandler {
                     return null;
                 });
         return true;
+    }
+
+    private String submitChange(PendingInteraction state, Guild guild, @Nullable Member member, RewardChoice reward,
+                                @Nullable Integer requiredCount, @Nullable Integer durationDays) {
+        var actor = new GuildActor.Discord(state.actorId(), state.enrollment());
+        var directory = new JdaCheckInGuildDirectory(guild, member);
+        return switch (state.action()) {
+            case ADD -> renderConfiguration(handler.add(new AddCommand(
+                    actor, guild.getId(), state.enrollment(), state.streamerBindingId(), reward.rewardId(),
+                    state.mode(), requiredCount, durationDays), directory), state, reward, requiredCount, durationDays);
+            case EDIT -> renderConfiguration(handler.edit(new EditCommand(
+                    actor, guild.getId(), state.enrollment(), state.streamerBindingId(), reward.rewardId(),
+                    Objects.requireNonNull(reward.version()), state.mode(), requiredCount, durationDays), directory),
+                    state, reward, requiredCount, durationDays);
+            case REMOVE -> renderRemove(handler.remove(new RemoveCommand(
+                    actor, guild.getId(), state.enrollment(), state.streamerBindingId(), reward.rewardId(),
+                    Objects.requireNonNull(reward.version())), directory), reward.title());
+        };
     }
 
     private Modal buildConfigModal(String modalToken, Action action, RewardChoice reward) {
@@ -302,6 +327,7 @@ public class TwitchCheckInInteractionHandler {
 
     private String nextToken(Instant now,
                              Action action,
+                             TrackingMode mode,
                              String guildId,
                              String actorId,
                              UUID enrollment,
@@ -312,7 +338,7 @@ public class TwitchCheckInInteractionHandler {
         random.nextBytes(bytes);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
         pending.put(token, new PendingInteraction(
-                action, guildId, actorId, enrollment, streamerBindingId, choices, selected,
+                action, mode, guildId, actorId, enrollment, streamerBindingId, choices, selected,
                 now.plus(CheckInConstants.INTERACTION_LIFETIME)));
         return token;
     }
@@ -359,7 +385,7 @@ public class TwitchCheckInInteractionHandler {
             case GuildOperationOutcome.Forbidden(_, _, var msg) -> msg;
             case GuildOperationOutcome.Conflict(_, _, var msg) -> msg;
             case GuildOperationOutcome.Unauthenticated _ ->
-                    "Only the guild owner or a Discord administrator can manage Twitch check-in rewards.";
+                    "Only the guild owner or a Discord administrator can manage Twitch reward tracking.";
             case GuildOperationOutcome.Unavailable(_, _, var msg) -> msg;
             case GuildOperationOutcome.Success _ -> throw new IllegalStateException("Unexpected success outcome");
         };
@@ -389,30 +415,26 @@ public class TwitchCheckInInteractionHandler {
         }
     }
 
-    private static String renderAdd(GuildOperationOutcome<SettingsView> outcome,
-                                    String rewardTitle, int requiredCount, int durationDays) {
+    private static String renderConfiguration(GuildOperationOutcome<SettingsView> outcome, PendingInteraction state,
+                                              RewardChoice reward, @Nullable Integer requiredCount,
+                                              @Nullable Integer durationDays) {
         if (outcome instanceof GuildOperationOutcome.Success(var view)) {
-            String base = "Configured check-in reward **%s** (threshold: %d %s, VIP duration: %d %s)."
-                    .formatted(rewardTitle, requiredCount, requiredCount == 1 ? "redemption" : "redemptions",
-                            durationDays, durationDays == 1 ? "day" : "days");
-            return view.chatDetail() != null ? base + "\nNote: " + view.chatDetail() : base;
-        }
-        return renderOutcomeFailure(outcome);
-    }
-
-    private static String renderEdit(GuildOperationOutcome<SettingsView> outcome,
-                                     String rewardTitle, int requiredCount, int durationDays) {
-        if (outcome instanceof GuildOperationOutcome.Success) {
-            return "Updated check-in reward **%s** (threshold: %d %s, VIP duration: %d %s)."
-                    .formatted(rewardTitle, requiredCount, requiredCount == 1 ? "redemption" : "redemptions",
-                            durationDays, durationDays == 1 ? "day" : "days");
+            boolean adding = state.action() == Action.ADD;
+            String base = state.mode() == TrackingMode.FIRST
+                    ? (adding ? "Setup complete! Added leaderboard tracking for this reward."
+                              : "Updated **%s** to FIRST / Leaderboard tracking.".formatted(reward.title()))
+                    : "%s check-in reward **%s** (threshold: %d %s, VIP duration: %d %s)."
+                        .formatted(adding ? "Configured" : "Updated", reward.title(),
+                                requiredCount, Integer.valueOf(1).equals(requiredCount) ? "redemption" : "redemptions",
+                                durationDays, Integer.valueOf(1).equals(durationDays) ? "day" : "days");
+            return adding && view.chatDetail() != null ? base + "\nNote: " + view.chatDetail() : base;
         }
         return renderOutcomeFailure(outcome);
     }
 
     private static String renderRemove(GuildOperationOutcome<SettingsView> outcome, String rewardTitle) {
         if (outcome instanceof GuildOperationOutcome.Success) {
-            return "Removed check-in reward **%s**. Future redemptions will not be counted; historical totals are retained."
+            return "Removed tracked reward **%s**. Future redemptions will not be counted; historical totals are retained."
                     .formatted(rewardTitle);
         }
         return renderOutcomeFailure(outcome);
@@ -438,6 +460,7 @@ public class TwitchCheckInInteractionHandler {
 
     private record PendingInteraction(
             Action action,
+            TrackingMode mode,
             String guildId,
             String actorId,
             UUID enrollment,

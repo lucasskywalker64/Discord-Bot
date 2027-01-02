@@ -11,6 +11,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardHandler;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.ListQuery;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.SettingsView;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerState;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
@@ -37,7 +38,8 @@ public class TwitchCheckInEdit implements SubcommandModule {
     @Override
     public CommandDefinition definition() {
         return new CommandDefinition(TwitchAdd.ROOT, TwitchCheckInList.GROUP,
-                new SubcommandData("edit", "Edit a configured Twitch check-in reward's threshold or VIP duration"));
+                new SubcommandData("edit", "Change a tracked reward's mode or Check-in settings")
+                        .addOptions(TwitchCheckInInteractionHandler.modeOption()));
     }
 
     @Override
@@ -46,48 +48,49 @@ public class TwitchCheckInEdit implements SubcommandModule {
         var actor = new GuildActor.Discord(context.actorId(), context.enrollment());
         var directory = new JdaCheckInGuildDirectory(guild, event.getMember());
         var query = new ListQuery(actor, context.guildId());
+        TrackingMode mode = TwitchCheckInInteractionHandler.selectedMode(event);
 
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture
                 .supplyAsync(() -> handler.list(query, directory), executor)
                 .thenCompose(outcome -> outcome instanceof GuildOperationOutcome.Success(var view)
-                        ? replyWithPicker(hook, context, view)
+                        ? replyWithPicker(hook, context, view, mode)
                         : hook.editOriginal(TwitchCheckInInteractionHandler.renderOutcomeFailure(outcome)).submit()));
     }
 
     private CompletionStage<Message> replyWithPicker(net.dv8tion.jda.api.interactions.InteractionHook hook,
                                                CommandContext context,
-                                               SettingsView view) {
+                                               SettingsView view, TrackingMode mode) {
         if (view.streamerState() == StreamerState.NONE || view.streamer() == null) {
             return hook.editOriginal(
-                    "Connect an active primary Twitch streamer in the public dashboard before editing check-in rewards.")
+                    "Connect an active primary Twitch streamer in the public dashboard before editing reward tracking.")
                     .submit();
         }
         if (view.streamerState() == StreamerState.TRANSITIONING) {
             return hook.editOriginal(
-                    "Wait for the primary Twitch streamer transition to finish before editing check-in rewards.")
+                    "Wait for the primary Twitch streamer transition to finish before editing reward tracking.")
                     .submit();
         }
         if (view.configuredRewards().isEmpty()) {
-            return hook.editOriginal("No check-in rewards are configured for **" + view.streamer().login() + "**.")
+            return hook.editOriginal("No rewards are configured for tracking for **" + view.streamer().login() + "**.")
                     .submit();
         }
         List<RewardChoice> choices = view.configuredRewards().stream()
                 .map(r -> new RewardChoice(
                         r.rewardId(),
                         r.title(),
-                        "Threshold: " + r.requiredCount() + ", VIP: " + r.durationDays() + "d"
+                        TwitchCheckInInteractionHandler.describeMode(r.mode(), r.requiredCount(), r.durationDays())
                                 + (r.missingOnTwitch() ? " (deleted on Twitch)" : ""),
                         r.requiredCount(),
                         r.durationDays(),
                         r.version()))
                 .toList();
         var rows = interactions.createSelectPrompt(
-                Action.EDIT, context.guildId(), context.actorId(), view.enrollment(),
-                view.streamer().bindingId(), choices, "Choose a check-in reward to edit");
+                Action.EDIT, mode, context.guildId(), context.actorId(), view.enrollment(),
+                view.streamer().bindingId(), choices, "Choose a tracked reward to edit");
         if (rows.isEmpty()) {
-            return hook.editOriginal("Too many check-in prompts are active right now. Try again shortly.").submit();
+            return hook.editOriginal("Too many reward tracking prompts are active right now. Try again shortly.").submit();
         }
-        return hook.editOriginal("Select a configured check-in reward to edit:")
+        return hook.editOriginal("Select a tracked reward to edit:")
                 .setComponents(rows)
                 .submit();
     }
