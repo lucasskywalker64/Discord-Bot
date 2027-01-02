@@ -477,3 +477,85 @@ test("uses shared Discord composer and emoji picker across reaction roles, ticke
 
   health.assertClean();
 });
+
+test("configures FIRST and switches reward tracking modes", async ({ page }) => {
+  const health = trackPageHealth(page);
+  const rewardSettings = "/dashboard/api/guilds/111/settings/twitch/check-in";
+  const reward = { rewardId: "rew-first", title: "First In Chat", cost: 100, enabled: true, paused: false };
+  let configured: {
+    mode: string; requiredCount: number | null; durationDays: number | null; version: number;
+  } | null = null;
+  await page.route("**/dashboard/api/session", route =>
+    route.fulfill({ json: { authenticated: true, discordAvailable: true, recent: true, csrfToken: "test-csrf" } }));
+  await page.route("**/dashboard/api/account", route => route.fulfill({ json: { discordUsername: "tester" } }));
+  await page.route("**/dashboard/api/guilds", route => route.fulfill({ json: {
+    current: { id: "111", enrollment: "test-enrollment", state: "ACTIVE" }, owned: [{ id: "111", name: "Test guild" }],
+  } }));
+  await page.route("**/dashboard/api/twitch", route => route.fulfill({ json: {
+    twitchAvailable: true, current: null, pending: null, chat: null,
+    sharedChat: { configured: false, enabled: false, available: false, userId: null, login: null, reauthorizationRequired: false },
+    chatNotice: null, hasPendingConfirmation: false, lastCancellation: null,
+  } }));
+  await page.route("**/dashboard/api/guilds/111/settings/twitch/notifications", route => route.fulfill({ json: {
+    guildId: "111", enrollment: "test-enrollment", twitchEnabled: true, follows: [], channels: [], roles: [], emojis: [],
+  } }));
+  await page.route("**/dashboard/api/guilds/111/settings/twitch/shoutouts", route => route.fulfill({ json: {
+    streamerLinked: false, chatReadReady: false, raidShoutoutsReady: false, chatMode: null, chatStatus: "NOT_CONFIGURED", names: [],
+  } }));
+  await page.route(`**${rewardSettings}**`, route => {
+    const request = route.request();
+    if (request.method() === "POST" || request.method() === "PUT") {
+      const body = request.postDataJSON();
+      expect(request.headers()["x-csrf-token"]).toBe("test-csrf");
+      expect(body).toMatchObject({ enrollment: "test-enrollment", streamerBindingId: "streamer-binding" });
+      if (request.method() === "PUT") expect(body.version).toBe(configured?.version);
+      configured = {
+        mode: body.mode, requiredCount: body.requiredCount ?? null, durationDays: body.durationDays ?? null,
+        version: (configured?.version ?? 0) + 1,
+      };
+    }
+    return route.fulfill({ json: {
+      guildId: "111", enrollment: "test-enrollment", twitchEnabled: true, streamerState: "ACTIVE",
+      streamer: { bindingId: "streamer-binding", login: "streamer", redemptionsCapabilityReady: true },
+      chatStatus: "READY", chatDetail: null, eventSubStatus: "ACTIVE", eventSubError: null,
+      catalogStatus: "AVAILABLE", catalogMessage: null,
+      availableRewards: [{ ...reward, configured: configured !== null }],
+      configuredRewards: configured ? [{
+        ...reward, ...configured, missingOnTwitch: false, twitchEnabled: true, twitchPaused: false,
+      }] : [],
+    } });
+  });
+
+  await page.goto(`${PUBLIC_URL}/dashboard/?section=twitch`);
+  await page.getByLabel("Channel Points reward").selectOption("rew-first");
+  await page.getByLabel("Tracking mode").selectOption("FIRST");
+  await expect(page.getByLabel("Required redemptions")).toHaveCount(0);
+  await expect(page.getByLabel("VIP duration (days)")).toHaveCount(0);
+  const added = page.waitForRequest(req => req.url().endsWith(rewardSettings) && req.method() === "POST");
+  await page.getByRole("button", { name: "Add reward", exact: true }).click();
+  expect((await added).postDataJSON()).toEqual({
+    enrollment: "test-enrollment", streamerBindingId: "streamer-binding", rewardId: "rew-first", mode: "FIRST",
+  });
+  const row = page.locator(".guild-block").filter({ hasText: "First In Chat" });
+  await expect(row).toContainText("FIRST / Leaderboard");
+
+  await row.getByRole("button", { name: "Edit" }).click();
+  await row.getByLabel("Tracking mode").selectOption("CHECK_IN");
+  await row.getByLabel("Required redemptions").fill("3");
+  await row.getByLabel("VIP duration (days)").fill("9");
+  const checkIn = page.waitForRequest(req => req.url().endsWith(`${rewardSettings}/rew-first`) && req.method() === "PUT");
+  await row.getByRole("button", { name: "Save changes" }).click();
+  expect((await checkIn).postDataJSON()).toMatchObject({ mode: "CHECK_IN", requiredCount: 3, durationDays: 9 });
+  await expect(row).toContainText("Threshold: 3 redemptions");
+  await expect(row).toContainText("VIP duration: 9 days");
+
+  await row.getByRole("button", { name: "Edit" }).click();
+  await row.getByLabel("Tracking mode").selectOption("FIRST");
+  const first = page.waitForRequest(req => req.url().endsWith(`${rewardSettings}/rew-first`) && req.method() === "PUT");
+  await row.getByRole("button", { name: "Save changes" }).click();
+  expect((await first).postDataJSON()).toEqual({
+    enrollment: "test-enrollment", streamerBindingId: "streamer-binding", version: 2, mode: "FIRST",
+  });
+  await expect(row).toContainText("FIRST / Leaderboard");
+  health.assertClean();
+});

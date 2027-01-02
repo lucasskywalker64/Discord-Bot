@@ -12,6 +12,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.Config
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.ListQuery;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.SettingsView;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerState;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
 import net.dv8tion.jda.api.EmbedBuilder;
 import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
@@ -31,7 +32,7 @@ public class TwitchCheckInList implements SubcommandModule {
     private static final int MAX_FIELD_VALUE_LENGTH = MessageEmbed.VALUE_MAX_LENGTH;
 
     static final CommandDefinition.Group GROUP = new CommandDefinition.Group(
-            "checkin", "Manage Twitch Channel Points check-in rewards");
+            "checkin", "Manage Twitch Channel Points reward tracking");
 
     private final CheckInRewardHandler handler;
     private final Executor executor;
@@ -44,7 +45,7 @@ public class TwitchCheckInList implements SubcommandModule {
     @Override
     public CommandDefinition definition() {
         return new CommandDefinition(TwitchAdd.ROOT, GROUP,
-                new SubcommandData("list", "List configured Twitch check-in rewards"));
+                new SubcommandData("list", "List tracked Twitch Channel Points rewards"));
     }
 
     @Override
@@ -67,7 +68,7 @@ public class TwitchCheckInList implements SubcommandModule {
                         if (view.streamerState() == StreamerState.TRANSITIONING) {
                             return hook.editOriginal(
                                     "The primary Twitch streamer link is currently transitioning. "
-                                            + "Wait for it to finish before managing check-in rewards.")
+                                            + "Wait for it to finish before managing reward tracking.")
                                     .submit();
                         }
                         return hook.editOriginalEmbeds(buildEmbeds(view)).submit();
@@ -78,7 +79,7 @@ public class TwitchCheckInList implements SubcommandModule {
 
     public static List<MessageEmbed> buildEmbeds(SettingsView view) {
         String login = view.streamer() == null ? "unknown" : view.streamer().login();
-        String baseTitle = "Twitch check-in rewards for " + login + " (" + view.configuredRewards().size() + ")";
+        String baseTitle = "Tracked Twitch rewards for " + login + " (" + view.configuredRewards().size() + ")";
 
         var status = new StringBuilder();
         status.append("EventSub: ").append(formatEventSub(view.eventSubStatus()));
@@ -120,10 +121,14 @@ public class TwitchCheckInList implements SubcommandModule {
         for (ConfiguredRewardView reward : view.configuredRewards()) {
             String name = truncate(reward.title(), maxNameBudget);
             StringBuilder value = new StringBuilder();
-            value.append("Threshold: ").append(reward.requiredCount())
-                    .append(reward.requiredCount() == 1 ? " redemption" : " redemptions")
-                    .append("\nVIP duration: ").append(reward.durationDays())
-                    .append(reward.durationDays() == 1 ? " day" : " days");
+            if (reward.mode() == TrackingMode.FIRST) {
+                value.append("FIRST / Leaderboard");
+            } else {
+                value.append("Check-in\nThreshold: ").append(reward.requiredCount())
+                        .append(Integer.valueOf(1).equals(reward.requiredCount()) ? " redemption" : " redemptions")
+                        .append("\nVIP duration: ").append(reward.durationDays())
+                        .append(Integer.valueOf(1).equals(reward.durationDays()) ? " day" : " days");
+            }
             if (reward.missingOnTwitch()) {
                 value.append("\nWarning: Deleted on Twitch (historical counts retained).");
             } else if (!reward.twitchEnabled()) {

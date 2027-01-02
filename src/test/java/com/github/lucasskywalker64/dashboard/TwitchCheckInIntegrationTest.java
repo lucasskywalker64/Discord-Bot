@@ -15,6 +15,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInConstants;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRedemptionLifecycle;
 import com.github.lucasskywalker64.twitch.checkin.TwitchChatOutboxWorker;
 import com.github.lucasskywalker64.twitch.checkin.TwitchRedemptionRepository;
+import com.github.lucasskywalker64.twitch.checkin.TwitchRedemptionRepository.RankedCount;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubReconciler;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubSignatureVerifier;
 import com.github.lucasskywalker64.twitch.shoutout.ShoutoutLifecycle;
@@ -526,17 +527,35 @@ class TwitchCheckInIntegrationTest {
             assertEquals("client_provider_id_forbidden", JSON.readTree(putWithProviderId.body()).path("code").asString());
 
             assertEquals(400, ownerA.delete(app.publicUri(basePath + "/rew-daily?enrollment="
-                    + enrollmentA + "&streamerId=5001")).statusCode());
+                    + enrollmentA + "&streamerBindingId=" + bindingIdA + "&version=1&streamerId=5001")).statusCode());
 
             // 3. Reject non-positive thresholds/durations and invalid rewards via HTTP.
             assertEquals(400, ownerA.postJson(app.publicUri(basePath), Map.of(
-                    "enrollment", enrollmentA, "rewardId", "rew-daily", "requiredCount", 0, "durationDays", 7)).statusCode());
+                    "enrollment", enrollmentA, "streamerBindingId", bindingIdA, "rewardId", "rew-daily", "requiredCount", 0, "durationDays", 7)).statusCode());
             assertEquals(400, ownerA.postJson(app.publicUri(basePath), Map.of(
-                    "enrollment", enrollmentA, "rewardId", "rew-daily", "requiredCount", 5, "durationDays", -1)).statusCode());
+                    "enrollment", enrollmentA, "streamerBindingId", bindingIdA, "rewardId", "rew-daily", "requiredCount", 5, "durationDays", -1)).statusCode());
             var invalidReward = ownerA.postJson(app.publicUri(basePath), Map.of(
-                    "enrollment", enrollmentA, "rewardId", "rew-nonexistent", "requiredCount", 5, "durationDays", 7));
+                    "enrollment", enrollmentA, "streamerBindingId", bindingIdA, "rewardId", "rew-nonexistent", "requiredCount", 5, "durationDays", 7));
             assertEquals(400, invalidReward.statusCode());
             assertEquals("invalid_reward", JSON.readTree(invalidReward.body()).path("code").asString());
+
+            assertEquals(400, ownerA.postJson(app.publicUri(basePath), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", bindingIdA, "rewardId", "rew-daily",
+                    "mode", "FIRST", "guildId", GUILD_B)).statusCode());
+            assertEquals(400, ownerA.postJson(app.publicUri(basePath), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", bindingIdA, "rewardId", "rew-daily",
+                    "mode", "FIRST", "requiredCount", 1)).statusCode());
+            assertEquals(400, ownerA.postJson(app.publicUri(basePath), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", bindingIdA, "rewardId", "rew-daily",
+                    "mode", "INVALID")).statusCode());
+            var substitutedBinding = ownerA.postJson(app.publicUri(basePath), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", UUID.randomUUID(),
+                    "rewardId", "rew-daily", "mode", "FIRST"));
+            assertEquals(409, substitutedBinding.statusCode());
+            assertEquals("streamer_changed", JSON.readTree(substitutedBinding.body()).path("code").asString());
+            assertEquals(403, ownerB.postJson(app.publicUri(basePath), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", bindingIdA,
+                    "rewardId", "rew-daily", "mode", "FIRST")).statusCode());
 
             // 4. Add rew-daily via HTTP and verify Discord /twitch checkin list reflects it.
             var addedHttp = ownerA.postJson(app.publicUri(basePath), Map.of(
@@ -603,6 +622,8 @@ class TwitchCheckInIntegrationTest {
             // Verify HTTP GET now sees both rewards (HTTP/Discord equivalence).
             JsonNode afterDiscordAdd = JSON.readTree(ownerA.get(app.publicUri(basePath)).body());
             assertEquals(2, afterDiscordAdd.path("configuredRewards").size());
+            int oldBonusVersion = rewardVersion(afterDiscordAdd, "rew-bonus");
+            int dailyVersion = rewardVersion(afterDiscordAdd, "rew-daily");
 
             // 5b. Post-transfer authorization (ADR 0001 / #51): if Discord ownership transfers away from
             // enrolled OWNER_A without detach/release, neither the new owner nor a guild admin can manage rewards.
@@ -632,17 +653,18 @@ class TwitchCheckInIntegrationTest {
             var staleEdit = ownerA.putJson(app.publicUri(basePath + "/rew-bonus"), Map.of(
                     "enrollment", enrollmentA,
                     "streamerBindingId", bindingIdA.toString(),
-                    "version", 1,
+                    "version", oldBonusVersion,
                     "requiredCount", 8,
                     "durationDays", 15));
             assertEquals(409, staleEdit.statusCode());
             assertEquals("stale_settings", JSON.readTree(staleEdit.body()).path("code").asString());
 
-            // Valid HTTP edit with current version 2 succeeds.
+            // The current version succeeds.
+            int bonusVersion = rewardVersion(JSON.readTree(ownerA.get(app.publicUri(basePath)).body()), "rew-bonus");
             var okEdit = ownerA.putJson(app.publicUri(basePath + "/rew-bonus"), Map.of(
                     "enrollment", enrollmentA,
                     "streamerBindingId", bindingIdA.toString(),
-                    "version", 2,
+                    "version", bonusVersion,
                     "requiredCount", 8,
                     "durationDays", 15));
             assertEquals(200, okEdit.statusCode(), okEdit::body);
@@ -652,12 +674,51 @@ class TwitchCheckInIntegrationTest {
             StringSelectMenu removeMenu = (StringSelectMenu) removeRow.getComponents().getFirst();
             String removeReply = dispatchSelectDeferredReply(listener, GUILD_A, OWNER_A, ADMIN_A, true,
                     removeMenu.getCustomId(), List.of("rew-bonus"));
-            assertTrue(removeReply.contains("Removed check-in reward"), removeReply);
+            assertTrue(removeReply.contains("Removed tracked reward"), removeReply);
 
             var deletedHttp = ownerA.delete(app.publicUri(basePath + "/rew-daily?enrollment="
-                    + enrollmentA + "&streamerBindingId=" + bindingIdA));
+                    + enrollmentA + "&streamerBindingId=" + bindingIdA + "&version=" + dailyVersion));
             assertEquals(200, deletedHttp.statusCode(), deletedHttp::body);
             assertEquals(0, JSON.readTree(deletedHttp.body()).path("configuredRewards").size());
+
+            ActionRow firstRow = dispatchSlashComponents(listener, GUILD_A, OWNER_A, ADMIN_A, true, "add", "FIRST");
+            StringSelectMenu firstMenu = (StringSelectMenu) firstRow.getComponents().getFirst();
+            String injectedSelection = dispatchSelectReply(listener, GUILD_A, OWNER_A, ADMIN_A, true,
+                    firstMenu.getCustomId(), List.of("another-streamers-reward"));
+            assertTrue(injectedSelection.contains("selection is no longer valid"), injectedSelection);
+            String revokedAdmin = dispatchSelectReply(listener, GUILD_A, OWNER_A, ADMIN_A, false,
+                    firstMenu.getCustomId(), List.of("rew-daily"));
+            assertTrue(revokedAdmin.contains("Only the guild owner or a Discord administrator"), revokedAdmin);
+            String firstReply = dispatchSelectDeferredReply(listener, GUILD_A, OWNER_A, ADMIN_A, true,
+                    firstMenu.getCustomId(), List.of("rew-daily"));
+            assertTrue(firstReply.startsWith("Setup complete! Added leaderboard tracking for this reward."), firstReply);
+            JsonNode first = JSON.readTree(ownerA.get(app.publicUri(basePath)).body()).path("configuredRewards").get(0);
+            assertEquals("FIRST", first.path("mode").asString());
+            assertTrue(first.path("requiredCount").isNull());
+            assertTrue(first.path("durationDays").isNull());
+
+            int firstVersion = first.path("version").asInt();
+            assertEquals(409, ownerA.delete(app.publicUri(basePath + "/rew-daily?enrollment="
+                    + enrollmentA + "&streamerBindingId=" + bindingIdA + "&version=" + dailyVersion)).statusCode());
+
+            ActionRow staleModeRow = dispatchSlashComponents(listener, GUILD_A, OWNER_A, ADMIN_A, true, "edit", "FIRST");
+            StringSelectMenu staleModeMenu = (StringSelectMenu) staleModeRow.getComponents().getFirst();
+            var changedToCheckIn = ownerA.putJson(app.publicUri(basePath + "/rew-daily"), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", bindingIdA, "version", firstVersion,
+                    "mode", "CHECK_IN", "requiredCount", 4, "durationDays", 8));
+            assertEquals(200, changedToCheckIn.statusCode(), changedToCheckIn::body);
+            String staleModeReply = dispatchSelectDeferredReply(listener, GUILD_A, OWNER_A, ADMIN_A, true,
+                    staleModeMenu.getCustomId(), List.of("rew-daily"));
+            assertTrue(staleModeReply.contains("changed"), staleModeReply);
+            ActionRow switchRow = dispatchSlashComponents(listener, GUILD_A, OWNER_A, ADMIN_A, true, "edit", "FIRST");
+            StringSelectMenu switchMenu = (StringSelectMenu) switchRow.getComponents().getFirst();
+            String switchReply = dispatchSelectDeferredReply(listener, GUILD_A, OWNER_A, ADMIN_A, true,
+                    switchMenu.getCustomId(), List.of("rew-daily"));
+            assertTrue(switchReply.contains("FIRST / Leaderboard"), switchReply);
+            JsonNode switched = JSON.readTree(ownerA.get(app.publicUri(basePath)).body()).path("configuredRewards").get(0);
+            assertEquals("FIRST", switched.path("mode").asString());
+            assertTrue(switched.path("requiredCount").isNull());
+            assertTrue(switched.path("durationDays").isNull());
         }
     }
 
@@ -697,7 +758,7 @@ class TwitchCheckInIntegrationTest {
             assertEquals(1, deletedView.path("configuredRewards").size());
             assertTrue(deletedView.path("configuredRewards").get(0).path("missingOnTwitch").asBoolean());
             assertEquals(200, ownerA.putJson(app.publicUri(basePath + "/rew-1"), Map.of(
-                    "enrollment", enrollmentA, "version", 1, "requiredCount", 6, "durationDays", 10)).statusCode());
+                    "enrollment", enrollmentA, "streamerBindingId", bindingId, "version", 1, "requiredCount", 6, "durationDays", 10)).statusCode());
 
             // 2. Non-Affiliate 403 surfaces cleanly on GET, POST, and Discord /twitch checkin add.
             providers.twitchCustomRewardsStatusByBroadcasterId.put("5002", 403);
@@ -705,7 +766,7 @@ class TwitchCheckInIntegrationTest {
             assertEquals("NOT_AFFILIATE", nonAffGet.path("catalogStatus").asString());
             assertEquals(1, nonAffGet.path("configuredRewards").size());
             var nonAffPost = ownerA.postJson(app.publicUri(basePath), Map.of(
-                    "enrollment", enrollmentA, "rewardId", "rew-2", "requiredCount", 5, "durationDays", 7));
+                    "enrollment", enrollmentA, "streamerBindingId", bindingId, "rewardId", "rew-2", "requiredCount", 5, "durationDays", 7));
             assertEquals(409, nonAffPost.statusCode());
             assertEquals("not_affiliate", JSON.readTree(nonAffPost.body()).path("code").asString());
             String discordNonAff = dispatchSlashReply(listener, GUILD_A, OWNER_A, OWNER_A, true, "add");
@@ -727,7 +788,7 @@ class TwitchCheckInIntegrationTest {
             JsonNode reauthGet = JSON.readTree(ownerA.get(app.publicUri(basePath)).body());
             assertEquals("REAUTHORIZATION_REQUIRED", reauthGet.path("catalogStatus").asString());
             var reauthPost = ownerA.postJson(app.publicUri(basePath), Map.of(
-                    "enrollment", enrollmentA, "rewardId", "rew-2", "requiredCount", 5, "durationDays", 7));
+                    "enrollment", enrollmentA, "streamerBindingId", bindingId, "rewardId", "rew-2", "requiredCount", 5, "durationDays", 7));
             assertEquals(409, reauthPost.statusCode());
             assertEquals("reauthorization_required", JSON.readTree(reauthPost.body()).path("code").asString());
         }
@@ -747,11 +808,12 @@ class TwitchCheckInIntegrationTest {
 
         String webhookSecret;
         String enrollmentA;
+        UUID bindingId;
         try (var app = startApp()) {
             var admin = configureInstallation(app);
             var ownerA = signIn(app, OWNER_A);
             enrollmentA = enrollGuild(app, ownerA, GUILD_A);
-            UUID bindingId = linkAndConfirm(app, ownerA, "link", "code-s5001");
+            bindingId = linkAndConfirm(app, ownerA, "link", "code-s5001");
             assignChatAndConfirm(app, ownerA, "chat/streamer", "code-s5001");
 
             // EventSub subscription reconciled for channel.channel_points_custom_reward_redemption.add.
@@ -763,7 +825,7 @@ class TwitchCheckInIntegrationTest {
             String basePath = "/dashboard/api/guilds/" + GUILD_A + "/settings/twitch/check-in";
             assertEquals(200, ownerA.postJson(app.publicUri(basePath), Map.of(
                     "enrollment", enrollmentA, "streamerBindingId", bindingId.toString(),
-                    "rewardId", "rew-checkin", "requiredCount", 5, "durationDays", 7)).statusCode());
+                    "rewardId", "rew-checkin", "mode", "FIRST")).statusCode());
 
             webhookSecret = app.context.getBean(InstallationConfigurationService.class)
                     .twitchEventSubSettings().webhookSecret();
@@ -893,6 +955,7 @@ class TwitchCheckInIntegrationTest {
 
             JsonNode afterRestart = JSON.readTree(ownerA.get(restarted.publicUri(basePath)).body());
             assertEquals(1, afterRestart.path("configuredRewards").size());
+            assertEquals("FIRST", afterRestart.path("configuredRewards").get(0).path("mode").asString());
             assertEquals(6, redemptions.findCount("5001", "rew-checkin", "u1"));
 
             // Replaying pre-restart redemption ID with new EventSub message ID is STILL deduplicated.
@@ -911,15 +974,50 @@ class TwitchCheckInIntegrationTest {
             assertTrue(providers.twitchChatRequests().getFirst().body()
                     .contains("@Alice has redeemed \\\"Daily Check-In\\\" 7 times!"));
 
-            // 8. Removing check-in reward stops future counting while retaining historical count (7).
+            // 8. Removing FIRST tracking stops future counting while retaining historical count (7).
             assertEquals(200, ownerA.delete(restarted.publicUri(basePath + "/rew-checkin?enrollment="
-                    + enrollmentA)).statusCode());
+                    + enrollmentA + "&streamerBindingId=" + bindingId + "&version="
+                    + rewardVersion(afterRestart, "rew-checkin"))).statusCode());
             providers.clearTwitchChatRequests();
             sendRedemptionWebhook(restarted, webhookSecret, "msg-7", "red-7", "5001", "rew-checkin",
                     "Daily Check-In", "u1", "alice", "Alice");
             outboxWorker.processOnce();
             assertEquals(7, redemptions.findCount("5001", "rew-checkin", "u1"));
             assertEquals(0, providers.twitchChatRequests().size());
+
+            clock.advance(Duration.ofSeconds(1));
+            String rewardPath = basePath + "/rew-checkin";
+            var readded = ownerA.postJson(restarted.publicUri(basePath), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", bindingId, "rewardId", "rew-checkin",
+                    "mode", "CHECK_IN", "requiredCount", 2, "durationDays", 5));
+            assertEquals(200, readded.statusCode(), readded::body);
+            int checkInVersion = rewardVersion(JSON.readTree(readded.body()), "rew-checkin");
+            assertEquals(List.of(new RankedCount("u1", 7)), redemptions.findRanking("5001", "rew-checkin", 10));
+
+            sendRedemptionWebhook(restarted, webhookSecret, "msg-8", "red-8", "5001", "rew-checkin",
+                    "Daily Check-In", "u1", "alice", "Alice");
+            sendRedemptionWebhook(restarted, webhookSecret, "msg-9", "red-9", "5001", "rew-checkin",
+                    "Daily Check-In", "u2", "bob", "Bob");
+            assertEquals(List.of(new RankedCount("u1", 8), new RankedCount("u2", 1)),
+                    redemptions.findRanking("5001", "rew-checkin", 10));
+
+            var switched = ownerA.putJson(restarted.publicUri(rewardPath), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", bindingId,
+                    "version", checkInVersion, "mode", "FIRST"));
+            assertEquals(200, switched.statusCode(), switched::body);
+            var duplicateAdd = ownerA.postJson(restarted.publicUri(basePath), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", bindingId, "rewardId", "rew-checkin",
+                    "mode", "CHECK_IN", "requiredCount", 1, "durationDays", 1));
+            assertEquals(409, duplicateAdd.statusCode(), duplicateAdd::body);
+            int firstVersion = rewardVersion(JSON.readTree(switched.body()), "rew-checkin");
+            var backToCheckIn = ownerA.putJson(restarted.publicUri(rewardPath), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", bindingId, "version", firstVersion,
+                    "mode", "CHECK_IN", "requiredCount", 2, "durationDays", 5));
+            assertEquals(200, backToCheckIn.statusCode(), backToCheckIn::body);
+            sendRedemptionWebhook(restarted, webhookSecret, "msg-r9", "red-9", "5001", "rew-checkin",
+                    "Daily Check-In", "u2", "bob", "Bob");
+            assertEquals(List.of(new RankedCount("u1", 8), new RankedCount("u2", 1)),
+                    redemptions.findRanking("5001", "rew-checkin", 10));
         }
     }
 
@@ -956,10 +1054,15 @@ class TwitchCheckInIntegrationTest {
             String pathB = "/dashboard/api/guilds/" + GUILD_B + "/settings/twitch/check-in";
             assertEquals(200, ownerA.postJson(app.publicUri(pathA), Map.of(
                     "enrollment", enrollmentA, "streamerBindingId", bindingA.toString(),
-                    "rewardId", "same-rew-id", "requiredCount", 5, "durationDays", 7)).statusCode());
+                    "rewardId", "same-rew-id", "mode", "FIRST")).statusCode());
             assertEquals(200, ownerB.postJson(app.publicUri(pathB), Map.of(
                     "enrollment", enrollmentB, "streamerBindingId", bindingB.toString(),
                     "rewardId", "same-rew-id", "requiredCount", 10, "durationDays", 14)).statusCode());
+
+            assertEquals("FIRST", JSON.readTree(ownerA.get(app.publicUri(pathA)).body())
+                    .path("configuredRewards").get(0).path("mode").asString());
+            assertEquals("CHECK_IN", JSON.readTree(ownerB.get(app.publicUri(pathB)).body())
+                    .path("configuredRewards").get(0).path("mode").asString());
 
             String webhookSecret = app.context.getBean(InstallationConfigurationService.class)
                     .twitchEventSubSettings().webhookSecret();
@@ -1037,6 +1140,9 @@ class TwitchCheckInIntegrationTest {
             JsonNode viewC = JSON.readTree(ownerA.get(app.publicUri(pathA)).body());
             assertEquals("7001", viewC.path("streamer").path("twitchUserId").asString());
             assertEquals(0, viewC.path("configuredRewards").size());
+            assertEquals(409, ownerA.postJson(app.publicUri(pathA), Map.of(
+                    "enrollment", enrollmentA, "streamerBindingId", bindingA,
+                    "rewardId", "same-rew-id", "mode", "FIRST")).statusCode());
             assertEquals(200, ownerA.postJson(app.publicUri(pathA), Map.of(
                     "enrollment", enrollmentA, "streamerBindingId", bindingC.toString(),
                     "rewardId", "same-rew-id", "requiredCount", 4, "durationDays", 5)).statusCode());
@@ -1224,9 +1330,28 @@ class TwitchCheckInIntegrationTest {
         return captor.getValue().iterator().next();
     }
 
+    private static int rewardVersion(JsonNode view, String rewardId) {
+        for (JsonNode reward : view.path("configuredRewards")) {
+            if (rewardId.equals(reward.path("rewardId").asString())) {
+                return reward.path("version").asInt();
+            }
+        }
+        throw new AssertionError("Reward missing from settings: " + rewardId);
+    }
+
     private static ActionRow dispatchSlashComponents(DiscordListener listener, String guildId, String ownerId,
                                                      String actorId, boolean isAdmin, String subcommand) {
+        return dispatchSlashComponents(listener, guildId, ownerId, actorId, isAdmin, subcommand, null);
+    }
+
+    private static ActionRow dispatchSlashComponents(DiscordListener listener, String guildId, String ownerId,
+                                                     String actorId, boolean isAdmin, String subcommand, String mode) {
         var event = mockSlashEvent(guildId, ownerId, actorId, isAdmin, subcommand);
+        if (mode != null) {
+            var option = mock(OptionMapping.class);
+            when(option.getAsString()).thenReturn(mode);
+            when(event.getOption("mode")).thenReturn(option);
+        }
         var hook = mock(InteractionHook.class);
         var deferAction = mock(ReplyCallbackAction.class);
         @SuppressWarnings("unchecked")

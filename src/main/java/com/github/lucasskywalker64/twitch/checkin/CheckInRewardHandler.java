@@ -24,6 +24,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.Remove
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.SettingsView;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerState;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerSummary;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.ActiveStreamerContext;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.ChatStateRow;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.CheckInRewardRecord;
@@ -128,11 +129,9 @@ public class CheckInRewardHandler {
         if (rewardId.isEmpty() || rewardId.length() > CheckInConstants.MAX_REWARD_ID_LENGTH) {
             return invalidRewardId();
         }
-        if (command.requiredCount() < 1) {
-            return invalidRequiredCount();
-        }
-        if (command.durationDays() < 1) {
-            return invalidDurationDays();
+        var validation = validateModeSettings(command.mode(), command.requiredCount(), command.durationDays());
+        if (validation != null) {
+            return validation;
         }
 
         Inspection authorized = authorizeBeforeTx(
@@ -192,13 +191,17 @@ public class CheckInRewardHandler {
                     "Selected Twitch Channel Points reward was not found for the connected streamer.");
         }
 
-        UUID expectedBindingId = command.expectedStreamerBindingId() != null
-                ? command.expectedStreamerBindingId()
-                : streamer.bindingId();
+        // The Twitch catalog request can outlast the initial Discord ownership lookup.
+        Inspection stillAuthorized = authorizeBeforeTx(
+                command.actor(), command.guildId(), command.expectedEnrollment(), directory);
+        if (stillAuthorized instanceof Inspection.Rejected(var outcome)) {
+            return outcome;
+        }
+        String currentGuildOwnerId = ((Inspection.Valid) stillAuthorized).guild().ownerId();
 
         SnapshotOutcome written = runBounded(writeTx, () -> {
             TxAuth verified = verifyInTransaction(
-                    command.actor(), command.guildId(), command.expectedEnrollment(), liveGuildOwnerId, true);
+                    command.actor(), command.guildId(), command.expectedEnrollment(), currentGuildOwnerId, true);
             if (verified instanceof TxAuth.Rejected(var outcome)) {
                 return new SnapshotOutcome.Rejected(outcome);
             }
@@ -211,10 +214,10 @@ public class CheckInRewardHandler {
                 return new SnapshotOutcome.Rejected(noActiveStreamer());
             }
             var currentStreamer = currentStreamerOpt.get();
-            if (!currentStreamer.bindingId().equals(expectedBindingId)) {
+            if (!currentStreamer.bindingId().equals(command.expectedStreamerBindingId())) {
                 return new SnapshotOutcome.Rejected(streamerChanged());
             }
-            if (rewards.findByBroadcasterAndReward(currentStreamer.twitchUserId(), selected.id()).isPresent()) {
+            if (rewards.lockReward(currentStreamer.twitchUserId(), selected.id()).isPresent()) {
                 return new SnapshotOutcome.Rejected(alreadyConfigured());
             }
             if (rewards.countByBroadcaster(currentStreamer.twitchUserId())
@@ -226,6 +229,7 @@ public class CheckInRewardHandler {
                     currentStreamer.twitchUserId(),
                     selected.id(),
                     selected.title(),
+                    command.mode(),
                     command.requiredCount(),
                     command.durationDays(),
                     now)) {
@@ -255,11 +259,9 @@ public class CheckInRewardHandler {
         if (rewardId.isEmpty() || rewardId.length() > CheckInConstants.MAX_REWARD_ID_LENGTH) {
             return invalidRewardId();
         }
-        if (command.requiredCount() < 1) {
-            return invalidRequiredCount();
-        }
-        if (command.durationDays() < 1) {
-            return invalidDurationDays();
+        var validation = validateModeSettings(command.mode(), command.requiredCount(), command.durationDays());
+        if (validation != null) {
+            return validation;
         }
 
         Inspection authorized = authorizeBeforeTx(
@@ -284,32 +286,18 @@ public class CheckInRewardHandler {
                 return new SnapshotOutcome.Rejected(noActiveStreamer());
             }
             var currentStreamer = currentStreamerOpt.get();
-            if (command.expectedStreamerBindingId() != null
-                    && !command.expectedStreamerBindingId().equals(currentStreamer.bindingId())) {
+            if (!command.expectedStreamerBindingId().equals(currentStreamer.bindingId())) {
                 return new SnapshotOutcome.Rejected(streamerChanged());
             }
-            var existingOpt = rewards.findByBroadcasterAndReward(currentStreamer.twitchUserId(), rewardId);
+            var existingOpt = rewards.lockReward(currentStreamer.twitchUserId(), rewardId);
             if (existingOpt.isEmpty()) {
                 return new SnapshotOutcome.Rejected(rewardNotConfigured());
             }
             var existing = existingOpt.get();
-            if (command.expectedVersion() != null && command.expectedVersion() != existing.version()) {
+            if (command.expectedVersion() != existing.version()) {
                 return new SnapshotOutcome.Rejected(staleSettings());
             }
-            boolean updated = rewards.update(
-                    currentStreamer.twitchUserId(),
-                    rewardId,
-                    null,
-                    command.requiredCount(),
-                    command.durationDays(),
-                    command.expectedVersion(),
-                    clock.instant());
-            if (!updated) {
-                return new SnapshotOutcome.Rejected(
-                        rewards.findByBroadcasterAndReward(currentStreamer.twitchUserId(), rewardId).isPresent()
-                                ? staleSettings()
-                                : rewardNotConfigured());
-            }
+            rewards.update(existing, command.mode(), command.requiredCount(), command.durationDays(), clock.instant());
             return new SnapshotOutcome.Loaded(loadDbSnapshot(command.guildId(), auth.enrollment(), auth.accountId()));
         }, () -> new SnapshotOutcome.Rejected(storageUnavailable()));
         if (written instanceof SnapshotOutcome.Rejected(var outcome)) {
@@ -352,13 +340,18 @@ public class CheckInRewardHandler {
                 return new SnapshotOutcome.Rejected(noActiveStreamer());
             }
             var currentStreamer = currentStreamerOpt.get();
-            if (command.expectedStreamerBindingId() != null
-                    && !command.expectedStreamerBindingId().equals(currentStreamer.bindingId())) {
+            if (!command.expectedStreamerBindingId().equals(currentStreamer.bindingId())) {
                 return new SnapshotOutcome.Rejected(streamerChanged());
             }
-            if (!rewards.delete(currentStreamer.twitchUserId(), rewardId)) {
+            var existingOpt = rewards.lockReward(currentStreamer.twitchUserId(), rewardId);
+            if (existingOpt.isEmpty()) {
                 return new SnapshotOutcome.Rejected(rewardNotConfigured());
             }
+            var existing = existingOpt.get();
+            if (command.expectedVersion() != existing.version()) {
+                return new SnapshotOutcome.Rejected(staleSettings());
+            }
+            rewards.delete(currentStreamer.twitchUserId(), rewardId);
             return new SnapshotOutcome.Loaded(loadDbSnapshot(command.guildId(), auth.enrollment(), auth.accountId()));
         }, () -> new SnapshotOutcome.Rejected(storageUnavailable()));
         if (written instanceof SnapshotOutcome.Rejected(var outcome)) {
@@ -482,7 +475,7 @@ public class CheckInRewardHandler {
             case TokenResult.Paused _ -> new CatalogFetch(CatalogStatus.TWITCH_DISABLED,
                     "Twitch integration is currently disabled by the installation administrator.", List.of());
             case TokenResult.ReauthorizationRequired _ -> new CatalogFetch(CatalogStatus.REAUTHORIZATION_REQUIRED,
-                    "Primary Twitch streamer authorization expired or was revoked. Reauthorize to manage check-in rewards.",
+                    "Primary Twitch streamer authorization expired or was revoked. Reauthorize to manage tracked rewards.",
                     List.of());
             case TokenResult.NotFound _ -> new CatalogFetch(CatalogStatus.NO_STREAMER,
                     "No active primary Twitch streamer grant was found.", List.of());
@@ -526,6 +519,7 @@ public class CheckInRewardHandler {
                     return new ConfiguredRewardView(
                             rec.rewardId(),
                             title,
+                            rec.mode(),
                             rec.requiredCount(),
                             rec.durationDays(),
                             rec.version(),
@@ -571,14 +565,14 @@ public class CheckInRewardHandler {
     }
 
     private static @Nullable GuildOperationOutcome<SettingsView> validateMutableStreamer(
-            DbSnapshot snapshot, @Nullable UUID expectedStreamerBindingId) {
+            DbSnapshot snapshot, UUID expectedStreamerBindingId) {
         if (snapshot.streamerState() == StreamerState.TRANSITIONING) {
             return streamerTransitioning();
         }
         if (snapshot.streamerState() != StreamerState.ACTIVE || snapshot.streamer() == null) {
             return noActiveStreamer();
         }
-        if (expectedStreamerBindingId != null && !expectedStreamerBindingId.equals(snapshot.streamer().bindingId())) {
+        if (!expectedStreamerBindingId.equals(snapshot.streamer().bindingId())) {
             return streamerChanged();
         }
         return null;
@@ -593,7 +587,7 @@ public class CheckInRewardHandler {
         }
         if (chat == null) {
             return new ChatSummary(ChatStatus.NOT_CONFIGURED,
-                    "No Twitch chat account is assigned. Check-in counts are still recorded, "
+                    "No Twitch chat account is assigned. Redemption counts are still recorded, "
                             + "but chat responses require an assigned chat account.");
         }
         if (chat.mode() == ChatAssignments.ChatMode.SHARED && !Boolean.TRUE.equals(chat.sharedEnabled())) {
@@ -801,6 +795,24 @@ public class CheckInRewardHandler {
                 "invalid_reward", "Select a valid Twitch Channel Points reward.");
     }
 
+    private static @Nullable GuildOperationOutcome<SettingsView> validateModeSettings(
+            TrackingMode mode, @Nullable Integer requiredCount, @Nullable Integer durationDays) {
+        if (mode == TrackingMode.FIRST) {
+            if (requiredCount != null || durationDays != null) {
+                return new GuildOperationOutcome.ValidationFailed<>(
+                        "unexpected_vip_settings", "FIRST tracking does not accept a threshold or VIP duration.");
+            }
+            return null;
+        }
+        if (requiredCount == null || requiredCount < 1) {
+            return invalidRequiredCount();
+        }
+        if (durationDays == null || durationDays < 1) {
+            return invalidDurationDays();
+        }
+        return null;
+    }
+
     private static GuildOperationOutcome<SettingsView> invalidRequiredCount() {
         return new GuildOperationOutcome.ValidationFailed<>(
                 "invalid_required_count", "Required redemptions must be at least 1.");
@@ -815,14 +827,14 @@ public class CheckInRewardHandler {
         return new GuildOperationOutcome.Conflict<>(
                 GuildOperationOutcome.Conflict.Reason.NOT_CONFIGURED,
                 "no_active_streamer",
-                "Connect an active primary Twitch streamer before configuring check-in rewards.");
+                "Connect an active primary Twitch streamer before configuring tracked rewards.");
     }
 
     private static GuildOperationOutcome<SettingsView> streamerTransitioning() {
         return new GuildOperationOutcome.Conflict<>(
                 GuildOperationOutcome.Conflict.Reason.STALE_SETTINGS,
                 "streamer_transitioning",
-                "Wait for the primary Twitch streamer transition to finish before changing check-in rewards.");
+                "Wait for the primary Twitch streamer transition to finish before changing tracked rewards.");
     }
 
     private static GuildOperationOutcome<SettingsView> streamerChanged() {
@@ -836,7 +848,7 @@ public class CheckInRewardHandler {
         return new GuildOperationOutcome.Conflict<>(
                 GuildOperationOutcome.Conflict.Reason.NOT_CONFIGURED,
                 "reauthorization_required",
-                "Reauthorize the primary Twitch streamer with Channel Points redemption permission to manage check-in rewards.");
+                "Reauthorize the primary Twitch streamer with Channel Points redemption permission to manage tracked rewards.");
     }
 
     private static GuildOperationOutcome<SettingsView> notAffiliate() {
@@ -850,7 +862,7 @@ public class CheckInRewardHandler {
         return new GuildOperationOutcome.Conflict<>(
                 GuildOperationOutcome.Conflict.Reason.ALREADY_CONFIGURED,
                 "already_configured",
-                "That reward is already configured as a check-in reward.");
+                "That reward is already configured for tracking.");
     }
 
     private static GuildOperationOutcome<SettingsView> rewardLimitReached() {
@@ -858,14 +870,14 @@ public class CheckInRewardHandler {
                 GuildOperationOutcome.Conflict.Reason.ALREADY_CONFIGURED,
                 "reward_limit_reached",
                 "At most " + CheckInRewardRepository.MAX_REWARDS_PER_BROADCASTER
-                        + " check-in rewards can be configured per streamer. Remove unused or deleted rewards first.");
+                        + " tracked rewards can be configured per streamer. Remove unused or deleted rewards first.");
     }
 
     private static GuildOperationOutcome<SettingsView> ownershipChanged() {
         return new GuildOperationOutcome.Forbidden<>(
                 GuildOperationOutcome.Forbidden.Reason.NOT_OWNER,
                 "guild_ownership_changed",
-                "Guild ownership changed since enrollment. Detach or release the guild before managing Twitch check-in rewards.");
+                "Guild ownership changed since enrollment. Detach or release the guild before managing Twitch tracked rewards.");
     }
 
     private static GuildOperationOutcome<SettingsView> rewardNotConfigured() {
@@ -879,7 +891,7 @@ public class CheckInRewardHandler {
         return new GuildOperationOutcome.Conflict<>(
                 GuildOperationOutcome.Conflict.Reason.STALE_SETTINGS,
                 "stale_settings",
-                "Check-in reward settings changed. Reload and try again.");
+                "Reward tracking settings changed. Reload and try again.");
     }
 
     private static GuildOperationOutcome<SettingsView> staleSession() {
@@ -890,14 +902,14 @@ public class CheckInRewardHandler {
         return new GuildOperationOutcome.Forbidden<>(
                 GuildOperationOutcome.Forbidden.Reason.NOT_OWNER,
                 "not_guild_owner",
-                "Only the current guild owner can manage Twitch check-in rewards from the dashboard.");
+                "Only the current guild owner can manage Twitch tracked rewards from the dashboard.");
     }
 
     private static GuildOperationOutcome<SettingsView> notAuthorized() {
         return new GuildOperationOutcome.Forbidden<>(
                 GuildOperationOutcome.Forbidden.Reason.NOT_AUTHORIZED,
                 "not_guild_administrator",
-                "Only the guild owner or a Discord administrator can manage Twitch check-in rewards.");
+                "Only the guild owner or a Discord administrator can manage Twitch tracked rewards.");
     }
 
     private static GuildOperationOutcome<SettingsView> notEnrolled() {
@@ -911,7 +923,7 @@ public class CheckInRewardHandler {
         return new GuildOperationOutcome.Conflict<>(
                 GuildOperationOutcome.Conflict.Reason.BOT_ABSENT,
                 "bot_absent",
-                "Bot is not installed in this guild. Invite it again to manage Twitch check-in rewards.");
+                "Bot is not installed in this guild. Invite it again to manage Twitch tracked rewards.");
     }
 
     private static GuildOperationOutcome<SettingsView> guildNotActive() {

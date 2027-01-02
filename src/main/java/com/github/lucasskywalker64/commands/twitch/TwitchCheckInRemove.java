@@ -11,6 +11,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardHandler;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.ListQuery;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.SettingsView;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerState;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
@@ -37,7 +38,7 @@ public class TwitchCheckInRemove implements SubcommandModule {
     @Override
     public CommandDefinition definition() {
         return new CommandDefinition(TwitchAdd.ROOT, TwitchCheckInList.GROUP,
-                new SubcommandData("remove", "Remove a configured Twitch check-in reward (retains historical counts)"));
+                new SubcommandData("remove", "Remove a tracked Twitch reward (retains historical counts)"));
     }
 
     @Override
@@ -59,35 +60,35 @@ public class TwitchCheckInRemove implements SubcommandModule {
                                                SettingsView view) {
         if (view.streamerState() == StreamerState.NONE || view.streamer() == null) {
             return hook.editOriginal(
-                    "Connect an active primary Twitch streamer in the public dashboard before removing check-in rewards.")
+                    "Connect an active primary Twitch streamer in the public dashboard before removing reward tracking.")
                     .submit();
         }
         if (view.streamerState() == StreamerState.TRANSITIONING) {
             return hook.editOriginal(
-                    "Wait for the primary Twitch streamer transition to finish before removing check-in rewards.")
+                    "Wait for the primary Twitch streamer transition to finish before removing reward tracking.")
                     .submit();
         }
         if (view.configuredRewards().isEmpty()) {
-            return hook.editOriginal("No check-in rewards are configured for **" + view.streamer().login() + "**.")
+            return hook.editOriginal("No rewards are configured for tracking for **" + view.streamer().login() + "**.")
                     .submit();
         }
         List<RewardChoice> choices = view.configuredRewards().stream()
                 .map(r -> new RewardChoice(
                         r.rewardId(),
                         r.title(),
-                        "Threshold: " + r.requiredCount() + ", VIP: " + r.durationDays() + "d"
+                        TwitchCheckInInteractionHandler.describeMode(r.mode(), r.requiredCount(), r.durationDays())
                                 + (r.missingOnTwitch() ? " (deleted on Twitch)" : ""),
                         r.requiredCount(),
                         r.durationDays(),
                         r.version()))
                 .toList();
         var rows = interactions.createSelectPrompt(
-                Action.REMOVE, context.guildId(), context.actorId(), view.enrollment(),
-                view.streamer().bindingId(), choices, "Choose a check-in reward to remove");
+                Action.REMOVE, TrackingMode.CHECK_IN, context.guildId(), context.actorId(), view.enrollment(),
+                view.streamer().bindingId(), choices, "Choose a tracked reward to remove");
         if (rows.isEmpty()) {
-            return hook.editOriginal("Too many check-in prompts are active right now. Try again shortly.").submit();
+            return hook.editOriginal("Too many reward tracking prompts are active right now. Try again shortly.").submit();
         }
-        return hook.editOriginal("Select a configured check-in reward to remove (historical totals are retained):")
+        return hook.editOriginal("Select a tracked reward to remove (historical totals are retained):")
                 .setComponents(rows)
                 .submit();
     }

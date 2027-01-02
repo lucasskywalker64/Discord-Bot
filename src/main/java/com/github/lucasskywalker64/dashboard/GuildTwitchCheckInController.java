@@ -10,6 +10,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.EditCo
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.ListQuery;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.RemoveCommand;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.SettingsView;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
 import jakarta.servlet.http.HttpServletRequest;
 import org.jspecify.annotations.Nullable;
 import org.springframework.http.HttpStatus;
@@ -37,7 +38,7 @@ import java.util.UUID;
 class GuildTwitchCheckInController {
 
     private static final Set<String> FORBIDDEN_PROVIDER_PARAMS = Set.of(
-            "broadcasterId", "broadcasterUserId", "twitchUserId", "streamerId", "providerId", "accountId");
+            "broadcasterId", "broadcasterUserId", "twitchUserId", "streamerId", "providerId", "accountId", "guildId");
 
     private final CheckInRewardHandler handler;
     private final CheckInGuildDirectory directory;
@@ -51,7 +52,7 @@ class GuildTwitchCheckInController {
     ResponseEntity<?> list(@AuthenticationPrincipal Principal principal,
                            @PathVariable String guildId,
                            HttpServletRequest servletRequest) {
-        if (hasForbiddenProviderQueryParam(servletRequest)) {
+        if (hasForbiddenProviderQueryParam(servletRequest, false)) {
             return forbiddenProviderId();
         }
         return respond(handler.list(new ListQuery(actor(principal), guildId), directory));
@@ -62,14 +63,19 @@ class GuildTwitchCheckInController {
                           @PathVariable String guildId,
                           @RequestBody AddRequest request,
                           HttpServletRequest servletRequest) {
-        if (hasForbiddenProviderQueryParam(servletRequest) || (request != null && request.hasProviderId())) {
+        if (hasForbiddenProviderQueryParam(servletRequest, false) || (request != null && request.hasProviderId())) {
             return forbiddenProviderId();
         }
-        if (request == null || request.enrollment() == null || request.rewardId() == null
-                || request.requiredCount() == null || request.durationDays() == null) {
+        if (request == null || request.enrollment() == null || request.streamerBindingId() == null
+                || request.rewardId() == null) {
             return ResponseEntity.badRequest().body(new ErrorBody(
                     "invalid_request",
-                    "Enrollment, reward, required redemptions, and VIP duration in days are required."));
+                    "Enrollment, streamer binding, and reward are required."));
+        }
+        TrackingMode mode = parseMode(request.mode());
+        if (mode == null) {
+            return ResponseEntity.badRequest().body(new ErrorBody(
+                    "invalid_tracking_mode", "Choose either FIRST or Check-in tracking."));
         }
         return respond(handler.add(new AddCommand(
                 actor(principal),
@@ -77,6 +83,7 @@ class GuildTwitchCheckInController {
                 request.enrollment(),
                 request.streamerBindingId(),
                 request.rewardId(),
+                mode,
                 request.requiredCount(),
                 request.durationDays()), directory));
     }
@@ -87,14 +94,19 @@ class GuildTwitchCheckInController {
                            @PathVariable String rewardId,
                            @RequestBody EditRequest request,
                            HttpServletRequest servletRequest) {
-        if (hasForbiddenProviderQueryParam(servletRequest) || (request != null && request.hasProviderId())) {
+        if (hasForbiddenProviderQueryParam(servletRequest, false) || (request != null && request.hasProviderId())) {
             return forbiddenProviderId();
         }
-        if (request == null || request.enrollment() == null || request.version() == null
-                || request.requiredCount() == null || request.durationDays() == null) {
+        if (request == null || request.enrollment() == null || request.streamerBindingId() == null
+                || request.version() == null) {
             return ResponseEntity.badRequest().body(new ErrorBody(
                     "invalid_request",
-                    "Enrollment, version, required redemptions, and VIP duration in days are required."));
+                    "Enrollment, streamer binding, and version are required."));
+        }
+        TrackingMode mode = parseMode(request.mode());
+        if (mode == null) {
+            return ResponseEntity.badRequest().body(new ErrorBody(
+                    "invalid_tracking_mode", "Choose either FIRST or Check-in tracking."));
         }
         return respond(handler.edit(new EditCommand(
                 actor(principal),
@@ -103,6 +115,7 @@ class GuildTwitchCheckInController {
                 request.streamerBindingId(),
                 rewardId,
                 request.version(),
+                mode,
                 request.requiredCount(),
                 request.durationDays()), directory));
     }
@@ -112,10 +125,10 @@ class GuildTwitchCheckInController {
                              @PathVariable String guildId,
                              @PathVariable String rewardId,
                              @RequestParam("enrollment") UUID enrollment,
-                             @RequestParam(value = "streamerBindingId", required = false)
-                             @Nullable UUID streamerBindingId,
+                             @RequestParam UUID streamerBindingId,
+                             @RequestParam int version,
                              HttpServletRequest servletRequest) {
-        if (hasForbiddenProviderQueryParam(servletRequest)) {
+        if (hasForbiddenProviderQueryParam(servletRequest, true)) {
             return forbiddenProviderId();
         }
         return respond(handler.remove(new RemoveCommand(
@@ -123,7 +136,8 @@ class GuildTwitchCheckInController {
                 guildId,
                 enrollment,
                 streamerBindingId,
-                rewardId), directory));
+                rewardId,
+                version), directory));
     }
 
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class})
@@ -132,8 +146,11 @@ class GuildTwitchCheckInController {
                 .body(new ErrorBody("invalid_request", "Invalid request parameters."));
     }
 
-    private static boolean hasForbiddenProviderQueryParam(HttpServletRequest request) {
+    private static boolean hasForbiddenProviderQueryParam(HttpServletRequest request, boolean delete) {
         var params = request.getParameterMap().keySet();
+        if (!delete && params.contains("streamerBindingId")) {
+            return true;
+        }
         for (String forbidden : FORBIDDEN_PROVIDER_PARAMS) {
             if (params.contains(forbidden)) {
                 return true;
@@ -146,6 +163,15 @@ class GuildTwitchCheckInController {
         return ResponseEntity.badRequest().body(new ErrorBody(
                 "client_provider_id_forbidden",
                 "Streamer and account identities are resolved from your session and cannot be supplied by the client."));
+    }
+
+    private static @Nullable TrackingMode parseMode(@Nullable String value) {
+        return switch (value) {
+            case null -> TrackingMode.CHECK_IN;
+            case "CHECK_IN" -> TrackingMode.CHECK_IN;
+            case "FIRST" -> TrackingMode.FIRST;
+            default -> null;
+        };
     }
 
     private static GuildActor.Dashboard actor(Principal principal) {
@@ -192,7 +218,7 @@ class GuildTwitchCheckInController {
                 view.availableRewards().stream().map(r -> new AvailableRewardResponse(
                         r.rewardId(), r.title(), r.cost(), r.enabled(), r.paused(), r.configured())).toList(),
                 view.configuredRewards().stream().map(r -> new ConfiguredRewardResponse(
-                        r.rewardId(), r.title(), r.requiredCount(), r.durationDays(),
+                        r.rewardId(), r.title(), r.mode().name(), r.requiredCount(), r.durationDays(),
                         r.version(), r.missingOnTwitch(), r.twitchEnabled(), r.twitchPaused())).toList());
     }
 
@@ -200,6 +226,7 @@ class GuildTwitchCheckInController {
             @Nullable UUID enrollment,
             @Nullable UUID streamerBindingId,
             @Nullable String rewardId,
+            @Nullable String mode,
             @Nullable Integer requiredCount,
             @Nullable Integer durationDays,
             @Nullable String broadcasterId,
@@ -207,11 +234,12 @@ class GuildTwitchCheckInController {
             @Nullable String twitchUserId,
             @Nullable String streamerId,
             @Nullable String providerId,
-            @Nullable String accountId
+            @Nullable String accountId,
+            @Nullable String guildId
     ) {
         boolean hasProviderId() {
             return broadcasterId != null || broadcasterUserId != null || twitchUserId != null
-                    || streamerId != null || providerId != null || accountId != null;
+                    || streamerId != null || providerId != null || accountId != null || guildId != null;
         }
     }
 
@@ -219,6 +247,7 @@ class GuildTwitchCheckInController {
             @Nullable UUID enrollment,
             @Nullable UUID streamerBindingId,
             @Nullable Integer version,
+            @Nullable String mode,
             @Nullable Integer requiredCount,
             @Nullable Integer durationDays,
             @Nullable String broadcasterId,
@@ -226,11 +255,12 @@ class GuildTwitchCheckInController {
             @Nullable String twitchUserId,
             @Nullable String streamerId,
             @Nullable String providerId,
-            @Nullable String accountId
+            @Nullable String accountId,
+            @Nullable String guildId
     ) {
         boolean hasProviderId() {
             return broadcasterId != null || broadcasterUserId != null || twitchUserId != null
-                    || streamerId != null || providerId != null || accountId != null;
+                    || streamerId != null || providerId != null || accountId != null || guildId != null;
         }
     }
 
@@ -271,8 +301,9 @@ class GuildTwitchCheckInController {
     record ConfiguredRewardResponse(
             String rewardId,
             String title,
-            int requiredCount,
-            int durationDays,
+            String mode,
+            @Nullable Integer requiredCount,
+            @Nullable Integer durationDays,
             int version,
             boolean missingOnTwitch,
             boolean twitchEnabled,

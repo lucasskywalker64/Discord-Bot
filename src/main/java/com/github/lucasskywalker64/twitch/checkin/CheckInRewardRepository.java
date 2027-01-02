@@ -3,10 +3,13 @@ package com.github.lucasskywalker64.twitch.checkin;
 import com.github.lucasskywalker64.twitch.ChatAssignments;
 import com.github.lucasskywalker64.twitch.TwitchCapability;
 import com.github.lucasskywalker64.twitch.TwitchGrants;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
 import org.jspecify.annotations.Nullable;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
@@ -19,6 +22,12 @@ public class CheckInRewardRepository {
 
     public static final int MAX_REWARDS_PER_BROADCASTER = 100;
 
+    private static final String SELECT_REWARD = """
+            SELECT broadcaster_user_id, reward_id, reward_title, mode, required_count, duration_days,
+                   version, created_at, mode_changed_at
+            FROM twitch_checkin_reward
+            """;
+
     private final JdbcTemplate db;
 
     public CheckInRewardRepository(JdbcTemplate db) {
@@ -26,33 +35,31 @@ public class CheckInRewardRepository {
     }
 
     public List<CheckInRewardRecord> findByBroadcaster(String broadcasterUserId) {
-        return db.query("""
-                SELECT broadcaster_user_id, reward_id, reward_title, required_count, duration_days, version
-                FROM twitch_checkin_reward
+        return db.query(SELECT_REWARD + """
                 WHERE broadcaster_user_id = ?
                 ORDER BY LOWER(reward_title) ASC, reward_id ASC
                 LIMIT ?
-                """, (rs, _) -> new CheckInRewardRecord(
-                rs.getString(1),
-                rs.getString(2),
-                rs.getString(3),
-                rs.getInt(4),
-                rs.getInt(5),
-                rs.getInt(6)), broadcasterUserId, MAX_REWARDS_PER_BROADCASTER);
+                """, (rs, _) -> readReward(rs), broadcasterUserId, MAX_REWARDS_PER_BROADCASTER);
     }
 
-    public Optional<CheckInRewardRecord> findByBroadcasterAndReward(String broadcasterUserId, String rewardId) {
-        return db.query("""
-                SELECT broadcaster_user_id, reward_id, reward_title, required_count, duration_days, version
-                FROM twitch_checkin_reward
+    public Optional<CheckInRewardRecord> lockReward(String broadcasterUserId, String rewardId) {
+        return db.query(SELECT_REWARD + """
                 WHERE broadcaster_user_id = ? AND reward_id = ?
-                """, (rs, _) -> new CheckInRewardRecord(
+                FOR UPDATE
+                """, (rs, _) -> readReward(rs), broadcasterUserId, rewardId).stream().findFirst();
+    }
+
+    private static CheckInRewardRecord readReward(ResultSet rs) throws SQLException {
+        return new CheckInRewardRecord(
                 rs.getString(1),
                 rs.getString(2),
                 rs.getString(3),
-                rs.getInt(4),
-                rs.getInt(5),
-                rs.getInt(6)), broadcasterUserId, rewardId).stream().findFirst();
+                TrackingMode.valueOf(rs.getString(4)),
+                rs.getObject(5, Integer.class),
+                rs.getObject(6, Integer.class),
+                rs.getInt(7),
+                rs.getTimestamp(8).toInstant(),
+                rs.getTimestamp(9).toInstant());
     }
 
     public int countByBroadcaster(String broadcasterUserId) {
@@ -65,43 +72,30 @@ public class CheckInRewardRepository {
     }
 
     public boolean insertIfAbsent(String broadcasterUserId, String rewardId, String rewardTitle,
-                                  int requiredCount, int durationDays, Instant now) {
+                                  TrackingMode mode, @Nullable Integer requiredCount,
+                                  @Nullable Integer durationDays, Instant now) {
         Timestamp ts = Timestamp.from(now);
         int inserted = db.update("""
                 INSERT INTO twitch_checkin_reward (
-                    broadcaster_user_id, reward_id, reward_title, required_count, duration_days,
-                    version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                    broadcaster_user_id, reward_id, reward_title, mode, required_count, duration_days,
+                    created_at, updated_at, mode_changed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (broadcaster_user_id, reward_id) DO NOTHING
-                """, broadcasterUserId, rewardId, truncateTitle(rewardTitle), requiredCount, durationDays, ts, ts);
+                """, broadcasterUserId, rewardId, truncateTitle(rewardTitle), mode.name(), requiredCount, durationDays,
+                ts, ts, ts);
         return inserted == 1;
     }
 
-    public boolean update(String broadcasterUserId, String rewardId, @Nullable String refreshedTitle,
-                          int requiredCount, int durationDays, @Nullable Integer expectedVersion, Instant now) {
-        Timestamp ts = Timestamp.from(now);
-        String titleUpdate = refreshedTitle == null ? null : truncateTitle(refreshedTitle);
-        if (expectedVersion != null) {
-            return db.update("""
-                    UPDATE twitch_checkin_reward
-                    SET reward_title = COALESCE(CAST(? AS VARCHAR), reward_title),
-                        required_count = ?,
-                        duration_days = ?,
-                        version = version + 1,
-                        updated_at = ?
-                    WHERE broadcaster_user_id = ? AND reward_id = ? AND version = ?
-                    """, titleUpdate, requiredCount, durationDays, ts,
-                    broadcasterUserId, rewardId, expectedVersion) == 1;
-        }
-        return db.update("""
+    public void update(CheckInRewardRecord reward, TrackingMode mode, @Nullable Integer requiredCount,
+                       @Nullable Integer durationDays, Instant now) {
+        db.update("""
                 UPDATE twitch_checkin_reward
-                SET reward_title = COALESCE(CAST(? AS VARCHAR), reward_title),
-                    required_count = ?,
-                    duration_days = ?,
-                    version = version + 1,
-                    updated_at = ?
+                SET mode = ?, required_count = ?, duration_days = ?, version = DEFAULT,
+                    updated_at = ?, mode_changed_at = ?
                 WHERE broadcaster_user_id = ? AND reward_id = ?
-                """, titleUpdate, requiredCount, durationDays, ts, broadcasterUserId, rewardId) == 1;
+                """, mode.name(), requiredCount, durationDays, Timestamp.from(now),
+                Timestamp.from(reward.mode() == mode ? reward.modeChangedAt() : now),
+                reward.broadcasterUserId(), reward.rewardId());
     }
 
     public void updateTitleIfChanged(String broadcasterUserId, String rewardId, String title, Instant now) {
@@ -113,11 +107,11 @@ public class CheckInRewardRepository {
                 """, truncated, Timestamp.from(now), broadcasterUserId, rewardId, truncated);
     }
 
-    public boolean delete(String broadcasterUserId, String rewardId) {
-        return db.update("""
+    public void delete(String broadcasterUserId, String rewardId) {
+        db.update("""
                 DELETE FROM twitch_checkin_reward
                 WHERE broadcaster_user_id = ? AND reward_id = ?
-                """, broadcasterUserId, rewardId) == 1;
+                """, broadcasterUserId, rewardId);
     }
 
     public Optional<GuildOwnerAccount> findActiveGuildOwner(String guildId, UUID enrollment) {
@@ -330,9 +324,12 @@ public class CheckInRewardRepository {
             String broadcasterUserId,
             String rewardId,
             String rewardTitle,
-            int requiredCount,
-            int durationDays,
-            int version
+            TrackingMode mode,
+            @Nullable Integer requiredCount,
+            @Nullable Integer durationDays,
+            int version,
+            Instant createdAt,
+            Instant modeChangedAt
     ) {}
 
     public record ActiveStreamerContext(

@@ -23,48 +23,64 @@ public final class CheckInRewardOperations {
     public record AddCommand(
             GuildActor actor,
             String guildId,
-            @Nullable UUID expectedEnrollment,
-            @Nullable UUID expectedStreamerBindingId,
+            UUID expectedEnrollment,
+            UUID expectedStreamerBindingId,
             String rewardId,
-            int requiredCount,
-            int durationDays
+            TrackingMode mode,
+            @Nullable Integer requiredCount,
+            @Nullable Integer durationDays
     ) {
         public AddCommand {
             Objects.requireNonNull(actor, "actor");
             Objects.requireNonNull(guildId, "guildId");
             Objects.requireNonNull(rewardId, "rewardId");
+            Objects.requireNonNull(expectedEnrollment, "expectedEnrollment");
+            Objects.requireNonNull(expectedStreamerBindingId, "expectedStreamerBindingId");
+            Objects.requireNonNull(mode, "mode");
         }
     }
 
     public record EditCommand(
             GuildActor actor,
             String guildId,
-            @Nullable UUID expectedEnrollment,
-            @Nullable UUID expectedStreamerBindingId,
+            UUID expectedEnrollment,
+            UUID expectedStreamerBindingId,
             String rewardId,
-            @Nullable Integer expectedVersion,
-            int requiredCount,
-            int durationDays
+            int expectedVersion,
+            TrackingMode mode,
+            @Nullable Integer requiredCount,
+            @Nullable Integer durationDays
     ) {
         public EditCommand {
             Objects.requireNonNull(actor, "actor");
             Objects.requireNonNull(guildId, "guildId");
             Objects.requireNonNull(rewardId, "rewardId");
+            Objects.requireNonNull(expectedEnrollment, "expectedEnrollment");
+            Objects.requireNonNull(expectedStreamerBindingId, "expectedStreamerBindingId");
+            Objects.requireNonNull(mode, "mode");
         }
     }
 
     public record RemoveCommand(
             GuildActor actor,
             String guildId,
-            @Nullable UUID expectedEnrollment,
-            @Nullable UUID expectedStreamerBindingId,
-            String rewardId
+            UUID expectedEnrollment,
+            UUID expectedStreamerBindingId,
+            String rewardId,
+            int expectedVersion
     ) {
         public RemoveCommand {
             Objects.requireNonNull(actor, "actor");
             Objects.requireNonNull(guildId, "guildId");
             Objects.requireNonNull(rewardId, "rewardId");
+            Objects.requireNonNull(expectedEnrollment, "expectedEnrollment");
+            Objects.requireNonNull(expectedStreamerBindingId, "expectedStreamerBindingId");
         }
+    }
+
+    public enum TrackingMode {
+        FIRST,
+        CHECK_IN
     }
 
     public enum StreamerState {
@@ -111,8 +127,9 @@ public final class CheckInRewardOperations {
     public record ConfiguredRewardView(
             String rewardId,
             String title,
-            int requiredCount,
-            int durationDays,
+            TrackingMode mode,
+            @Nullable Integer requiredCount,
+            @Nullable Integer durationDays,
             int version,
             boolean missingOnTwitch,
             boolean twitchEnabled,
