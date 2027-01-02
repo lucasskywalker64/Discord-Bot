@@ -108,7 +108,10 @@ A **Streamer**-scoped Twitch Channel Points custom reward with one tracking mode
 A **Tracked reward** mode that counts every redemption, retains totals in descending order, and sends the ordinary count reply in Twitch chat.
 
 **Check-in reward**:
-A **Tracked reward** in check-in mode with a positive redemption threshold and VIP duration in days.
+A **Tracked reward** in check-in mode with VIP enablement, a positive redemption threshold, and a VIP duration in days.
+
+**Managed VIP**:
+A temporary Twitch channel VIP grant issued and tracked by the bot for one viewer under a specific **Streamer**'s identity with a persisted expiration time. Distinct from an unmanaged VIP granted outside the bot, which the bot never adopts or removes.
 
 **Auto-shoutout list**:
 A **Dashboard account**'s list of Twitch logins eligible for one chat-triggered

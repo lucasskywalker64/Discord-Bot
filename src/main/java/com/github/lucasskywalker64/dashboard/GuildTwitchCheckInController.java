@@ -29,6 +29,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -84,6 +85,7 @@ class GuildTwitchCheckInController {
                 request.streamerBindingId(),
                 request.rewardId(),
                 mode,
+                request.vipEnabled(),
                 request.requiredCount(),
                 request.durationDays()), directory));
     }
@@ -116,6 +118,7 @@ class GuildTwitchCheckInController {
                 rewardId,
                 request.version(),
                 mode,
+                request.vipEnabled(),
                 request.requiredCount(),
                 request.durationDays()), directory));
     }
@@ -202,7 +205,17 @@ class GuildTwitchCheckInController {
                 view.streamer().login(),
                 view.streamer().reauthorizationRequired(),
                 view.streamer().reauthorizationReason(),
-                view.streamer().redemptionsCapabilityReady());
+                view.streamer().redemptionsCapabilityReady(),
+                view.streamer().vipManagementCapabilityReady());
+        VipStatusResponse vipStatus = new VipStatusResponse(
+                view.vipStatus().status().name(),
+                view.vipStatus().detail(),
+                view.vipStatus().activeManagedVipCount(),
+                view.vipStatus().pendingGrantRetries(),
+                view.vipStatus().pendingExpirationRetries(),
+                view.vipStatus().lastFailureCode(),
+                view.vipStatus().lastFailureMessage(),
+                view.vipStatus().lastFailureAt());
         return new SettingsResponse(
                 view.guildId(),
                 view.enrollment(),
@@ -215,10 +228,11 @@ class GuildTwitchCheckInController {
                 view.eventSubError(),
                 view.catalogStatus().name(),
                 view.catalogMessage(),
+                vipStatus,
                 view.availableRewards().stream().map(r -> new AvailableRewardResponse(
                         r.rewardId(), r.title(), r.cost(), r.enabled(), r.paused(), r.configured())).toList(),
                 view.configuredRewards().stream().map(r -> new ConfiguredRewardResponse(
-                        r.rewardId(), r.title(), r.mode().name(), r.requiredCount(), r.durationDays(),
+                        r.rewardId(), r.title(), r.mode().name(), r.vipEnabled(), r.requiredCount(), r.durationDays(),
                         r.version(), r.missingOnTwitch(), r.twitchEnabled(), r.twitchPaused())).toList());
     }
 
@@ -227,6 +241,7 @@ class GuildTwitchCheckInController {
             @Nullable UUID streamerBindingId,
             @Nullable String rewardId,
             @Nullable String mode,
+            @Nullable Boolean vipEnabled,
             @Nullable Integer requiredCount,
             @Nullable Integer durationDays,
             @Nullable String broadcasterId,
@@ -248,6 +263,7 @@ class GuildTwitchCheckInController {
             @Nullable UUID streamerBindingId,
             @Nullable Integer version,
             @Nullable String mode,
+            @Nullable Boolean vipEnabled,
             @Nullable Integer requiredCount,
             @Nullable Integer durationDays,
             @Nullable String broadcasterId,
@@ -276,8 +292,20 @@ class GuildTwitchCheckInController {
             @Nullable String eventSubError,
             String catalogStatus,
             @Nullable String catalogMessage,
+            VipStatusResponse vipStatus,
             List<AvailableRewardResponse> availableRewards,
             List<ConfiguredRewardResponse> configuredRewards
+    ) {}
+
+    record VipStatusResponse(
+            String status,
+            @Nullable String detail,
+            int activeManagedVipCount,
+            int pendingGrantRetries,
+            int pendingExpirationRetries,
+            @Nullable String lastFailureCode,
+            @Nullable String lastFailureMessage,
+            @Nullable Instant lastFailureAt
     ) {}
 
     record StreamerResponse(
@@ -286,7 +314,8 @@ class GuildTwitchCheckInController {
             String login,
             boolean reauthorizationRequired,
             @Nullable String reauthorizationReason,
-            boolean redemptionsCapabilityReady
+            boolean redemptionsCapabilityReady,
+            boolean vipManagementCapabilityReady
     ) {}
 
     record AvailableRewardResponse(
@@ -302,6 +331,7 @@ class GuildTwitchCheckInController {
             String rewardId,
             String title,
             String mode,
+            boolean vipEnabled,
             @Nullable Integer requiredCount,
             @Nullable Integer durationDays,
             int version,

@@ -25,9 +25,12 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.Settin
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerState;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.StreamerSummary;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.VipStatus;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.VipStatusView;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.ActiveStreamerContext;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.ChatStateRow;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardRepository.CheckInRewardRecord;
+import com.github.lucasskywalker64.twitch.checkin.TwitchVipRepository.BroadcasterVipSummary;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubSubscriptionRepository;
 import com.github.lucasskywalker64.twitch.eventsub.EventSubSubscriptionRepository.SubscriptionRecord;
 import jakarta.persistence.PersistenceException;
@@ -61,6 +64,7 @@ public class CheckInRewardHandler {
 
     private final GuildConfigurationRepository configurations;
     private final CheckInRewardRepository rewards;
+    private final TwitchVipRepository vips;
     private final EventSubSubscriptionRepository subscriptions;
     private final ConfiguredGuilds configuredGuilds;
     private final InstallationConfigurationService installation;
@@ -72,6 +76,7 @@ public class CheckInRewardHandler {
 
     public CheckInRewardHandler(GuildConfigurationRepository configurations,
                                 CheckInRewardRepository rewards,
+                                TwitchVipRepository vips,
                                 EventSubSubscriptionRepository subscriptions,
                                 ConfiguredGuilds configuredGuilds,
                                 InstallationConfigurationService installation,
@@ -81,6 +86,7 @@ public class CheckInRewardHandler {
                                 Clock clock) {
         this.configurations = configurations;
         this.rewards = rewards;
+        this.vips = vips;
         this.subscriptions = subscriptions;
         this.configuredGuilds = configuredGuilds;
         this.installation = installation;
@@ -129,10 +135,13 @@ public class CheckInRewardHandler {
         if (rewardId.isEmpty() || rewardId.length() > CheckInConstants.MAX_REWARD_ID_LENGTH) {
             return invalidRewardId();
         }
-        var validation = validateModeSettings(command.mode(), command.requiredCount(), command.durationDays());
+        var validation = validateModeSettings(
+                command.mode(), command.vipEnabled(), command.requiredCount(), command.durationDays());
         if (validation != null) {
             return validation;
         }
+        boolean effectiveVipEnabled = command.mode() == TrackingMode.CHECK_IN
+                && !Boolean.FALSE.equals(command.vipEnabled());
 
         Inspection authorized = authorizeBeforeTx(
                 command.actor(), command.guildId(), command.expectedEnrollment(), directory);
@@ -230,6 +239,7 @@ public class CheckInRewardHandler {
                     selected.id(),
                     selected.title(),
                     command.mode(),
+                    effectiveVipEnabled,
                     command.requiredCount(),
                     command.durationDays(),
                     now)) {
@@ -259,10 +269,13 @@ public class CheckInRewardHandler {
         if (rewardId.isEmpty() || rewardId.length() > CheckInConstants.MAX_REWARD_ID_LENGTH) {
             return invalidRewardId();
         }
-        var validation = validateModeSettings(command.mode(), command.requiredCount(), command.durationDays());
+        var validation = validateModeSettings(
+                command.mode(), command.vipEnabled(), command.requiredCount(), command.durationDays());
         if (validation != null) {
             return validation;
         }
+        boolean effectiveVipEnabled = command.mode() == TrackingMode.CHECK_IN
+                && !Boolean.FALSE.equals(command.vipEnabled());
 
         Inspection authorized = authorizeBeforeTx(
                 command.actor(), command.guildId(), command.expectedEnrollment(), directory);
@@ -297,7 +310,8 @@ public class CheckInRewardHandler {
             if (command.expectedVersion() != existing.version()) {
                 return new SnapshotOutcome.Rejected(staleSettings());
             }
-            rewards.update(existing, command.mode(), command.requiredCount(), command.durationDays(), clock.instant());
+            rewards.update(existing, command.mode(), effectiveVipEnabled,
+                    command.requiredCount(), command.durationDays(), clock.instant());
             return new SnapshotOutcome.Loaded(loadDbSnapshot(command.guildId(), auth.enrollment(), auth.accountId()));
         }, () -> new SnapshotOutcome.Rejected(storageUnavailable()));
         if (written instanceof SnapshotOutcome.Rejected(var outcome)) {
@@ -376,7 +390,9 @@ public class CheckInRewardHandler {
         if (streamerOpt.isEmpty()) {
             return new DbSnapshot(guildId, enrollment, twitchEnabled, eventSubSettings.isReady(),
                     StreamerState.NONE, null, ChatStatus.NOT_CONFIGURED, null,
-                    SubscriptionSyncStatus.DISABLED, null, List.of());
+                    SubscriptionSyncStatus.DISABLED, null,
+                    new VipStatusView(VipStatus.NO_STREAMER, null, 0, 0, 0, null, null, null),
+                    List.of());
         }
         ActiveStreamerContext row = streamerOpt.get();
         StreamerState state = transitioning || !"ACTIVE".equals(row.state())
@@ -388,7 +404,9 @@ public class CheckInRewardHandler {
         String effectiveReason = clientMismatch ? "CLIENT_CHANGED" : row.grantStatusReason();
         boolean redemptionsReady = grantHealthy
                 && TwitchCapability.CHANNEL_POINT_REDEMPTIONS.isSatisfiedBy(row.scopes());
-        boolean reauthRequired = !redemptionsReady;
+        boolean vipManagementReady = grantHealthy
+                && TwitchCapability.VIP_MANAGEMENT.isSatisfiedBy(row.scopes());
+        boolean reauthRequired = !redemptionsReady || !vipManagementReady;
 
         var streamer = new StreamerInfo(
                 row.bindingId(),
@@ -397,7 +415,8 @@ public class CheckInRewardHandler {
                 row.grantId(),
                 reauthRequired,
                 effectiveReason,
-                redemptionsReady);
+                redemptionsReady,
+                vipManagementReady);
 
         List<CheckInRewardRecord> configured = rewards.findByBroadcaster(row.twitchUserId());
         var chatSummary = computeChatStatus(
@@ -405,10 +424,14 @@ public class CheckInRewardHandler {
         var eventSubSummary = computeEventSubStatus(
                 eventSubSettings.isReady(), state, redemptionsReady,
                 subscriptions.findByBroadcasterIds(List.of(row.twitchUserId())));
+        BroadcasterVipSummary vipSummary = state == StreamerState.ACTIVE
+                ? vips.summarizeForBroadcaster(row.twitchUserId(), row.bindingId(), clock.instant())
+                : null;
+        VipStatusView vipStatus = computeVipStatus(twitchEnabled, state, streamer, grantHealthy, vipSummary);
 
         return new DbSnapshot(guildId, enrollment, twitchEnabled, eventSubSettings.isReady(),
                 state, streamer, chatSummary.status(), chatSummary.detail(),
-                eventSubSummary.status(), eventSubSummary.error(), configured);
+                eventSubSummary.status(), eventSubSummary.error(), vipStatus, configured);
     }
 
     private CatalogFetch fetchCatalogForSnapshot(DbSnapshot snapshot) {
@@ -520,6 +543,7 @@ public class CheckInRewardHandler {
                             rec.rewardId(),
                             title,
                             rec.mode(),
+                            rec.vipEnabled(),
                             rec.requiredCount(),
                             rec.durationDays(),
                             rec.version(),
@@ -546,7 +570,8 @@ public class CheckInRewardHandler {
                 snapshot.streamer().login(),
                 snapshot.streamer().reauthorizationRequired(),
                 snapshot.streamer().reauthorizationReason(),
-                snapshot.streamer().redemptionsCapabilityReady());
+                snapshot.streamer().redemptionsCapabilityReady(),
+                snapshot.streamer().vipManagementCapabilityReady());
 
         return new SettingsView(
                 snapshot.guildId(),
@@ -560,6 +585,7 @@ public class CheckInRewardHandler {
                 snapshot.eventSubError(),
                 catalog.status(),
                 catalog.message(),
+                snapshot.vipStatus(),
                 availableViews,
                 configuredViews);
     }
@@ -607,6 +633,54 @@ public class CheckInRewardHandler {
             return new ChatSummary(ChatStatus.REAUTHORIZATION_REQUIRED, message);
         }
         return new ChatSummary(ChatStatus.READY, null);
+    }
+
+    private static VipStatusView computeVipStatus(boolean twitchEnabled,
+                                                  StreamerState state,
+                                                  StreamerInfo streamer,
+                                                  boolean grantHealthy,
+                                                  @Nullable BroadcasterVipSummary summary) {
+        int activeManaged = summary == null ? 0 : summary.activeManagedVipCount();
+        int pendingGrants = summary == null ? 0 : summary.pendingGrantRetries();
+        int pendingExpirations = summary == null ? 0 : summary.pendingExpirationRetries();
+        boolean reconcilePending = summary != null && summary.reconcilePending();
+        String failureCode = summary == null ? null : summary.lastFailureCode();
+        String failureMessage = summary == null ? null : summary.lastFailureMessage();
+        Instant failureAt = summary == null ? null : summary.lastFailureAt();
+
+        if (state != StreamerState.ACTIVE) {
+            return new VipStatusView(VipStatus.NO_STREAMER, null, activeManaged, pendingGrants, pendingExpirations,
+                    null, null, null);
+        }
+        if (!twitchEnabled) {
+            return new VipStatusView(VipStatus.TWITCH_DISABLED,
+                    "Twitch integration is currently disabled by the installation administrator.",
+                    activeManaged, pendingGrants, pendingExpirations, failureCode, failureMessage, failureAt);
+        }
+        if (!streamer.vipManagementCapabilityReady()) {
+            if (!grantHealthy) {
+                return new VipStatusView(VipStatus.REAUTHORIZATION_REQUIRED,
+                        TwitchVipWorker.MSG_REAUTH_REQUIRED,
+                        activeManaged, pendingGrants, pendingExpirations,
+                        TwitchVipRepository.FAILURE_REAUTH_REQUIRED, TwitchVipWorker.MSG_REAUTH_REQUIRED, failureAt);
+            }
+            return new VipStatusView(VipStatus.CAPABILITY_MISSING,
+                    TwitchVipWorker.MSG_MISSING_CAPABILITY,
+                    activeManaged, pendingGrants, pendingExpirations,
+                    TwitchVipRepository.FAILURE_MISSING_CAPABILITY, TwitchVipWorker.MSG_MISSING_CAPABILITY, failureAt);
+        }
+        if (failureCode != null && failureMessage != null) {
+            return new VipStatusView(VipStatus.FAILED, failureMessage,
+                    activeManaged, pendingGrants, pendingExpirations, failureCode, failureMessage, failureAt);
+        }
+        if (pendingGrants > 0 || pendingExpirations > 0 || reconcilePending) {
+            String detail = reconcilePending
+                    ? "Reconciling managed VIPs with Twitch."
+                    : "Pending VIP actions are retrying automatically after a temporary Twitch failure.";
+            return new VipStatusView(VipStatus.RETRYING, detail,
+                    activeManaged, pendingGrants, pendingExpirations, null, null, null);
+        }
+        return new VipStatusView(VipStatus.READY, null, activeManaged, 0, 0, null, null, null);
     }
 
     private static SyncSummary computeEventSubStatus(boolean eventSubReady,
@@ -796,11 +870,12 @@ public class CheckInRewardHandler {
     }
 
     private static @Nullable GuildOperationOutcome<SettingsView> validateModeSettings(
-            TrackingMode mode, @Nullable Integer requiredCount, @Nullable Integer durationDays) {
+            TrackingMode mode, @Nullable Boolean vipEnabled,
+            @Nullable Integer requiredCount, @Nullable Integer durationDays) {
         if (mode == TrackingMode.FIRST) {
-            if (requiredCount != null || durationDays != null) {
+            if (Boolean.TRUE.equals(vipEnabled) || requiredCount != null || durationDays != null) {
                 return new GuildOperationOutcome.ValidationFailed<>(
-                        "unexpected_vip_settings", "FIRST tracking does not accept a threshold or VIP duration.");
+                        "unexpected_vip_settings", "FIRST tracking does not accept a threshold, VIP enablement, or VIP duration.");
             }
             return null;
         }
@@ -982,7 +1057,8 @@ public class CheckInRewardHandler {
             UUID grantId,
             boolean reauthorizationRequired,
             @Nullable String reauthorizationReason,
-            boolean redemptionsCapabilityReady
+            boolean redemptionsCapabilityReady,
+            boolean vipManagementCapabilityReady
     ) {}
 
     private record DbSnapshot(
@@ -996,6 +1072,7 @@ public class CheckInRewardHandler {
             @Nullable String chatDetail,
             SubscriptionSyncStatus eventSubStatus,
             @Nullable String eventSubError,
+            VipStatusView vipStatus,
             List<CheckInRewardRecord> configured
     ) {}
 

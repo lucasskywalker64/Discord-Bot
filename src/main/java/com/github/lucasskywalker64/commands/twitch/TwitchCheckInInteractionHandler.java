@@ -9,6 +9,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.EditCo
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.RemoveCommand;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.SettingsView;
 import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.TrackingMode;
+import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.VipStatus;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.components.actionrow.ActionRow;
 import net.dv8tion.jda.api.components.label.Label;
@@ -71,18 +72,33 @@ public class TwitchCheckInInteractionHandler {
                 .addChoice("Check-in (VIP settings)", TrackingMode.CHECK_IN.name());
     }
 
+    static OptionData vipOption() {
+        return new OptionData(OptionType.BOOLEAN, "vip",
+                "Enable VIP awards on check-in thresholds (Check-in mode only)");
+    }
+
     static TrackingMode selectedMode(SlashCommandInteractionEvent event) {
         var option = event.getOption("mode");
         return option == null ? TrackingMode.CHECK_IN : TrackingMode.valueOf(option.getAsString());
     }
 
-    static String describeMode(TrackingMode mode, @Nullable Integer requiredCount, @Nullable Integer durationDays) {
-        return mode == TrackingMode.FIRST ? "FIRST / Leaderboard"
-                : "Check-in · Threshold: " + requiredCount + ", VIP: " + durationDays + "d";
+    static @Nullable Boolean selectedVipEnabled(SlashCommandInteractionEvent event) {
+        var option = event.getOption("vip");
+        return option == null ? null : option.getAsBoolean();
+    }
+
+    static String describeMode(TrackingMode mode, boolean vipEnabled,
+                               @Nullable Integer requiredCount, @Nullable Integer durationDays) {
+        if (mode == TrackingMode.FIRST) {
+            return "FIRST / Leaderboard";
+        }
+        String vipState = vipEnabled ? "VIP: " + durationDays + "d" : "VIP: off (" + durationDays + "d)";
+        return "Check-in · Threshold: " + requiredCount + ", " + vipState;
     }
 
     public List<ActionRow> createSelectPrompt(Action action,
                                               TrackingMode mode,
+                                              @Nullable Boolean vipEnabled,
                                               String guildId,
                                               String actorId,
                                               UUID enrollment,
@@ -107,7 +123,8 @@ public class TwitchCheckInInteractionHandler {
         for (RewardChoice choice : bounded) {
             byId.put(choice.rewardId(), choice);
         }
-        String token = nextToken(now, action, mode, guildId, actorId, enrollment, streamerBindingId, Map.copyOf(byId), null);
+        String token = nextToken(now, action, mode, vipEnabled, guildId, actorId, enrollment, streamerBindingId,
+                Map.copyOf(byId), null);
         int pages = (bounded.size() + MAX_SELECT_OPTIONS - 1) / MAX_SELECT_OPTIONS;
         var rows = new java.util.ArrayList<ActionRow>(pages);
         for (int page = 0; page < pages; page++) {
@@ -209,8 +226,8 @@ public class TwitchCheckInInteractionHandler {
             event.reply("Too many check-in prompts are active right now. Try again shortly.").setEphemeral(true).queue();
             return true;
         }
-        String modalToken = nextToken(now, state.action(), state.mode(), state.guildId(), state.actorId(),
-                state.enrollment(), state.streamerBindingId(), Map.of(), chosen);
+        String modalToken = nextToken(now, state.action(), state.mode(), state.vipEnabled(),
+                state.guildId(), state.actorId(), state.enrollment(), state.streamerBindingId(), Map.of(), chosen);
         Modal modal = buildConfigModal(modalToken, state.action(), chosen);
         event.replyModal(modal).queue(
                 _ -> {},
@@ -290,18 +307,34 @@ public class TwitchCheckInInteractionHandler {
                                 @Nullable Integer requiredCount, @Nullable Integer durationDays) {
         var actor = new GuildActor.Discord(state.actorId(), state.enrollment());
         var directory = new JdaCheckInGuildDirectory(guild, member);
+        Boolean effectiveVipEnabled = resolveVipEnabled(state, reward);
         return switch (state.action()) {
             case ADD -> renderConfiguration(handler.add(new AddCommand(
                     actor, guild.getId(), state.enrollment(), state.streamerBindingId(), reward.rewardId(),
-                    state.mode(), requiredCount, durationDays), directory), state, reward, requiredCount, durationDays);
+                    state.mode(), effectiveVipEnabled, requiredCount, durationDays), directory),
+                    state, reward, effectiveVipEnabled, requiredCount, durationDays);
             case EDIT -> renderConfiguration(handler.edit(new EditCommand(
                     actor, guild.getId(), state.enrollment(), state.streamerBindingId(), reward.rewardId(),
-                    Objects.requireNonNull(reward.version()), state.mode(), requiredCount, durationDays), directory),
-                    state, reward, requiredCount, durationDays);
+                    Objects.requireNonNull(reward.version()), state.mode(), effectiveVipEnabled, requiredCount,
+                    durationDays), directory),
+                    state, reward, effectiveVipEnabled, requiredCount, durationDays);
             case REMOVE -> renderRemove(handler.remove(new RemoveCommand(
                     actor, guild.getId(), state.enrollment(), state.streamerBindingId(), reward.rewardId(),
                     Objects.requireNonNull(reward.version())), directory), reward.title());
         };
+    }
+
+    private static @Nullable Boolean resolveVipEnabled(PendingInteraction state, RewardChoice reward) {
+        if (state.mode() == TrackingMode.FIRST) {
+            return state.vipEnabled();
+        }
+        if (state.vipEnabled() != null) {
+            return state.vipEnabled();
+        }
+        if (state.action() == Action.EDIT && reward.currentMode() == TrackingMode.CHECK_IN) {
+            return reward.currentVipEnabled();
+        }
+        return Boolean.TRUE;
     }
 
     private Modal buildConfigModal(String modalToken, Action action, RewardChoice reward) {
@@ -328,6 +361,7 @@ public class TwitchCheckInInteractionHandler {
     private String nextToken(Instant now,
                              Action action,
                              TrackingMode mode,
+                             @Nullable Boolean vipEnabled,
                              String guildId,
                              String actorId,
                              UUID enrollment,
@@ -338,7 +372,7 @@ public class TwitchCheckInInteractionHandler {
         random.nextBytes(bytes);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
         pending.put(token, new PendingInteraction(
-                action, mode, guildId, actorId, enrollment, streamerBindingId, choices, selected,
+                action, mode, vipEnabled, guildId, actorId, enrollment, streamerBindingId, choices, selected,
                 now.plus(CheckInConstants.INTERACTION_LIFETIME)));
         return token;
     }
@@ -416,18 +450,30 @@ public class TwitchCheckInInteractionHandler {
     }
 
     private static String renderConfiguration(GuildOperationOutcome<SettingsView> outcome, PendingInteraction state,
-                                              RewardChoice reward, @Nullable Integer requiredCount,
-                                              @Nullable Integer durationDays) {
+                                              RewardChoice reward, @Nullable Boolean vipEnabled,
+                                              @Nullable Integer requiredCount, @Nullable Integer durationDays) {
         if (outcome instanceof GuildOperationOutcome.Success(var view)) {
             boolean adding = state.action() == Action.ADD;
+            boolean vipOn = !Boolean.FALSE.equals(vipEnabled);
             String base = state.mode() == TrackingMode.FIRST
                     ? (adding ? "Setup complete! Added leaderboard tracking for this reward."
                               : "Updated **%s** to FIRST / Leaderboard tracking.".formatted(reward.title()))
-                    : "%s check-in reward **%s** (threshold: %d %s, VIP duration: %d %s)."
+                    : "%s check-in reward **%s** (VIP: %s, threshold: %d %s, VIP duration: %d %s)."
                         .formatted(adding ? "Configured" : "Updated", reward.title(),
+                                vipOn ? "enabled" : "disabled",
                                 requiredCount, Integer.valueOf(1).equals(requiredCount) ? "redemption" : "redemptions",
                                 durationDays, Integer.valueOf(1).equals(durationDays) ? "day" : "days");
-            return adding && view.chatDetail() != null ? base + "\nNote: " + view.chatDetail() : base;
+            var reply = new StringBuilder(base);
+            if (adding && view.chatDetail() != null) {
+                reply.append("\nNote: ").append(view.chatDetail());
+            }
+            if (state.mode() == TrackingMode.CHECK_IN && vipOn
+                    && (view.vipStatus().status() == VipStatus.CAPABILITY_MISSING
+                            || view.vipStatus().status() == VipStatus.REAUTHORIZATION_REQUIRED)
+                    && view.vipStatus().detail() != null) {
+                reply.append("\nVIP note: ").append(view.vipStatus().detail());
+            }
+            return reply.toString();
         }
         return renderOutcomeFailure(outcome);
     }
@@ -453,6 +499,8 @@ public class TwitchCheckInInteractionHandler {
             String rewardId,
             String title,
             @Nullable String description,
+            @Nullable TrackingMode currentMode,
+            boolean currentVipEnabled,
             @Nullable Integer currentRequiredCount,
             @Nullable Integer currentDurationDays,
             @Nullable Integer version
@@ -461,6 +509,7 @@ public class TwitchCheckInInteractionHandler {
     private record PendingInteraction(
             Action action,
             TrackingMode mode,
+            @Nullable Boolean vipEnabled,
             String guildId,
             String actorId,
             UUID enrollment,

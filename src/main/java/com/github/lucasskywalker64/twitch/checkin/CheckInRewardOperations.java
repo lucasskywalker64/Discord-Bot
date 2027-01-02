@@ -4,6 +4,7 @@ import com.github.lucasskywalker64.guild.GuildActor;
 import com.github.lucasskywalker64.guild.twitch.TwitchNotificationOperations.SubscriptionSyncStatus;
 import org.jspecify.annotations.Nullable;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -27,6 +28,7 @@ public final class CheckInRewardOperations {
             UUID expectedStreamerBindingId,
             String rewardId,
             TrackingMode mode,
+            @Nullable Boolean vipEnabled,
             @Nullable Integer requiredCount,
             @Nullable Integer durationDays
     ) {
@@ -48,6 +50,7 @@ public final class CheckInRewardOperations {
             String rewardId,
             int expectedVersion,
             TrackingMode mode,
+            @Nullable Boolean vipEnabled,
             @Nullable Integer requiredCount,
             @Nullable Integer durationDays
     ) {
@@ -106,13 +109,39 @@ public final class CheckInRewardOperations {
         NO_STREAMER
     }
 
+    public enum VipStatus {
+        READY,
+        CAPABILITY_MISSING,
+        REAUTHORIZATION_REQUIRED,
+        RETRYING,
+        FAILED,
+        TWITCH_DISABLED,
+        NO_STREAMER
+    }
+
+    public record VipStatusView(
+            VipStatus status,
+            @Nullable String detail,
+            int activeManagedVipCount,
+            int pendingGrantRetries,
+            int pendingExpirationRetries,
+            @Nullable String lastFailureCode,
+            @Nullable String lastFailureMessage,
+            @Nullable Instant lastFailureAt
+    ) {
+        public VipStatusView {
+            Objects.requireNonNull(status, "status");
+        }
+    }
+
     public record StreamerSummary(
             UUID bindingId,
             String twitchUserId,
             String login,
             boolean reauthorizationRequired,
             @Nullable String reauthorizationReason,
-            boolean redemptionsCapabilityReady
+            boolean redemptionsCapabilityReady,
+            boolean vipManagementCapabilityReady
     ) {}
 
     public record AvailableRewardView(
@@ -128,6 +157,7 @@ public final class CheckInRewardOperations {
             String rewardId,
             String title,
             TrackingMode mode,
+            boolean vipEnabled,
             @Nullable Integer requiredCount,
             @Nullable Integer durationDays,
             int version,
@@ -148,6 +178,7 @@ public final class CheckInRewardOperations {
             @Nullable String eventSubError,
             CatalogStatus catalogStatus,
             @Nullable String catalogMessage,
+            VipStatusView vipStatus,
             List<AvailableRewardView> availableRewards,
             List<ConfiguredRewardView> configuredRewards
     ) {
@@ -158,6 +189,7 @@ public final class CheckInRewardOperations {
             Objects.requireNonNull(chatStatus, "chatStatus");
             Objects.requireNonNull(eventSubStatus, "eventSubStatus");
             Objects.requireNonNull(catalogStatus, "catalogStatus");
+            Objects.requireNonNull(vipStatus, "vipStatus");
             availableRewards = List.copyOf(availableRewards);
             configuredRewards = List.copyOf(configuredRewards);
         }

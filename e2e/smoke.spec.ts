@@ -397,7 +397,9 @@ test("uses shared Discord composer and emoji picker across reaction roles, ticke
   await page.route("**/dashboard/api/guilds/111/settings/twitch/check-in", route => route.fulfill({ json: {
     guildId: "111", enrollment: "test-enrollment", twitchEnabled: true, streamerState: "NONE", streamer: null,
     chatStatus: "NOT_CONFIGURED", chatDetail: null, eventSubStatus: "DISABLED", eventSubError: null,
-    catalogStatus: "NO_STREAMER", catalogMessage: null, availableRewards: [], configuredRewards: [],
+    catalogStatus: "NO_STREAMER", catalogMessage: null,
+    vipStatus: { status: "NO_STREAMER", detail: null, activeManagedVipCount: 0, pendingGrantRetries: 0, pendingExpirationRetries: 0, lastFailureCode: null, lastFailureMessage: null, lastFailureAt: null },
+    availableRewards: [], configuredRewards: [],
   } }));
   await page.route("**/dashboard/api/guilds/111/settings/twitch/shoutouts", route => route.fulfill({ json: {
     streamerLinked: false, chatReadReady: false, raidShoutoutsReady: false, chatMode: null, chatStatus: "NOT_CONFIGURED", names: [],
@@ -483,7 +485,7 @@ test("configures FIRST and switches reward tracking modes", async ({ page }) => 
   const rewardSettings = "/dashboard/api/guilds/111/settings/twitch/check-in";
   const reward = { rewardId: "rew-first", title: "First In Chat", cost: 100, enabled: true, paused: false };
   let configured: {
-    mode: string; requiredCount: number | null; durationDays: number | null; version: number;
+    mode: string; vipEnabled: boolean; requiredCount: number | null; durationDays: number | null; version: number;
   } | null = null;
   await page.route("**/dashboard/api/session", route =>
     route.fulfill({ json: { authenticated: true, discordAvailable: true, recent: true, csrfToken: "test-csrf" } }));
@@ -510,15 +512,19 @@ test("configures FIRST and switches reward tracking modes", async ({ page }) => 
       expect(body).toMatchObject({ enrollment: "test-enrollment", streamerBindingId: "streamer-binding" });
       if (request.method() === "PUT") expect(body.version).toBe(configured?.version);
       configured = {
-        mode: body.mode, requiredCount: body.requiredCount ?? null, durationDays: body.durationDays ?? null,
+        mode: body.mode,
+        vipEnabled: body.mode === "CHECK_IN" ? (body.vipEnabled ?? true) : false,
+        requiredCount: body.requiredCount ?? null,
+        durationDays: body.durationDays ?? null,
         version: (configured?.version ?? 0) + 1,
       };
     }
     return route.fulfill({ json: {
       guildId: "111", enrollment: "test-enrollment", twitchEnabled: true, streamerState: "ACTIVE",
-      streamer: { bindingId: "streamer-binding", login: "streamer", redemptionsCapabilityReady: true },
+      streamer: { bindingId: "streamer-binding", twitchUserId: "5001", login: "streamer", reauthorizationRequired: false, reauthorizationReason: null, redemptionsCapabilityReady: true, vipManagementCapabilityReady: true },
       chatStatus: "READY", chatDetail: null, eventSubStatus: "ACTIVE", eventSubError: null,
       catalogStatus: "AVAILABLE", catalogMessage: null,
+      vipStatus: { status: "READY", detail: null, activeManagedVipCount: 0, pendingGrantRetries: 0, pendingExpirationRetries: 0, lastFailureCode: null, lastFailureMessage: null, lastFailureAt: null },
       availableRewards: [{ ...reward, configured: configured !== null }],
       configuredRewards: configured ? [{
         ...reward, ...configured, missingOnTwitch: false, twitchEnabled: true, twitchPaused: false,
@@ -529,6 +535,7 @@ test("configures FIRST and switches reward tracking modes", async ({ page }) => 
   await page.goto(`${PUBLIC_URL}/dashboard/?section=twitch`);
   await page.getByLabel("Channel Points reward").selectOption("rew-first");
   await page.getByLabel("Tracking mode").selectOption("FIRST");
+  await expect(page.getByLabel("Enable VIP rewards")).toHaveCount(0);
   await expect(page.getByLabel("Required redemptions")).toHaveCount(0);
   await expect(page.getByLabel("VIP duration (days)")).toHaveCount(0);
   const added = page.waitForRequest(req => req.url().endsWith(rewardSettings) && req.method() === "POST");
@@ -541,22 +548,128 @@ test("configures FIRST and switches reward tracking modes", async ({ page }) => 
 
   await row.getByRole("button", { name: "Edit" }).click();
   await row.getByLabel("Tracking mode").selectOption("CHECK_IN");
+  await expect(row.getByLabel("Enable VIP rewards")).toBeChecked();
   await row.getByLabel("Required redemptions").fill("3");
   await row.getByLabel("VIP duration (days)").fill("9");
   const checkIn = page.waitForRequest(req => req.url().endsWith(`${rewardSettings}/rew-first`) && req.method() === "PUT");
   await row.getByRole("button", { name: "Save changes" }).click();
-  expect((await checkIn).postDataJSON()).toMatchObject({ mode: "CHECK_IN", requiredCount: 3, durationDays: 9 });
+  expect((await checkIn).postDataJSON()).toMatchObject({ mode: "CHECK_IN", vipEnabled: true, requiredCount: 3, durationDays: 9 });
+  await expect(row).toContainText("VIP enabled");
   await expect(row).toContainText("Threshold: 3 redemptions");
   await expect(row).toContainText("VIP duration: 9 days");
+
+  await row.getByRole("button", { name: "Edit" }).click();
+  await row.getByLabel("Enable VIP rewards").uncheck();
+  const disabledVip = page.waitForRequest(req => req.url().endsWith(`${rewardSettings}/rew-first`) && req.method() === "PUT");
+  await row.getByRole("button", { name: "Save changes" }).click();
+  expect((await disabledVip).postDataJSON()).toMatchObject({ mode: "CHECK_IN", vipEnabled: false, requiredCount: 3, durationDays: 9 });
+  await expect(row).toContainText("VIP disabled");
 
   await row.getByRole("button", { name: "Edit" }).click();
   await row.getByLabel("Tracking mode").selectOption("FIRST");
   const first = page.waitForRequest(req => req.url().endsWith(`${rewardSettings}/rew-first`) && req.method() === "PUT");
   await row.getByRole("button", { name: "Save changes" }).click();
   expect((await first).postDataJSON()).toEqual({
-    enrollment: "test-enrollment", streamerBindingId: "streamer-binding", version: 2, mode: "FIRST",
+    enrollment: "test-enrollment", streamerBindingId: "streamer-binding", version: 3, mode: "FIRST",
   });
   await expect(row.locator(".guild-row small")).toContainText("FIRST / Leaderboard");
   await expect(row.getByLabel("Tracking mode")).toHaveCount(0);
+  health.assertClean();
+});
+
+test("surfaces VIP capability, retry state, and permanent failure status without leaking credentials", async ({ page }) => {
+  const health = trackPageHealth(page);
+  const rewardSettings = "/dashboard/api/guilds/111/settings/twitch/check-in";
+  let scenario: "missing_capability" | "retrying" | "slots_full" = "missing_capability";
+
+  await page.route("**/dashboard/api/session", route =>
+    route.fulfill({ json: { authenticated: true, discordAvailable: true, recent: true, csrfToken: "test-csrf" } }));
+  await page.route("**/dashboard/api/account", route => route.fulfill({ json: { discordUsername: "tester" } }));
+  await page.route("**/dashboard/api/guilds", route => route.fulfill({ json: {
+    current: { id: "111", enrollment: "test-enrollment", state: "ACTIVE" }, owned: [{ id: "111", name: "Test guild" }],
+  } }));
+  await page.route("**/dashboard/api/twitch", route => route.fulfill({ json: {
+    twitchAvailable: true, current: null, pending: null, chat: null,
+    sharedChat: { configured: false, enabled: false, available: false, userId: null, login: null, reauthorizationRequired: false },
+    chatNotice: null, hasPendingConfirmation: false, lastCancellation: null,
+  } }));
+  await page.route("**/dashboard/api/guilds/111/settings/twitch/notifications", route => route.fulfill({ json: {
+    guildId: "111", enrollment: "test-enrollment", twitchEnabled: true, follows: [], channels: [], roles: [], emojis: [],
+  } }));
+  await page.route("**/dashboard/api/guilds/111/settings/twitch/shoutouts", route => route.fulfill({ json: {
+    streamerLinked: false, chatReadReady: false, raidShoutoutsReady: false, chatMode: null, chatStatus: "NOT_CONFIGURED", names: [],
+  } }));
+  await page.route(`**${rewardSettings}**`, route => {
+    const vipStatus = scenario === "missing_capability"
+      ? {
+          status: "CAPABILITY_MISSING",
+          detail: "Primary Twitch streamer is missing the VIP management permissions (channel:manage:vips, moderation:read). Reauthorize to grant and expire check-in VIPs.",
+          activeManagedVipCount: 2,
+          pendingGrantRetries: 0,
+          pendingExpirationRetries: 1,
+          lastFailureCode: "MISSING_CAPABILITY",
+          lastFailureMessage: "Primary Twitch streamer is missing the VIP management permissions (channel:manage:vips, moderation:read). Reauthorize to grant and expire check-in VIPs.",
+          lastFailureAt: null,
+        }
+      : scenario === "retrying"
+        ? {
+            status: "RETRYING",
+            detail: "Pending VIP actions are retrying automatically after a temporary Twitch failure.",
+            activeManagedVipCount: 2,
+            pendingGrantRetries: 1,
+            pendingExpirationRetries: 1,
+            lastFailureCode: null,
+            lastFailureMessage: null,
+            lastFailureAt: null,
+          }
+        : {
+            status: "FAILED",
+            detail: "Your Twitch channel has no available VIP slots. Free a VIP slot before new check-in VIPs can be granted.",
+            activeManagedVipCount: 5,
+            pendingGrantRetries: 0,
+            pendingExpirationRetries: 0,
+            lastFailureCode: "VIP_SLOTS_FULL",
+            lastFailureMessage: "Your Twitch channel has no available VIP slots. Free a VIP slot before new check-in VIPs can be granted.",
+            lastFailureAt: "2026-12-30T12:00:00Z",
+          };
+    return route.fulfill({ json: {
+      guildId: "111", enrollment: "test-enrollment", twitchEnabled: true, streamerState: "ACTIVE",
+      streamer: {
+        bindingId: "streamer-binding", twitchUserId: "5001", login: "streamer",
+        reauthorizationRequired: scenario === "missing_capability",
+        reauthorizationReason: null,
+        redemptionsCapabilityReady: true,
+        vipManagementCapabilityReady: scenario !== "missing_capability",
+      },
+      chatStatus: "READY", chatDetail: null, eventSubStatus: "ACTIVE", eventSubError: null,
+      catalogStatus: "AVAILABLE", catalogMessage: null,
+      vipStatus,
+      availableRewards: [{ rewardId: "rew-ci", title: "Daily Check-In", cost: 100, enabled: true, paused: false, configured: true }],
+      configuredRewards: [{
+        rewardId: "rew-ci", title: "Daily Check-In", mode: "CHECK_IN", vipEnabled: true,
+        requiredCount: 5, durationDays: 7, version: 1, missingOnTwitch: false, twitchEnabled: true, twitchPaused: false,
+      }],
+    } });
+  });
+
+  await page.goto(`${PUBLIC_URL}/dashboard/?section=twitch`);
+  const panel = page.locator("section.panel").filter({ hasText: "Reward tracking" });
+  await expect(panel.getByText("VIP permission missing")).toBeVisible();
+  await expect(panel.getByRole("alert")).toContainText("missing the VIP management permissions");
+  await expect(panel).toContainText("Active managed VIPs: 2");
+  await expect(panel).toContainText("1 pending VIP expiration");
+
+  scenario = "retrying";
+  await panel.getByRole("button", { name: "Refresh rewards" }).click();
+  await expect(panel.getByText("VIP retrying")).toBeVisible();
+  await expect(panel).toContainText("1 pending VIP grant, 1 pending VIP expiration");
+
+  scenario = "slots_full";
+  await panel.getByRole("button", { name: "Refresh rewards" }).click();
+  await expect(panel.getByText("VIP action failed")).toBeVisible();
+  await expect(panel.getByRole("alert")).toContainText("no available VIP slots");
+  await expect(panel).toContainText("Active managed VIPs: 5");
+  await expect(panel).not.toContainText("Bearer ");
+  await expect(panel).not.toContainText("access_token");
   health.assertClean();
 });

@@ -4,6 +4,7 @@ import com.github.lucasskywalker64.guild.GuildDirectory;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -32,6 +33,7 @@ public class StreamerProgress {
     private final TwitchGrants grants;
     private final GuildDirectory guildDirectory;
     private final List<StreamerLifecycleHook> hooks;
+    private final ApplicationEventPublisher events;
     private final JdbcTemplate db;
     private final TransactionTemplate readTx;
     private final TransactionTemplate writeTx;
@@ -39,10 +41,12 @@ public class StreamerProgress {
     private final ConcurrentHashMap<UUID, ReentrantLock> accountLocks = new ConcurrentHashMap<>();
 
     public StreamerProgress(TwitchGrants grants, GuildDirectory guildDirectory, List<StreamerLifecycleHook> hooks,
-                            JdbcTemplate db, PlatformTransactionManager transactionManager, Clock clock) {
+                            ApplicationEventPublisher events, JdbcTemplate db,
+                            PlatformTransactionManager transactionManager, Clock clock) {
         this.grants = grants;
         this.guildDirectory = guildDirectory;
         this.hooks = List.copyOf(hooks);
+        this.events = events;
         this.db = db;
         this.readTx = new TransactionTemplate(transactionManager);
         this.readTx.setReadOnly(true);
@@ -426,6 +430,7 @@ public class StreamerProgress {
                 TwitchAudit.record(db, clock.instant(), new TwitchAudit.Entry(
                         activating.accountId(), account.get().discordId(), activating.twitchUserId(), null,
                         activating.bindingId(), "ACTIVATE", "COMPLETE"));
+                events.publishEvent(new StreamerLinks.StreamerActivated(binding));
                 return true;
             }
             return false;

@@ -76,14 +76,17 @@ public class TwitchCheckInRemove implements SubcommandModule {
                 .map(r -> new RewardChoice(
                         r.rewardId(),
                         r.title(),
-                        TwitchCheckInInteractionHandler.describeMode(r.mode(), r.requiredCount(), r.durationDays())
+                        TwitchCheckInInteractionHandler.describeMode(
+                                r.mode(), r.vipEnabled(), r.requiredCount(), r.durationDays())
                                 + (r.missingOnTwitch() ? " (deleted on Twitch)" : ""),
+                        r.mode(),
+                        r.vipEnabled(),
                         r.requiredCount(),
                         r.durationDays(),
                         r.version()))
                 .toList();
         var rows = interactions.createSelectPrompt(
-                Action.REMOVE, TrackingMode.CHECK_IN, context.guildId(), context.actorId(), view.enrollment(),
+                Action.REMOVE, TrackingMode.CHECK_IN, null, context.guildId(), context.actorId(), view.enrollment(),
                 view.streamer().bindingId(), choices, "Choose a tracked reward to remove");
         if (rows.isEmpty()) {
             return hook.editOriginal("Too many reward tracking prompts are active right now. Try again shortly.").submit();

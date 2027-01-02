@@ -15,6 +15,7 @@ import com.github.lucasskywalker64.twitch.checkin.CheckInRewardOperations.Tracki
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -39,7 +40,8 @@ public class TwitchCheckInEdit implements SubcommandModule {
     public CommandDefinition definition() {
         return new CommandDefinition(TwitchAdd.ROOT, TwitchCheckInList.GROUP,
                 new SubcommandData("edit", "Change a tracked reward's mode or Check-in settings")
-                        .addOptions(TwitchCheckInInteractionHandler.modeOption()));
+                        .addOptions(TwitchCheckInInteractionHandler.modeOption(),
+                                TwitchCheckInInteractionHandler.vipOption()));
     }
 
     @Override
@@ -49,17 +51,21 @@ public class TwitchCheckInEdit implements SubcommandModule {
         var directory = new JdaCheckInGuildDirectory(guild, event.getMember());
         var query = new ListQuery(actor, context.guildId());
         TrackingMode mode = TwitchCheckInInteractionHandler.selectedMode(event);
+        Boolean vipEnabled = TwitchCheckInInteractionHandler.selectedVipEnabled(event);
+        if (mode == TrackingMode.FIRST && Boolean.TRUE.equals(vipEnabled)) {
+            return event.reply("FIRST tracking does not accept VIP settings.").setEphemeral(true).submit();
+        }
 
         return event.deferReply(true).submit().thenCompose(hook -> CompletableFuture
                 .supplyAsync(() -> handler.list(query, directory), executor)
                 .thenCompose(outcome -> outcome instanceof GuildOperationOutcome.Success(var view)
-                        ? replyWithPicker(hook, context, view, mode)
+                        ? replyWithPicker(hook, context, view, mode, vipEnabled)
                         : hook.editOriginal(TwitchCheckInInteractionHandler.renderOutcomeFailure(outcome)).submit()));
     }
 
     private CompletionStage<Message> replyWithPicker(net.dv8tion.jda.api.interactions.InteractionHook hook,
                                                CommandContext context,
-                                               SettingsView view, TrackingMode mode) {
+                                               SettingsView view, TrackingMode mode, @Nullable Boolean vipEnabled) {
         if (view.streamerState() == StreamerState.NONE || view.streamer() == null) {
             return hook.editOriginal(
                     "Connect an active primary Twitch streamer in the public dashboard before editing reward tracking.")
@@ -78,14 +84,17 @@ public class TwitchCheckInEdit implements SubcommandModule {
                 .map(r -> new RewardChoice(
                         r.rewardId(),
                         r.title(),
-                        TwitchCheckInInteractionHandler.describeMode(r.mode(), r.requiredCount(), r.durationDays())
+                        TwitchCheckInInteractionHandler.describeMode(
+                                r.mode(), r.vipEnabled(), r.requiredCount(), r.durationDays())
                                 + (r.missingOnTwitch() ? " (deleted on Twitch)" : ""),
+                        r.mode(),
+                        r.vipEnabled(),
                         r.requiredCount(),
                         r.durationDays(),
                         r.version()))
                 .toList();
         var rows = interactions.createSelectPrompt(
-                Action.EDIT, mode, context.guildId(), context.actorId(), view.enrollment(),
+                Action.EDIT, mode, vipEnabled, context.guildId(), context.actorId(), view.enrollment(),
                 view.streamer().bindingId(), choices, "Choose a tracked reward to edit");
         if (rows.isEmpty()) {
             return hook.editOriginal("Too many reward tracking prompts are active right now. Try again shortly.").submit();

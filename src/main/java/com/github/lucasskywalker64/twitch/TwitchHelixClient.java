@@ -23,11 +23,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 
 @Component
@@ -436,6 +439,179 @@ public class TwitchHelixClient {
         }
     }
 
+    public ChannelMembersHttpResult getChannelVips(String clientId, String accessToken, String broadcasterId,
+                                                   Collection<String> userIds, Clock clock) {
+        return getChannelMembers("/channels/vips", clientId, accessToken, broadcasterId, userIds, clock);
+    }
+
+    public ChannelMembersHttpResult getChannelModerators(String clientId, String accessToken, String broadcasterId,
+                                                         Collection<String> userIds, Clock clock) {
+        return getChannelMembers("/moderation/moderators", clientId, accessToken, broadcasterId, userIds, clock);
+    }
+
+    private ChannelMembersHttpResult getChannelMembers(String path, String clientId, String accessToken,
+                                                       String broadcasterId, Collection<String> userIds, Clock clock) {
+        List<String> filtered = userIds.stream()
+                .filter(id -> id != null && !id.isBlank())
+                .distinct()
+                .toList();
+        if (filtered.isEmpty()) {
+            return new ChannelMembersHttpResult.Ok(Set.of());
+        }
+        if (filtered.size() > 100) {
+            throw new IllegalArgumentException("Twitch Helix allows at most 100 user_id filters per request.");
+        }
+        try {
+            var response = api.get()
+                    .uri(uriBuilder -> {
+                        var builder = uriBuilder.path(path).queryParam("broadcaster_id", broadcasterId);
+                        for (String userId : filtered) {
+                            builder.queryParam("user_id", userId);
+                        }
+                        return builder.build();
+                    })
+                    .header("Authorization", "Bearer " + accessToken)
+                    .header("Client-Id", clientId)
+                    .retrieve()
+                    .body(ChannelMembersResponse.class);
+            if (response == null || response.data() == null) {
+                return new ChannelMembersHttpResult.Ok(Set.of());
+            }
+            var present = new LinkedHashSet<String>();
+            for (var item : response.data()) {
+                if (item != null && item.userId() != null && !item.userId().isBlank()) {
+                    present.add(item.userId().strip());
+                }
+            }
+            return new ChannelMembersHttpResult.Ok(Set.copyOf(present));
+        } catch (HttpClientErrorException error) {
+            int status = error.getStatusCode().value();
+            if (status == 401) {
+                return new ChannelMembersHttpResult.Unauthorized();
+            }
+            if (status == 403) {
+                return new ChannelMembersHttpResult.Forbidden(extractErrorMessage(error));
+            }
+            if (status == 429) {
+                var headers = error.getResponseHeaders();
+                return new ChannelMembersHttpResult.RateLimited(
+                        TwitchChatClient.parseRetryAfter(headers, clock),
+                        TwitchChatClient.parseReset(headers));
+            }
+            log.warn("Twitch channel member lookup failed path={} broadcasterId={} status={}", path, broadcasterId, status);
+            return new ChannelMembersHttpResult.TransientFailure(
+                    "Twitch rejected the channel lookup (HTTP " + status + ").");
+        } catch (RestClientException failure) {
+            log.warn("Twitch channel member lookup failed path={} broadcasterId={}", path, broadcasterId, failure);
+            return new ChannelMembersHttpResult.TransientFailure("Twitch is temporarily unavailable.");
+        }
+    }
+
+    public VipMutationHttpResult addChannelVip(String clientId, String accessToken, String broadcasterId,
+                                               String userId, Clock clock) {
+        try {
+            var response = api.post()
+                    .uri(uriBuilder -> uriBuilder.path("/channels/vips")
+                            .queryParam("broadcaster_id", broadcasterId)
+                            .queryParam("user_id", userId)
+                            .build())
+                    .header("Authorization", "Bearer " + accessToken)
+                    .header("Client-Id", clientId)
+                    .retrieve()
+                    .toBodilessEntity();
+            return response.getStatusCode().value() == 204
+                    ? new VipMutationHttpResult.Succeeded()
+                    : new VipMutationHttpResult.Ambiguous(
+                            "Unexpected VIP grant status (HTTP " + response.getStatusCode().value() + ").");
+        } catch (HttpClientErrorException error) {
+            int status = error.getStatusCode().value();
+            if (status == 401) {
+                return new VipMutationHttpResult.Unauthorized();
+            }
+            if (status == 403) {
+                return new VipMutationHttpResult.Forbidden(extractErrorMessage(error));
+            }
+            if (status == 429) {
+                var headers = error.getResponseHeaders();
+                return new VipMutationHttpResult.RateLimited(
+                        TwitchChatClient.parseRetryAfter(headers, clock),
+                        TwitchChatClient.parseReset(headers));
+            }
+            String detail = extractErrorMessage(error);
+            String lower = detail.toLowerCase(Locale.ROOT);
+            if (status == 422 || status == 409) {
+                if (lower.contains("moderator")) {
+                    return new VipMutationHttpResult.AlreadyModerator(detail);
+                }
+                if (lower.contains("already") && lower.contains("vip")) {
+                    return new VipMutationHttpResult.AlreadyVip(detail);
+                }
+                if (lower.contains("slot") || lower.contains("limit")
+                        || lower.contains("maximum") || lower.contains("max") || lower.contains("full")) {
+                    return new VipMutationHttpResult.VipSlotsFull(detail);
+                }
+                if (status == 422) {
+                    return new VipMutationHttpResult.VipSlotsFull(detail);
+                }
+            }
+            log.warn("Twitch add VIP rejected broadcasterId={} userId={} status={}", broadcasterId, userId, status);
+            return new VipMutationHttpResult.Rejected(status, detail);
+        } catch (HttpServerErrorException.ServiceUnavailable _) {
+            return new VipMutationHttpResult.TransientFailure("Twitch VIP service is temporarily unavailable.");
+        } catch (ResourceAccessException failure) {
+            if (TwitchChatClient.connectionFailedBeforeDispatch(failure)) {
+                return new VipMutationHttpResult.TransientFailure("Could not connect to Twitch.");
+            }
+            log.warn("Twitch add VIP response unconfirmed broadcasterId={} userId={}", broadcasterId, userId, failure);
+            return new VipMutationHttpResult.Ambiguous("Twitch VIP grant response was lost.");
+        } catch (RestClientException failure) {
+            log.warn("Twitch add VIP outcome uncertain broadcasterId={} userId={}", broadcasterId, userId, failure);
+            return new VipMutationHttpResult.Ambiguous("Twitch VIP grant outcome could not be confirmed.");
+        }
+    }
+
+    public VipMutationHttpResult removeChannelVip(String clientId, String accessToken, String broadcasterId,
+                                                  String userId, Clock clock) {
+        try {
+            var response = api.delete()
+                    .uri(uriBuilder -> uriBuilder.path("/channels/vips")
+                            .queryParam("broadcaster_id", broadcasterId)
+                            .queryParam("user_id", userId)
+                            .build())
+                    .header("Authorization", "Bearer " + accessToken)
+                    .header("Client-Id", clientId)
+                    .retrieve()
+                    .toBodilessEntity();
+            return response.getStatusCode().value() == 204
+                    ? new VipMutationHttpResult.Succeeded()
+                    : new VipMutationHttpResult.TransientFailure(
+                            "Unexpected VIP removal status (HTTP " + response.getStatusCode().value() + ").");
+        } catch (HttpClientErrorException error) {
+            int status = error.getStatusCode().value();
+            if (status == 401) {
+                return new VipMutationHttpResult.Unauthorized();
+            }
+            if (status == 403) {
+                return new VipMutationHttpResult.Forbidden(extractErrorMessage(error));
+            }
+            if (status == 429) {
+                var headers = error.getResponseHeaders();
+                return new VipMutationHttpResult.RateLimited(
+                        TwitchChatClient.parseRetryAfter(headers, clock),
+                        TwitchChatClient.parseReset(headers));
+            }
+            String detail = extractErrorMessage(error);
+            if (status == 422 || status == 404) {
+                return new VipMutationHttpResult.NotVip(detail);
+            }
+            log.warn("Twitch remove VIP rejected broadcasterId={} userId={} status={}", broadcasterId, userId, status);
+            return new VipMutationHttpResult.Rejected(status, detail);
+        } catch (RestClientException failure) {
+            log.warn("Twitch remove VIP failed broadcasterId={} userId={}", broadcasterId, userId, failure);
+            return new VipMutationHttpResult.TransientFailure("Twitch VIP removal failed temporarily.");
+        }
+    }
+
     public static @Nullable String formatTemplateUrl(@Nullable String template, int width, int height) {
         if (template == null || template.isBlank()) {
             return null;
@@ -541,6 +717,28 @@ public class TwitchHelixClient {
         record Unavailable(String message) implements CustomRewardsHttpResult {}
     }
 
+    public sealed interface ChannelMembersHttpResult {
+        record Ok(Set<String> presentUserIds) implements ChannelMembersHttpResult {}
+        record Unauthorized() implements ChannelMembersHttpResult {}
+        record Forbidden(String message) implements ChannelMembersHttpResult {}
+        record RateLimited(@Nullable Duration retryAfter, @Nullable Instant resetAt) implements ChannelMembersHttpResult {}
+        record TransientFailure(String message) implements ChannelMembersHttpResult {}
+    }
+
+    public sealed interface VipMutationHttpResult {
+        record Succeeded() implements VipMutationHttpResult {}
+        record NotVip(String message) implements VipMutationHttpResult {}
+        record AlreadyVip(String message) implements VipMutationHttpResult {}
+        record AlreadyModerator(String message) implements VipMutationHttpResult {}
+        record VipSlotsFull(String message) implements VipMutationHttpResult {}
+        record Unauthorized() implements VipMutationHttpResult {}
+        record Forbidden(String message) implements VipMutationHttpResult {}
+        record Rejected(int status, String message) implements VipMutationHttpResult {}
+        record RateLimited(@Nullable Duration retryAfter, @Nullable Instant resetAt) implements VipMutationHttpResult {}
+        record TransientFailure(String message) implements VipMutationHttpResult {}
+        record Ambiguous(String message) implements VipMutationHttpResult {}
+    }
+
     public record RemoteEventSubSubscription(String id, String type, String version, String status,
                                              Map<String, String> condition, @Nullable String callbackUrl) {}
 
@@ -622,6 +820,9 @@ public class TwitchHelixClient {
                                     @JsonProperty("cost") @Nullable Integer cost,
                                     @JsonProperty("is_enabled") @Nullable Boolean isEnabled,
                                     @JsonProperty("is_paused") @Nullable Boolean isPaused) {}
+
+    private record ChannelMembersResponse(@JsonProperty("data") @Nullable List<ChannelMemberItem> data) {}
+    private record ChannelMemberItem(@JsonProperty("user_id") @Nullable String userId) {}
 
     private record HelixErrorResponse(@JsonProperty("message") @Nullable String message) {}
 }

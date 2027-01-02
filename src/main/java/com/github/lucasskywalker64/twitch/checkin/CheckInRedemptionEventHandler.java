@@ -158,6 +158,7 @@ public class CheckInRedemptionEventHandler implements EventSubNotificationHandle
                     broadcasterUserId,
                     rewardId,
                     rewardTitle,
+                    configured.vipEnabled(),
                     Objects.requireNonNull(configured.requiredCount()),
                     Objects.requireNonNull(configured.durationDays()),
                     userId,
